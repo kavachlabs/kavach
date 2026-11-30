@@ -1,17 +1,21 @@
-name: 'Kavach Replay & Verify'
-description: 'Install kavach and kavach-recorder, replay .kavach fixtures, or verify fixes across variants in CI.'
+name: 'Kavach Replay, Verify & Explore'
+description: 'Install kavach and kavach-recorder, replay .kavach fixtures, verify fixes with diff, or explore capsules in CI.'
 author: 'Kavach Labs'
 branding:
   icon: 'shield'
   color: 'orange'
 
 inputs:
+  mode:
+    description: 'Execution mode: diff, replay, explore, or auto (default: diff when old/new set, else replay).'
+    required: false
+    default: 'auto'
   fixtures:
-    description: 'Optional glob or space-separated list of .kavach fixtures to replay or diff (e.g. "testdata/*.kavach").'
+    description: 'Glob or space-separated list of .kavach fixtures/capsules (e.g. "testdata/*.kavach").'
     required: false
     default: ''
   bin:
-    description: 'Host command to replay fixtures against when old/new are not set (e.g. "./my-service").'
+    description: 'Host command to replay or explore fixtures against (e.g. "./my-service").'
     required: false
     default: ''
   old:
@@ -30,10 +34,34 @@ inputs:
     description: 'Maximum neighbour regression variants checked by kavach diff (0 skips).'
     required: false
     default: '48'
+  without:
+    description: 'Comma-separated mutation kinds to omit via --without (e.g. "clock,drop").'
+    required: false
+    default: ''
+  known_findings:
+    description: 'Path to .kavach/known-findings.yaml (or "none" to disable) for explore mode.'
+    required: false
+    default: ''
+  invariants:
+    description: 'Optional path to .kavach/invariants.yaml (or "none" to disable).'
+    required: false
+    default: ''
+  budget:
+    description: 'Maximum perturbed schedules evaluated by kavach explore.'
+    required: false
+    default: '64'
+  seed:
+    description: 'Deterministic PRNG seed for kavach explore.'
+    required: false
+    default: '1'
+  out:
+    description: 'Optional directory to save shrunk finding .kavach files in explore mode.'
+    required: false
+    default: ''
 
 outputs:
   verdict:
-    description: 'Last verdict reported by kavach replay or kavach diff.'
+    description: 'Last verdict or status reported by kavach replay, kavach diff, or kavach explore.'
     value: ${{ steps.run.outputs.verdict }}
 
 runs:
@@ -54,17 +82,24 @@ runs:
         echo "$bin" >> "$GITHUB_PATH"
         echo "KAVACH_RECORDER=$bin/kavach-recorder" >> "$GITHUB_ENV"
 
-    - name: Run replay or diff verification
+    - name: Run replay, diff, or explore
       id: run
       if: ${{ inputs.fixtures != '' }}
       shell: bash
       env:
+        INPUT_MODE: ${{ inputs.mode }}
         INPUT_FIXTURES: ${{ inputs.fixtures }}
         INPUT_BIN: ${{ inputs.bin }}
         INPUT_OLD: ${{ inputs.old }}
         INPUT_NEW: ${{ inputs.new }}
         INPUT_VARIANTS: ${{ inputs.variants }}
         INPUT_REGRESSIONS: ${{ inputs.regressions }}
+        INPUT_WITHOUT: ${{ inputs.without }}
+        INPUT_KNOWN_FINDINGS: ${{ inputs.known_findings }}
+        INPUT_INVARIANTS: ${{ inputs.invariants }}
+        INPUT_BUDGET: ${{ inputs.budget }}
+        INPUT_SEED: ${{ inputs.seed }}
+        INPUT_OUT: ${{ inputs.out }}
       run: |
         set -euo pipefail
         shopt -s nullglob
@@ -81,69 +116,147 @@ runs:
           exit 1
         fi
 
-        if [[ -n "$INPUT_OLD" && -n "$INPUT_NEW" ]]; then
-          {
-            echo "### Kavach Fix Verification (\`kavach diff\`)"
-            echo ""
-            echo "| Fixture | Old Build | New Build | Variants (Pass / Repro) | Regressions | Verdict | Wall |"
-            echo "| --- | --- | --- | --- | --- | --- | --- |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          overall=0
-          last_verdict=""
-          for f in "${files[@]}"; do
-            set +e
-            out="$(kavach diff "$f" --old "$INPUT_OLD" --new "$INPUT_NEW" \
-              --variants "$INPUT_VARIANTS" --regressions "$INPUT_REGRESSIONS" --json)"
-            code=$?
-            set -e
-            kavach diff "$f" --old "$INPUT_OLD" --new "$INPUT_NEW" \
-              --variants "$INPUT_VARIANTS" --regressions "$INPUT_REGRESSIONS" || true
-
-            verdict="$(jq -r '.verdict' <<<"$out")"
-            old_s="$(jq -r '.old' <<<"$out")"
-            new_s="$(jq -r '.new' <<<"$out")"
-            v_pass="$(jq -r '.variants.passing' <<<"$out")"
-            v_repro="$(jq -r '.variants.reproducing' <<<"$out")"
-            r_pass="$(jq -r '.regressions.passing' <<<"$out")"
-            r_cnt="$(jq -r '.regressions.counted' <<<"$out")"
-            wall="$(jq -r '.wall_ms' <<<"$out")"
-            echo "| \`$f\` | \`$old_s\` | \`$new_s\` | ${v_pass} / ${v_repro} | ${r_pass} / ${r_cnt} | **\`$verdict\`** | ${wall} ms |" >> "$GITHUB_STEP_SUMMARY"
-            last_verdict="$verdict"
-            if [[ $code -ne 0 ]]; then
-              overall=$code
-            fi
-          done
-          echo "verdict=${last_verdict}" >> "$GITHUB_OUTPUT"
-          exit $overall
-        elif [[ -n "$INPUT_BIN" ]]; then
-          {
-            echo "### Kavach Incident Replay (\`kavach replay\`)"
-            echo ""
-            echo "| Fixture | Verdict | Detail |"
-            echo "| --- | --- | --- |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          overall=0
-          last_verdict=""
-          for f in "${files[@]}"; do
-            set +e
-            out="$(kavach replay "$f" --bin "$INPUT_BIN" --json)"
-            code=$?
-            set -e
-            kavach replay "$f" --bin "$INPUT_BIN" || true
-
-            verdict="$(jq -r '.verdict' <<<"$out")"
-            detail="$(jq -r '.detail // ""' <<<"$out")"
-            echo "| \`$f\` | **\`$verdict\`** | ${detail} |" >> "$GITHUB_STEP_SUMMARY"
-            last_verdict="$verdict"
-            if [[ $code -ne 0 ]]; then
-              overall=$code
-            fi
-          done
-          echo "verdict=${last_verdict}" >> "$GITHUB_OUTPUT"
-          exit $overall
-        else
-          echo "::error::when 'fixtures' is provided, set either 'bin' (for replay) or both 'old' and 'new' (for diff)"
-          exit 2
+        mode="${INPUT_MODE:-auto}"
+        if [[ "$mode" == "auto" ]]; then
+          if [[ -n "$INPUT_OLD" && -n "$INPUT_NEW" ]]; then
+            mode="diff"
+          elif [[ -n "$INPUT_BIN" ]]; then
+            mode="replay"
+          else
+            echo "::error::when 'fixtures' is provided, set 'mode' or provide 'bin' (replay/explore) or 'old' and 'new' (diff)"
+            exit 2
+          fi
         fi
+
+        case "$mode" in
+          diff)
+            if [[ -z "$INPUT_OLD" || -z "$INPUT_NEW" ]]; then
+              echo "::error::mode 'diff' requires both 'old' and 'new'"
+              exit 2
+            fi
+            extra_args=()
+            if [[ -n "$INPUT_WITHOUT" ]]; then
+              extra_args+=(--without "$INPUT_WITHOUT")
+            fi
+            if [[ -n "$INPUT_INVARIANTS" ]]; then
+              extra_args+=(--invariants "$INPUT_INVARIANTS")
+            fi
+
+            {
+              echo "### Kavach Fix Verification (\`kavach diff\`)"
+              echo ""
+              echo "| Fixture | Old Build | New Build | Variants (Pass / Repro) | Regressions | Verdict | Wall |"
+              echo "| --- | --- | --- | --- | --- | --- | --- |"
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            overall=0
+            last_verdict=""
+            for f in "${files[@]}"; do
+              set +e
+              out="$(kavach diff "$f" --old "$INPUT_OLD" --new "$INPUT_NEW" \
+                --variants "$INPUT_VARIANTS" --regressions "$INPUT_REGRESSIONS" "${extra_args[@]}" --json)"
+              code=$?
+              set -e
+              kavach diff "$f" --old "$INPUT_OLD" --new "$INPUT_NEW" \
+                --variants "$INPUT_VARIANTS" --regressions "$INPUT_REGRESSIONS" "${extra_args[@]}" || true
+
+              verdict="$(jq -r '.verdict' <<<"$out")"
+              old_s="$(jq -r '.old' <<<"$out")"
+              new_s="$(jq -r '.new' <<<"$out")"
+              v_pass="$(jq -r '.variants.passing' <<<"$out")"
+              v_repro="$(jq -r '.variants.reproducing' <<<"$out")"
+              r_pass="$(jq -r '.regressions.passing' <<<"$out")"
+              r_cnt="$(jq -r '.regressions.counted' <<<"$out")"
+              wall="$(jq -r '.wall_ms' <<<"$out")"
+              echo "| \`$f\` | \`$old_s\` | \`$new_s\` | ${v_pass} / ${v_repro} | ${r_pass} / ${r_cnt} | **\`$verdict\`** | ${wall} ms |" >> "$GITHUB_STEP_SUMMARY"
+              last_verdict="$verdict"
+              if [[ $code -ne 0 ]]; then
+                overall=$code
+              fi
+            done
+            echo "verdict=${last_verdict}" >> "$GITHUB_OUTPUT"
+            exit $overall
+            ;;
+
+          replay)
+            if [[ -z "$INPUT_BIN" ]]; then
+              echo "::error::mode 'replay' requires 'bin'"
+              exit 2
+            fi
+            extra_args=()
+            if [[ -n "$INPUT_INVARIANTS" ]]; then
+              extra_args+=(--invariants "$INPUT_INVARIANTS")
+            fi
+
+            {
+              echo "### Kavach Incident Replay (\`kavach replay\`)"
+              echo ""
+              echo "| Fixture | Verdict | Detail |"
+              echo "| --- | --- | --- |"
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            overall=0
+            last_verdict=""
+            for f in "${files[@]}"; do
+              set +e
+              out="$(kavach replay "$f" --bin "$INPUT_BIN" "${extra_args[@]}" --json)"
+              code=$?
+              set -e
+              kavach replay "$f" --bin "$INPUT_BIN" "${extra_args[@]}" || true
+
+              verdict="$(jq -r '.verdict' <<<"$out")"
+              detail="$(jq -r '.detail // ""' <<<"$out")"
+              echo "| \`$f\` | **\`$verdict\`** | ${detail} |" >> "$GITHUB_STEP_SUMMARY"
+              last_verdict="$verdict"
+              if [[ $code -ne 0 ]]; then
+                overall=$code
+              fi
+            done
+            echo "verdict=${last_verdict}" >> "$GITHUB_OUTPUT"
+            exit $overall
+            ;;
+
+          explore)
+            if [[ -z "$INPUT_BIN" ]]; then
+              echo "::error::mode 'explore' requires 'bin'"
+              exit 2
+            fi
+            extra_args=(--budget "$INPUT_BUDGET" --seed "$INPUT_SEED")
+            if [[ -n "$INPUT_WITHOUT" ]]; then
+              extra_args+=(--without "$INPUT_WITHOUT")
+            fi
+            if [[ -n "$INPUT_KNOWN_FINDINGS" ]]; then
+              extra_args+=(--known-findings "$INPUT_KNOWN_FINDINGS")
+            fi
+            if [[ -n "$INPUT_INVARIANTS" ]]; then
+              extra_args+=(--invariants "$INPUT_INVARIANTS")
+            fi
+            if [[ -n "$INPUT_OUT" ]]; then
+              extra_args+=(--out "$INPUT_OUT")
+            fi
+            md_file="$RUNNER_TEMP/kavach-explore.md"
+            extra_args+=(--md "$md_file")
+
+            set +e
+            out="$(kavach explore "${files[@]}" --bin "$INPUT_BIN" "${extra_args[@]}" --json)"
+            code=$?
+            set -e
+            kavach explore "${files[@]}" --bin "$INPUT_BIN" "${extra_args[@]}" || true
+            if [[ -f "$md_file" ]]; then
+              cat "$md_file" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            passed="$(jq -r '.passed' <<<"$out")"
+            new_cnt="$(jq -r '.new_findings' <<<"$out")"
+            if [[ "$passed" == "true" ]]; then
+              echo "verdict=ok" >> "$GITHUB_OUTPUT"
+            else
+              echo "verdict=findings(${new_cnt})" >> "$GITHUB_OUTPUT"
+            fi
+            exit $code
+            ;;
+
+          *)
+            echo "::error::unsupported mode '$mode' (expected auto, diff, replay, or explore)"
+            exit 2
+            ;;
+        esac

@@ -43,7 +43,13 @@ Usage:
   kavach list        [dir] [--json]
   kavach inspect     <fixture> [--json] [--full]
   kavach replay      <fixture> --bin <host-command> [--invariants FILE] [--until <seq>] [--probe <input>]... [--hold] [--json]
-  kavach diff        <fixture>... --old <host-command> --new <host-command> [--invariants FILE] [--variants N] [--regressions N] [--keep DIR] [--json]
+  kavach diff        <fixture>... --old <host-command> --new <host-command> [--invariants FILE] [--variants N] [--regressions N] [--without kind,...] [--keep DIR] [--json]
+  kavach explore     <capsule>... --bin <host-command> [--invariants FILE] [--budget N] [--seed S] [--without kind,...] [--known-findings FILE] [--out DIR] [--no-shrink] [--shrink-fields] [--md FILE] [--json]
+  kavach shrink      <fixture> --bin <host-command> [--invariants FILE] [-o out.kavach] [--shrink-fields] [--json]
+  kavach rules       scan|check ...
+  kavach findings    accept|list ...
+  kavach report      <file> [--format md|pr|issue|json] [-o FILE]
+  kavach compose     init|run|explore ...
   kavach contract    init|show|approve|check ...
   kavach map         [map.json] [fixture.kavach]... [--auto] [--open] [--dir DIR] [--bin H] [--new H] [--diff D.json]... [--overlay O.json]... [--source [GROUP=]DIR]... [--patch P.diff]... [--watch DIR]... [--listen ADDR] [--interval D] [-o out.html] [--json] [--max-data N]
   kavach mcp
@@ -127,6 +133,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdReplay(u, args, os.Stdin, stdout, stderr)
 	case "diff":
 		return cmdDiff(u, args, stdout, stderr)
+	case "explore":
+		return cmdExplore(u, args, stdout, stderr)
+	case "shrink":
+		return cmdShrink(u, args, stdout, stderr)
+	case "rules":
+		return cmdRules(u, args, stdout, stderr)
+	case "findings":
+		return cmdFindings(u, args, stdout, stderr)
+	case "report":
+		return cmdReport(u, args, os.Stdin, stdout, stderr)
+	case "compose":
+		return cmdCompose(u, args, stdout, stderr)
 	case "list":
 		return cmdList(u, args, stdout, stderr)
 	case "contract":
@@ -503,6 +521,9 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 		printProbes(u, stdout, res)
 		printEnvironment(u, stdout, res)
+		if len(res.InvariantStats) > 0 {
+			printInvariantStatsBlock(u, stdout, "invariants", res.InvariantStats)
+		}
 		fmt.Fprintf(stdout, "%s%s\n", u.label("wall", 10), u.paint(fmt.Sprintf("%.1f ms (including process start)", ms(wall)), ansiYellow))
 		if u.color && res.Status == replay.StatusStillFailing {
 			fmt.Fprintf(stdout, "\n%s\n", u.paint(fmt.Sprintf("next: fix the handler, build it, then run kavach diff %s --old %s --new <new-binary>", path, *bin), ansiDim))
@@ -566,6 +587,8 @@ func cmdDiff(u ui, args []string, stdout, stderr io.Writer) int {
 	invariantsPath := fs.String("invariants", "", "path to declarative .kavach/invariants.yaml (auto-detected if present; \"none\" disables)")
 	minVariants := fs.Int("variants", replay.DefaultMinVariants, "variants of the incident the fix must also pass; 0 checks only the recorded journal")
 	regressions := fs.Int("regressions", replay.DefaultRegressions, "regression variants of earlier, similar inputs the fix must leave unchanged; 0 skips them")
+	var withoutFlags stringList
+	fs.Var(&withoutFlags, "without", "comma-separated mutation kinds to omit (gateway_fault,clock,field,pair,move,drop,duplicate)")
 	keep := fs.String("keep", "", "directory to save failing variants in (default: a new temporary directory)")
 	asJSON := fs.Bool("json", false, "print the verification as JSON")
 	pos, err := parse(fs, args)
@@ -589,13 +612,15 @@ func cmdDiff(u ui, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	excludeKinds := splitCommaFlags(withoutFlags)
+
 	if len(pos) > 1 {
-		return cmdDiffMulti(u, pos, *oldBin, *newBin, *invariantsPath, *minVariants, *regressions, *keep, *asJSON, stdout, stderr)
+		return cmdDiffMulti(u, pos, *oldBin, *newBin, *invariantsPath, *minVariants, *regressions, excludeKinds, *keep, *asJSON, stdout, stderr)
 	}
 
 	path := pos[0]
 	invPath := resolveInvariantsPath(*invariantsPath, path)
-	o, err := verifyFixWithInvariants(path, *oldBin, *newBin, invPath, *minVariants, *regressions, *keep)
+	o, err := verifyFixWithOptions(path, *oldBin, *newBin, invPath, *minVariants, *regressions, excludeKinds, *keep)
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach diff: %v\n", err)
 		return exitError
@@ -615,13 +640,13 @@ func cmdDiff(u ui, args []string, stdout, stderr io.Writer) int {
 	return exitFail
 }
 
-func cmdDiffMulti(u ui, paths []string, oldBin, newBin, invariantsFlag string, minVariants, regressions int, keep string, asJSON bool, stdout, stderr io.Writer) int {
+func cmdDiffMulti(u ui, paths []string, oldBin, newBin, invariantsFlag string, minVariants, regressions int, excludeKinds []string, keep string, asJSON bool, stdout, stderr io.Writer) int {
 	var reports []map[string]any
 	allPassed := true
 	overallCode := exitPass
 	for i, path := range paths {
 		invPath := resolveInvariantsPath(invariantsFlag, path)
-		o, err := verifyFixWithInvariants(path, oldBin, newBin, invPath, minVariants, regressions, keep)
+		o, err := verifyFixWithOptions(path, oldBin, newBin, invPath, minVariants, regressions, excludeKinds, keep)
 		if err != nil {
 			fmt.Fprintf(stderr, "kavach diff (%s): %v\n", path, err)
 			return exitError
@@ -720,6 +745,9 @@ func printDiffOutcome(u ui, stdout io.Writer, path, oldBin, newBin string, regre
 	if v.Status == replay.StatusVariantFailed || v.Status == replay.StatusRegressed || v.Status == replay.StatusUnverified {
 		fmt.Fprintf(stdout, "          %s\n", u.paint(v.Detail, verdictColor(v.Status)))
 	}
+	if v.New != nil && len(v.New.InvariantStats) > 0 {
+		printInvariantStatsBlock(u, stdout, "invariants", v.New.InvariantStats)
+	}
 	fmt.Fprintf(stdout, "%s%s\n", u.label("wall", 10), u.paint(fmt.Sprintf("%.1f ms for %d replays", ms(wall), replays(v)), ansiYellow))
 	if u.color && v.Status == replay.StatusVariantFailed {
 		if f := saved[v.Variant]; f != "" {
@@ -735,6 +763,8 @@ func printDiffOutcome(u ui, stdout io.Writer, path, oldBin, newBin string, regre
 
 type diffOutcome struct {
 	fixture          string
+	oldBin           string
+	newBin           string
 	v                *replay.Verification
 	saved            map[int]string
 	savedRegressions map[int]string
@@ -747,6 +777,10 @@ func verifyFix(fixture, oldBin, newBin string, minVariants, regressions int, kee
 }
 
 func verifyFixWithInvariants(fixture, oldBin, newBin, invariantsPath string, minVariants, regressions int, keep string) (*diffOutcome, error) {
+	return verifyFixWithOptions(fixture, oldBin, newBin, invariantsPath, minVariants, regressions, nil, keep)
+}
+
+func verifyFixWithOptions(fixture, oldBin, newBin, invariantsPath string, minVariants, regressions int, excludeKinds []string, keep string) (*diffOutcome, error) {
 	j, err := journal.ReadFile(fixture)
 	if err != nil {
 		return nil, err
@@ -755,6 +789,7 @@ func verifyFixWithInvariants(fixture, oldBin, newBin, invariantsPath string, min
 		MinVariants:    minVariants,
 		Parallel:       runtime.NumCPU(),
 		InvariantsPath: invariantsPath,
+		ExcludeKinds:   excludeKinds,
 	}
 	if minVariants == 0 {
 		opts.MinVariants = -1
@@ -783,7 +818,7 @@ func verifyFixWithInvariants(fixture, oldBin, newBin, invariantsPath string, min
 	if err != nil {
 		return nil, fmt.Errorf("saving failing variants: %w", err)
 	}
-	return &diffOutcome{fixture, v, saved, savedRegressions, replay.Compare(v.Old, v.New), wall}, nil
+	return &diffOutcome{fixture, oldBin, newBin, v, saved, savedRegressions, replay.Compare(v.Old, v.New), wall}, nil
 }
 
 func (o *diffOutcome) report() map[string]any {
@@ -828,9 +863,10 @@ func (o *diffOutcome) report() map[string]any {
 	if len(v.ReproducingByKind) > 0 {
 		variantsReport["reproducing_by_kind"] = v.ReproducingByKind
 	}
-	return map[string]any{
+	rep := map[string]any{
 		"fixture": o.fixture, "verdict": v.String(), "status": v.Status, "detail": v.Detail,
 		"old": v.Old.String(), "new": v.New.String(), "new_detail": v.New.Detail, "divergence": o.divergence,
+		"old_bin": o.oldBin, "new_bin": o.newBin,
 		"variants": variantsReport,
 		"regressions": map[string]any{
 			"neighbours": v.Neighbours, "candidates": v.RegressionCandidates, "counted": v.RegressionCounted,
@@ -838,6 +874,13 @@ func (o *diffOutcome) report() map[string]any {
 		},
 		"wall_ms": ms(o.wall),
 	}
+	if v.New != nil && len(v.New.InvariantStats) > 0 {
+		rep["invariant_stats"] = v.New.InvariantStats
+	}
+	if v.Old != nil && len(v.Old.InvariantStats) > 0 {
+		rep["old_invariant_stats"] = v.Old.InvariantStats
+	}
+	return rep
 }
 
 func saveFailingVariants(v *replay.Verification, fixture, dir string) (variants, regressions map[int]string, err error) {

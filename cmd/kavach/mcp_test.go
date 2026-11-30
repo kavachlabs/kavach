@@ -70,7 +70,7 @@ func TestMCPProtocol(t *testing.T) {
 			mapTool = tm
 		}
 	}
-	if strings.Join(names, ",") != "kavach_list_incidents,kavach_replay,kavach_time_travel,kavach_diff,kavach_contract_show,kavach_contract_check,kavach_map" {
+	if strings.Join(names, ",") != "kavach_list_incidents,kavach_replay,kavach_time_travel,kavach_diff,kavach_contract_show,kavach_contract_check,kavach_map,kavach_explore,kavach_shrink,kavach_rules_check" {
 		t.Fatalf("tools: %v", names)
 	}
 	props := mapTool["inputSchema"].(map[string]any)["properties"].(map[string]any)

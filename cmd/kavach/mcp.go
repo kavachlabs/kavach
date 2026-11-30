@@ -29,6 +29,7 @@ var mcpVersions = []string{mcpLatestVersion, "2025-03-26", "2024-11-05"}
 const mcpInstructions = `Kavach reproduces production bugs that won't reproduce locally, in services that handle events or requests one at a time and keep state (queue consumers, webhook handlers, ledgers, state machines): it replays a recorded incident (a *.kavach fixture) deterministically against any build, and accepts a fix only when it also holds on mutated variants of the incident. Use it whenever a fixture exists or a fix to such a service needs proof beyond one failing input.
 Workflow: kavach_list_incidents to find fixtures; kavach_replay with the current build to reproduce (expect still_failing@N) before changing code; kavach_time_travel to replay up to a step N and send probe inputs to inspect live state before or at the failure; fix the handler, never the fixture; build old and new; kavach_diff to verify. A fix counts only when kavach_diff's verdict is "fixed". Report verdicts exactly as returned.
 Building a feature against a contract (a contract/ directory from kavach contract init): kavach_contract_show shows it; a person approves it, never you; kavach_contract_check checks a build. Only "pass" passes. regression@N: a step outside the feature changed. changed steps: read each against the spec. Stop and report after the same outcome three rounds in a row (streak 3). Never edit the contract to make a check pass.
+Proactive exploration & invariant verification: kavach_explore probes a single build across faults, clocks, reorderings, and boundary mutations (saving shrunk findings and integrating known-findings.yaml); kavach_shrink minimizes any failing fixture with ddmin; kavach_rules_check validates .kavach/invariants.yaml rules for vacuity and mutation sensitivity.
 Visualizing data/call/invariant maps: kavach_map builds an interactive map (and optional self-contained HTML via out) from a map.json spec, *.kavach fixtures, optional replay builds, diff reports, or stage overlays.`
 
 type rpcRequest struct {
@@ -292,6 +293,60 @@ var mcpTools = []map[string]any{
 			"include_model": map[string]any{"type": "boolean", "description": "include the full kmap.Model in the JSON result; default false returns a concise summary"},
 		}),
 	},
+	{
+		"name":        "kavach_explore",
+		"title":       "Explore capsules for latent bugs",
+		"description": "Proactively test a single build against recorded capsules using seeded schedules of gateway faults (including ambiguous-commit retries and stale reads), backward/calendar clocks, drops/duplicates/moves, and boundary field mutations. Deduplicates by normalized failure signature, classifies against .kavach/known-findings.yaml (new, pre-existing, fixed), and ddmin-shrinks unique findings.",
+		"inputSchema": obj(map[string]any{
+			"fixtures": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "paths to *.kavach capsules or directories containing them",
+			},
+			"bin":        str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
+			"invariants": str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
+			"budget":     map[string]any{"type": "integer", "minimum": 1, "description": fmt.Sprintf("max schedules to evaluate; default %d", replay.DefaultExploreBudget)},
+			"seed":       map[string]any{"type": "integer", "description": "deterministic PRNG seed; default 1"},
+			"without": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "mutation kinds to omit (gateway_fault, clock, field, pair, move, drop, duplicate)",
+			},
+			"known_findings": str("path to .kavach/known-findings.yaml (auto-detected if omitted; \"none\" disables)"),
+			"out":            str("directory to save shrunk finding .kavach files"),
+			"no_shrink":      map[string]any{"type": "boolean", "description": "skip automatic ddmin shrinking"},
+			"shrink_fields":  map[string]any{"type": "boolean", "description": "also minimize JSON payload fields during shrinking"},
+		}, "fixtures"),
+	},
+	{
+		"name":        "kavach_shrink",
+		"title":       "Shrink a failing fixture",
+		"description": "Deterministically minimize a failing .kavach fixture using ddmin while preserving the exact failure class (steps, redundant gateway faults, redundant clock shifts, and optionally JSON payload fields).",
+		"inputSchema": obj(map[string]any{
+			"fixture":       str("path to the failing .kavach fixture"),
+			"bin":           str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
+			"invariants":    str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
+			"out":           str("optional output path to write the shrunk .kavach fixture"),
+			"shrink_fields": map[string]any{"type": "boolean", "description": "also minimize JSON payload fields using ddmin"},
+		}, "fixture"),
+	},
+	{
+		"name":        "kavach_rules_check",
+		"title":       "Check declarative invariants",
+		"description": "Validate declarative .kavach/invariants.yaml rules against recorded capsules, reporting per-rule cases evaluated, vacuity (vacuous/not_exercised), and optional synthetic mutation sensitivity (caught/blind).",
+		"inputSchema": obj(map[string]any{
+			"fixtures": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "paths to *.kavach capsules or directories containing them",
+			},
+			"bin":            str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
+			"invariants":     str("path to .kavach/invariants.yaml (auto-detected if omitted)"),
+			"mutate":         map[string]any{"type": "boolean", "description": "run targeted synthetic corruptions to verify each rule catches mutations (not blind)"},
+			"strict_vacuous": map[string]any{"type": "boolean", "description": "fail if any rule evaluates 0 cases"},
+		}, "fixtures"),
+		"annotations": map[string]any{"readOnlyHint": true},
+	},
 }
 
 var mcpHandlers = map[string]func(json.RawMessage) (map[string]any, error){
@@ -302,6 +357,9 @@ var mcpHandlers = map[string]func(json.RawMessage) (map[string]any, error){
 	"kavach_contract_show":  mcpContractShow,
 	"kavach_contract_check": mcpContractCheck,
 	"kavach_map":            mcpMap,
+	"kavach_explore":        mcpExplore,
+	"kavach_shrink":         mcpShrink,
+	"kavach_rules_check":    mcpRulesCheck,
 }
 
 func decodeArgs(raw json.RawMessage, v any) error {
@@ -736,4 +794,153 @@ func mapSummary(m *kmap.Model, specPath, outPath string, htmlBytes int) map[stri
 		out["html_bytes"] = htmlBytes
 	}
 	return out
+}
+
+func mcpExplore(raw json.RawMessage) (map[string]any, error) {
+	var a struct {
+		Fixtures      []string `json:"fixtures"`
+		Bin           string   `json:"bin"`
+		Invariants    string   `json:"invariants"`
+		Budget        *int     `json:"budget"`
+		Seed          *int64   `json:"seed"`
+		Without       []string `json:"without"`
+		KnownFindings string   `json:"known_findings"`
+		Out           string   `json:"out"`
+		NoShrink      bool     `json:"no_shrink"`
+		ShrinkFields  bool     `json:"shrink_fields"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return nil, err
+	}
+	if len(a.Fixtures) == 0 {
+		return nil, errors.New("fixtures is required")
+	}
+	if a.Bin == "" {
+		a.Bin = os.Getenv("KAVACH_BIN")
+	}
+	if a.Bin == "" {
+		return nil, errors.New("no host command: pass bin or set KAVACH_BIN")
+	}
+	budget := replay.DefaultExploreBudget
+	if a.Budget != nil {
+		if *a.Budget < 1 {
+			return nil, errors.New("budget must be >= 1")
+		}
+		budget = *a.Budget
+	}
+	var seed int64 = 1
+	if a.Seed != nil {
+		seed = *a.Seed
+	}
+	capsules, err := expandCapsulePaths(a.Fixtures)
+	if err != nil {
+		return nil, err
+	}
+	invPath := resolveInvariantsPath(a.Invariants, capsules[0])
+	kfPath := resolveKnownFindingsPath(a.KnownFindings, capsules[0])
+
+	start := time.Now()
+	rep, err := runExploreCommand(exploreCommandParams{
+		Capsules:          capsules,
+		Bin:               a.Bin,
+		InvariantsPath:    invPath,
+		KnownFindingsPath: kfPath,
+		Budget:            budget,
+		Seed:              seed,
+		ExcludeKinds:      splitCommaFlags(a.Without),
+		OutDir:            a.Out,
+		NoShrink:          a.NoShrink,
+		ShrinkFields:      a.ShrinkFields,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return exploreJSONPayload(rep, a.Bin, capsules, time.Since(start)), nil
+}
+
+func mcpShrink(raw json.RawMessage) (map[string]any, error) {
+	var a struct {
+		Fixture      string `json:"fixture"`
+		Bin          string `json:"bin"`
+		Invariants   string `json:"invariants"`
+		Out          string `json:"out"`
+		ShrinkFields bool   `json:"shrink_fields"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return nil, err
+	}
+	if a.Fixture == "" {
+		return nil, errors.New("fixture is required")
+	}
+	if a.Bin == "" {
+		a.Bin = os.Getenv("KAVACH_BIN")
+	}
+	if a.Bin == "" {
+		return nil, errors.New("no host command: pass bin or set KAVACH_BIN")
+	}
+	invPath := resolveInvariantsPath(a.Invariants, a.Fixture)
+	start := time.Now()
+	sr, err := runShrinkCommand(a.Fixture, a.Bin, invPath, a.Out, a.ShrinkFields)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"fixture":          a.Fixture,
+		"out_file":         a.Out,
+		"failure":          sr.Failure,
+		"verdict":          sr.Result.String(),
+		"original_steps":   sr.OriginalSteps,
+		"shrunk_steps":     sr.ShrunkSteps,
+		"original_records": sr.OriginalRecords,
+		"shrunk_records":   sr.ShrunkRecords,
+		"evaluations":      sr.Evaluations,
+		"minimized_steps":  sr.MinimizedSteps,
+		"minimized_faults": sr.MinimizedFaults,
+		"minimized_clocks": sr.MinimizedClocks,
+		"minimized_fields": sr.MinimizedFields,
+		"wall_ms":          ms(time.Since(start)),
+	}, nil
+}
+
+func mcpRulesCheck(raw json.RawMessage) (map[string]any, error) {
+	var a struct {
+		Fixtures      []string `json:"fixtures"`
+		Bin           string   `json:"bin"`
+		Invariants    string   `json:"invariants"`
+		Mutate        bool     `json:"mutate"`
+		StrictVacuous bool     `json:"strict_vacuous"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return nil, err
+	}
+	if len(a.Fixtures) == 0 {
+		return nil, errors.New("fixtures is required")
+	}
+	if a.Bin == "" {
+		a.Bin = os.Getenv("KAVACH_BIN")
+	}
+	if a.Bin == "" {
+		return nil, errors.New("no host command: pass bin or set KAVACH_BIN")
+	}
+	capsules, err := expandCapsulePaths(a.Fixtures)
+	if err != nil {
+		return nil, err
+	}
+	invPath := resolveInvariantsPath(a.Invariants, capsules[0])
+	if invPath == "" {
+		return nil, errors.New("no invariants file found (pass invariants or create .kavach/invariants.yaml)")
+	}
+	start := time.Now()
+	rep, err := runRulesCheck(capsules, a.Bin, invPath, a.Mutate, a.StrictVacuous)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"invariants_path": invPath,
+		"capsules":        capsules,
+		"passed":          rep.Passed,
+		"summary":         rep.Summary,
+		"rules":           rep.Rules,
+		"wall_ms":         ms(time.Since(start)),
+	}, nil
 }
