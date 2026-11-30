@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ContainerState represents the runtime state of a compose service container.
@@ -120,16 +121,53 @@ func (d *DockerDriver) Down(ctx context.Context) error {
 	return err
 }
 
-// Kill sends SIGKILL to service.
+// Kill sends SIGKILL to service and waits briefly until containers exit.
 func (d *DockerDriver) Kill(ctx context.Context, service string) error {
-	_, err := d.runCmd(ctx, d.composeArgs("kill", "-s", "SIGKILL", service)...)
-	return err
+	if _, err := d.runCmd(ctx, d.composeArgs("kill", "-s", "SIGKILL", service)...); err != nil {
+		return err
+	}
+	d.waitStopped(ctx, service, 2*time.Second)
+	return nil
 }
 
-// Term sends SIGTERM to service.
+// Term sends SIGTERM to service and waits briefly until containers exit so
+// a subsequent Start always brings up a fresh process.
 func (d *DockerDriver) Term(ctx context.Context, service string) error {
-	_, err := d.runCmd(ctx, d.composeArgs("kill", "-s", "SIGTERM", service)...)
-	return err
+	if _, err := d.runCmd(ctx, d.composeArgs("kill", "-s", "SIGTERM", service)...); err != nil {
+		return err
+	}
+	d.waitStopped(ctx, service, 5*time.Second)
+	return nil
+}
+
+func (d *DockerDriver) waitStopped(ctx context.Context, service string, timeout time.Duration) {
+	psRes, err := d.runCmd(ctx, d.composeArgs("ps", "-a", "-q", service)...)
+	if err != nil {
+		return
+	}
+	cids := strings.Fields(psRes.Stdout)
+	if len(cids) == 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		allStopped := true
+		for _, cid := range cids {
+			res, ierr := d.runCmd(ctx, "inspect", "-f", "{{.State.Running}}", cid)
+			if ierr == nil && strings.TrimSpace(res.Stdout) == "true" {
+				allStopped = false
+				break
+			}
+		}
+		if allStopped || time.Now().After(deadline) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // Start starts a stopped/killed service.

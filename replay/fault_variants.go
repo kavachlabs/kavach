@@ -847,7 +847,8 @@ func staleReadOpKey(r journal.Record) (string, bool) {
 }
 
 func collectEarlierReads(base []vstep, sIdx, readIdx int, cur journal.Record, opKey string) []journal.Record {
-	var exactReq, sameOp []journal.Record
+	curTpl := gatewayKeyedTemplate(cur.Gateway, cur.Request)
+	var exactReq, sameTpl []journal.Record
 	consider := func(er journal.Record) {
 		if er.Type != journal.TypeGateway || er.Error != "" {
 			return
@@ -861,8 +862,8 @@ func collectEarlierReads(base []vstep, sIdx, readIdx int, cur journal.Record, op
 		}
 		if bytes.Equal(er.Request, cur.Request) {
 			exactReq = append(exactReq, er)
-		} else {
-			sameOp = append(sameOp, er)
+		} else if curTpl != "" && gatewayKeyedTemplate(er.Gateway, er.Request) == curTpl {
+			sameTpl = append(sameTpl, er)
 		}
 	}
 	for j := readIdx - 1; j >= 0; j-- {
@@ -891,7 +892,7 @@ func collectEarlierReads(base []vstep, sIdx, readIdx int, cur journal.Record, op
 	for _, er := range exactReq {
 		add(er)
 	}
-	for _, er := range sameOp {
+	for _, er := range sameTpl {
 		add(er)
 	}
 	return out

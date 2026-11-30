@@ -26,7 +26,7 @@ Start with AGENTS.md. It is the loop to follow and the table of verdicts. Never 
 - [sdk](sdk): the SDKs, one per language (Go, Python, TypeScript, Rust, Java, C and C++, Julia, Ruby, PHP, Elixir, Haskell, OCaml), each with a port of the ledger demo.
 - [replay](replay): the replay engine, host-protocol driver and fix verification behind the CLI.
 - [contract](contract): behaviour contracts for features (SPEC.md section 6.4) behind `kavach contract`.
-- [cmd/kavach](cmd/kavach): the CLI (`inspect`, `replay`, `diff`, `list`, `contract`, `map` with `--watch` live server) and the MCP server (`kavach mcp`, including `kavach_map`).
+- [cmd/kavach](cmd/kavach): the CLI (`inspect`, `replay`, `diff`, `list`, `contract`, `map` with `--watch` live server, `rules`, `explore`, `shrink`, `findings`, `report`, `compose`) and the MCP server (`kavach mcp`, including `kavach_map`, `kavach_explore`, `kavach_shrink`, `kavach_rules_check`).
 
 ## Optional
 

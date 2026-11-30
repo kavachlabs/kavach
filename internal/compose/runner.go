@@ -560,11 +560,11 @@ func RunSchedule(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver
 	}
 
 	// Discover executable workload & check scripts.
-	serialScripts, parallelScripts, err := discoverWorkloadScripts(cfg.Workload.Dir)
+	serialScripts, parallelScripts, err := discoverWorkloadScripts(resolveComposePath(cfg.BaseDir, cfg.Workload.Dir))
 	if err != nil {
 		return res, err
 	}
-	checks, err := discoverChecks(cfg.Checks.Dir)
+	checks, err := discoverChecks(resolveComposePath(cfg.BaseDir, cfg.Checks.Dir))
 	if err != nil {
 		return res, err
 	}
@@ -1264,8 +1264,22 @@ func scanContainerLogs(ctx context.Context, cfg *ComposeConfig, driver Container
 	return failures
 }
 
+func resolveComposePath(baseDir, p string) string {
+	if p == "" || filepath.IsAbs(p) || baseDir == "" {
+		return p
+	}
+	return filepath.Join(baseDir, p)
+}
+
 func execScript(ctx context.Context, scriptPath string, env RunEnv) (string, error) {
-	cmd := exec.CommandContext(ctx, scriptPath)
+	absScript := scriptPath
+	if abs, err := filepath.Abs(scriptPath); err == nil {
+		absScript = abs
+	}
+	cmd := exec.CommandContext(ctx, absScript)
+	if env.Config != nil && env.Config.BaseDir != "" {
+		cmd.Dir = env.Config.BaseDir
+	}
 	cmd.Env = buildScriptEnv(env)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -1284,6 +1298,36 @@ func buildScriptEnv(env RunEnv) []string {
 		"KAVACH_ACKED=" + env.AckedFile,
 		"KAVACH_FAILED=" + env.FailedFile,
 		"KAVACH_UNKNOWN=" + env.UnknownFile,
+	}
+
+	var composeFile, projectName, workDir string
+	if env.Config != nil {
+		composeFile = env.Config.ComposeFile
+		projectName = env.Config.ProjectName
+		workDir = env.Config.BaseDir
+	}
+	if dd, ok := env.Driver.(*DockerDriver); ok && dd != nil {
+		if composeFile == "" {
+			composeFile = dd.ComposeFile
+		}
+		if projectName == "" {
+			projectName = dd.ProjectName
+		}
+		if workDir == "" {
+			workDir = dd.WorkDir
+		}
+	}
+	if composeFile != "" && workDir != "" && !filepath.IsAbs(composeFile) {
+		composeFile = filepath.Join(workDir, composeFile)
+	}
+	if composeFile != "" {
+		extra = append(extra, "KAVACH_COMPOSE_FILE="+composeFile)
+	}
+	if projectName != "" {
+		extra = append(extra, "KAVACH_COMPOSE_PROJECT="+projectName)
+	}
+	if workDir != "" {
+		extra = append(extra, "KAVACH_WORK_DIR="+workDir)
 	}
 
 	acked, failed, unknown := readOutcomeLines(env.AckedFile), readOutcomeLines(env.FailedFile), readOutcomeLines(env.UnknownFile)
@@ -1419,8 +1463,8 @@ func ExportNativeRepro(outDir string, cfg *ComposeConfig, finding Finding) (stri
 
 	// Group actions by step for deterministic reproduction.
 	totalSteps := computeTotalSteps(cfg, sched)
-	serialScripts, parallelScripts, _ := discoverWorkloadScripts(cfg.Workload.Dir)
-	checks, _ := discoverChecks(cfg.Checks.Dir)
+	serialScripts, parallelScripts, _ := discoverWorkloadScripts(resolveComposePath(cfg.BaseDir, cfg.Workload.Dir))
+	checks, _ := discoverChecks(resolveComposePath(cfg.BaseDir, cfg.Checks.Dir))
 
 	// Start background workload scripts if present.
 	if len(parallelScripts) > 0 {

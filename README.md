@@ -96,10 +96,17 @@ Explore multi-arm coding agent runs on real open-source incidents at [benchmark.
 | --- | --- |
 | `kavach init` | Detects Go/TS/Rust drivers, scaffolds `.kavach/{config,invariants}.yaml`, Day-0 `.kavach/map.{json,html}`, and `.github/workflows/kavach.yml` |
 | `kavach doctor` | Static Go & TypeScript/JS audit (<2s): driver init sites, bare clock (`time.Now`/`Date.now`), rand/UUID, detached contexts, and tailored wrap snippet |
+| `kavach rules scan` | Multi-language repo scan (Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, Markdown) for `schema`, `state`, `api`, `writes`, `docs`, `tests`, and `clock` invariant candidates |
+| `kavach rules check` | Evaluates `.kavach/invariants.yaml` across capsules, flags vacuous (`0`-case) rules (`--strict-vacuous`), and runs synthetic mutations (`--mutate`) to detect blind rules |
 | `kavach dev --cmd "..."` | Runs your Go or Node service locally over a temp `KVRING02` ring and writes `.kavach` capsules to `.kavach/capsules/` with no external daemon |
+| `kavach explore <capsule>... --bin <cmd>` | Proactively injects gateway faults, backward/skewed clock jumps, redeliveries, drops, and reorderings against a single build, deduplicating and ddmin-shrinking findings (supports `--without`, `--known-findings`, `--out`) |
+| `kavach shrink <fixture> --bin <cmd>` | Minimizes any failing `.kavach` capsule with delta debugging (`ddmin`), optionally shrinking JSON payload fields (`--shrink-fields`) |
+| `kavach findings [list\|accept]` | Lists or acknowledges known findings in `.kavach/known-findings.yaml` so `kavach explore` separates `new` from `pre-existing` bugs |
+| `kavach report <json>` | Renders `kavach explore`, `diff --json`, or `compose explore --json` output into Markdown/PR/issue reports (`--format md\|pr\|issue\|json`) |
+| `kavach compose [init\|run\|explore]` | Black-box Docker Compose fault exploration (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export) |
 | `kavach map [--auto] [--open]` | Generates & opens a standalone interactive HTML flow canvas (`--watch DIR` serves live updates over SSE) |
 | `kavach replay <fixture> --bin <cmd>` | Deterministically replays a `.kavach` capsule offline (supports `--invariants`, `--until`, `--probe`, `--hold`) |
-| `kavach diff <fixture>... --old <cmd> --new <cmd>` | Proves a fix across mutated retry, gateway fault-injection, clock-shift, and regression variants |
+| `kavach diff <fixture>... --old <cmd> --new <cmd>` | Proves a fix across mutated retry, gateway fault-injection, clock-shift, and regression variants (supports `--without clock,...`) |
 | `kavach skills` / `kavach install-mcp` | 1-command Agent Skills & MCP server setup for Claude Code, Cursor, Codex, and Antigravity |
 
 ## Install CLI
@@ -166,7 +173,7 @@ See [MAP.md](MAP.md) for the `map.json` schema, live `--watch` mode, replay/inva
 
 ## With an AI agent
 
-`kavach mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with seven tools (`kavach_list_incidents`, `kavach_replay`, `kavach_time_travel`, `kavach_diff`, `kavach_contract_show`, `kavach_contract_check`, and `kavach_map`):
+`kavach mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with ten tools (`kavach_list_incidents`, `kavach_replay`, `kavach_time_travel`, `kavach_diff`, `kavach_contract_show`, `kavach_contract_check`, `kavach_map`, `kavach_explore`, `kavach_shrink`, and `kavach_rules_check`):
 
 ```bash
 kavach install-mcp          # configures .mcp.json (or --target claude | cursor)

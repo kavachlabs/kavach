@@ -98,7 +98,7 @@ Add code invariants only when a rule inspects in-memory structures (secondary in
 
 ### Step 1: Write `.kavach/plan/invariants.md` (Before Touching Code)
 
-1. Read `.kavach/invariants.yaml` and `.kavach/plan/state-map.md` (if present); otherwise inspect the service's handlers, drivers, and output sinks first (run `kavach doctor` for Mode 1 services or follow [`../kavach-setup/references/state-map-template.md`](../kavach-setup/references/state-map-template.md) for Mode 2).
+1. Read `.kavach/invariants.yaml` and `.kavach/plan/state-map.md` (if present); otherwise inspect the service's handlers, drivers, and output sinks first (run `kavach rules scan --dir .` to discover `schema`, `state`, `api`, `writes`, `docs`, `tests`, and `clock` invariant candidates, or `kavach doctor` for Mode 1 services / [`../kavach-setup/references/state-map-template.md`](../kavach-setup/references/state-map-template.md) for Mode 2).
 2. Identify concrete domain properties that must always hold:
    - **Idempotency & retry atomicity (`at_most_once_emit` + `on_error_emit_count: 0`):** Re-delivering a message or retrying after a mid-step Redis/Postgres fault never emits duplicate side effects or leaks side effects from failed attempts.
    - **Liveness / anti-lobotomy (`anti_lobotomy`):** Valid inputs keep producing expected downstream messages, HTTP responses, or DB writes instead of being silently swallowed.
@@ -111,11 +111,12 @@ Add code invariants only when a rule inspects in-memory structures (secondary in
 
 1. Add all output-observable rules to **`.kavach/invariants.yaml`** first.
 2. Add code invariants (`kv.Invariant` / `kv.invariant` / Mode-2 handler invariants) only for properties requiring internal state inspection.
-3. Confirm the unmutated build passes all declared invariants on a baseline capsule/journal:
+3. Confirm the unmutated build passes all declared invariants and that every rule is non-vacuous and catches synthetic mutations using `kavach rules check`:
    ```bash
+   kavach rules check <capsule.kavach> --bin "/tmp/baseline" --mutate --strict-vacuous
    kavach replay <capsule.kavach> --bin "/tmp/baseline"
    ```
-   Expect `ok` (or `fixed` on a fixed incident fixture).
+   Expect `passed: true` (`0` vacuous, `0` blind) and `ok` (or `fixed` on a fixed incident fixture).
 
 ### Step 3: Falsify Each Invariant (Millisecond Mutation Sweep)
 

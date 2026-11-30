@@ -983,3 +983,157 @@ func TestFaultProxyMatchByStep(t *testing.T) {
 		t.Fatalf("step 2 request expected 503, got %d", r3.StatusCode)
 	}
 }
+
+func TestParseComposeYAMLAnchorsMergeFlowAndEnvPorts(t *testing.T) {
+	raw := `
+x-postgres-image: &postgres-image
+  image: postgres:16-alpine
+  environment:
+    POSTGRES_USER: postgres
+x-extra-env: &extra-env
+  FOO: from-extra
+  OVERRIDE: from-extra
+x-second-env: &second-env
+  FOO: from-second
+  SECOND_ONLY: ok
+
+services:
+  db:
+    <<: *postgres-image
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U postgres",
+        ]
+    ports:
+      - "${PG_PORT:-5432}:5432"
+  api:
+    image: example/orders:v1
+    command:
+      ["--port", "8080"]
+    environment:
+      <<: [*extra-env, *second-env]
+      OVERRIDE: explicit-wins
+    ports:
+      - "${UNSET_NO_DEFAULT}:8080"
+  pgbouncer:
+    image: bitnami/pgbouncer:latest
+    ports:
+      - "6432:6432"
+    volumes:
+      - ./hack/dev/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./:/app
+      - ./readonly:/ro:ro
+      - ./data/wal:/var/lib/pgbouncer
+`
+	spec, err := ParseComposeSpec([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseComposeSpec failed: %v", err)
+	}
+	db := spec.Services["db"]
+	if db.Image != "postgres:16-alpine" {
+		t.Fatalf("expected merged anchor image on db, got %q", db.Image)
+	}
+	if len(db.Ports) != 1 || db.Ports[0].Published != 5432 || db.Ports[0].Target != 5432 {
+		t.Fatalf("expected ${PG_PORT:-5432}:5432 to resolve to 5432:5432, got %+v", db.Ports)
+	}
+	api := spec.Services["api"]
+	if len(api.Command) != 2 || api.Command[0] != "--port" || api.Command[1] != "8080" {
+		t.Fatalf("expected indented flow command to parse, got %v", api.Command)
+	}
+	if api.Environment["OVERRIDE"] != "explicit-wins" || api.Environment["FOO"] != "from-extra" || api.Environment["SECOND_ONLY"] != "ok" {
+		t.Fatalf("unexpected merged env precedence: %+v", api.Environment)
+	}
+	if len(api.Ports) != 1 || api.Ports[0].Target != 8080 {
+		t.Fatalf("expected unresolved env host port still to parse container port 8080, got %+v", api.Ports)
+	}
+
+	cfg := buildConfigFromSpec("/tmp/compose.yaml", spec)
+	var bouncerSvc ServiceTarget
+	for _, s := range cfg.Services {
+		if s.Name == "pgbouncer" {
+			bouncerSvc = s
+		}
+	}
+	if bouncerSvc.CorruptDir != "./data/wal" {
+		t.Fatalf("expected CorruptDir to skip .ini and :ro mounts and pick ./data/wal, got %q", bouncerSvc.CorruptDir)
+	}
+	for _, p := range cfg.Proxies {
+		if p.Service == "pgbouncer" {
+			t.Fatalf("expected pgbouncer to be classified as infra image with no HTTP proxy, got %+v", p)
+		}
+	}
+}
+
+func TestRunScheduleExportsComposeEnvAndResolvesBaseDir(t *testing.T) {
+	baseDir := t.TempDir()
+	wlDir := filepath.Join(baseDir, DefaultWorkloadDir)
+	chkDir := filepath.Join(baseDir, DefaultChecksDir)
+	if err := os.MkdirAll(wlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(chkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	composeFile := filepath.Join(baseDir, "compose.yaml")
+	if err := os.WriteFile(composeFile, []byte("services:\n  redis:\n    image: redis:7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kavachCfg := filepath.Join(baseDir, DefaultComposeConfig)
+	if err := WriteComposeConfig(kavachCfg, &ComposeConfig{
+		ComposeFile: "compose.yaml",
+		ProjectName: "env-proj",
+		Services:    []ServiceTarget{{Name: "redis", Image: "redis:7", Faultable: true}},
+		Workload:    WorkloadConfig{Dir: DefaultWorkloadDir, Steps: 1},
+		Checks:      ChecksConfig{Dir: DefaultChecksDir},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	envOut := filepath.Join(baseDir, "seen-env.txt")
+	wlScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf 'cwd=%%s\\ncf=%%s\\nproj=%%s\\nwd=%%s\\n' \"$PWD\" \"$KAVACH_COMPOSE_FILE\" \"$KAVACH_COMPOSE_PROJECT\" \"$KAVACH_WORK_DIR\" > %q\n", envOut)
+	if err := os.WriteFile(filepath.Join(wlDir, "serial_step.sh"), []byte(wlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadComposeConfig(kavachCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run from a different working directory than baseDir.
+	origCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDir := t.TempDir()
+	if err := os.Chdir(otherDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origCwd) }()
+
+	drv := NewMockDriver("redis")
+	res, err := RunSchedule(context.Background(), cfg, drv, Schedule{Seed: 1}, ExploreOptions{})
+	if err != nil {
+		t.Fatalf("RunSchedule failed: %v", err)
+	}
+	if !res.Passed {
+		t.Fatalf("expected passing run, got failures: %+v", res.Failures)
+	}
+	rawEnv, err := os.ReadFile(envOut)
+	if err != nil {
+		t.Fatalf("read script output: %v", err)
+	}
+	got := string(rawEnv)
+	resolvedBase, _ := filepath.EvalSymlinks(baseDir)
+	if !strings.Contains(got, "cf="+filepath.Join(baseDir, "compose.yaml")) {
+		t.Fatalf("expected KAVACH_COMPOSE_FILE in env, got:\n%s", got)
+	}
+	if !strings.Contains(got, "proj=env-proj") || !strings.Contains(got, "wd="+baseDir) {
+		t.Fatalf("expected KAVACH_COMPOSE_PROJECT & KAVACH_WORK_DIR in env, got:\n%s", got)
+	}
+	if !strings.Contains(got, "cwd="+baseDir) && (resolvedBase == "" || !strings.Contains(got, "cwd="+resolvedBase)) {
+		t.Fatalf("expected script CWD to be baseDir %q, got:\n%s", baseDir, got)
+	}
+}
