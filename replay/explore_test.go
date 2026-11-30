@@ -321,4 +321,3 @@ func TestExploreWithFindsAmbiguousCommitOnlyBugWithSmallBudget(t *testing.T) {
 		t.Fatalf("expected ambiguous-commit panic signature, got %q", rep.Findings[0].Signature)
 	}
 }
-

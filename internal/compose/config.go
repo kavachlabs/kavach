@@ -162,12 +162,12 @@ type ExploreConfig struct {
 
 // InitResult reports what Init created and discovered.
 type InitResult struct {
-	ComposeFile  string        `json:"compose_file"`
-	ConfigPath   string        `json:"config_path"`
-	WorkloadDir  string        `json:"workload_dir"`
-	ChecksDir    string        `json:"checks_dir"`
-	CreatedFiles []string      `json:"created_files"`
-	Spec         *ComposeSpec  `json:"spec"`
+	ComposeFile  string         `json:"compose_file"`
+	ConfigPath   string         `json:"config_path"`
+	WorkloadDir  string         `json:"workload_dir"`
+	ChecksDir    string         `json:"checks_dir"`
+	CreatedFiles []string       `json:"created_files"`
+	Spec         *ComposeSpec   `json:"spec"`
 	Config       *ComposeConfig `json:"config"`
 }
 

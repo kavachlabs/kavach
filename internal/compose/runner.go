@@ -46,15 +46,15 @@ type RunResult struct {
 
 // Finding represents a confirmed (and optionally shrunk) fault-exploration failure.
 type Finding struct {
-	ID                string         `json:"id"`
-	OriginalSchedule  Schedule       `json:"original_schedule"`
-	MinimalSchedule   Schedule       `json:"minimal_schedule"`
-	Confirmed         bool           `json:"confirmed"`
-	ConfirmSuccesses  int            `json:"confirm_successes"`
-	ConfirmAttempts   int            `json:"confirm_attempts"`
-	InitialResult     RunResult      `json:"initial_result"`
-	MinimalResult     RunResult      `json:"minimal_result"`
-	ShrinkEvaluations int            `json:"shrink_evaluations"`
+	ID                string    `json:"id"`
+	OriginalSchedule  Schedule  `json:"original_schedule"`
+	MinimalSchedule   Schedule  `json:"minimal_schedule"`
+	Confirmed         bool      `json:"confirmed"`
+	ConfirmSuccesses  int       `json:"confirm_successes"`
+	ConfirmAttempts   int       `json:"confirm_attempts"`
+	InitialResult     RunResult `json:"initial_result"`
+	MinimalResult     RunResult `json:"minimal_result"`
+	ShrinkEvaluations int       `json:"shrink_evaluations"`
 }
 
 // ExploreReport summarizes an Explore run.

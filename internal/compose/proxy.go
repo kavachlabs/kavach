@@ -23,10 +23,10 @@ import (
 
 // ProxyFaultRule defines one deterministic fault injection rule on a FaultProxy.
 type ProxyFaultRule struct {
-	AtStep     int    `json:"at_step"`     // 1-based request count (or runner step when MatchByStep is true)
-	Count      int    `json:"count"`       // how many consecutive matches (default 1)
-	Spec       string `json:"spec"`        // timeout, reset, status=503|409, duplicate, reorder, delay=Nms
-	MatchCount int    `json:"-"`           // internal counter for deterministic status rotation
+	AtStep     int    `json:"at_step"` // 1-based request count (or runner step when MatchByStep is true)
+	Count      int    `json:"count"`   // how many consecutive matches (default 1)
+	Spec       string `json:"spec"`    // timeout, reset, status=503|409, duplicate, reorder, delay=Nms
+	MatchCount int    `json:"-"`       // internal counter for deterministic status rotation
 }
 
 // ProxyOptions configures a FaultProxy instance.
@@ -57,12 +57,12 @@ type FaultProxy struct {
 	opts      ProxyOptions
 	targetURL *url.URL
 
-	ln       net.Listener
-	httpSrv  *http.Server
-	client   *http.Client
-	closed   chan struct{}
+	ln        net.Listener
+	httpSrv   *http.Server
+	client    *http.Client
+	closed    chan struct{}
 	closeOnce sync.Once
-	wg       sync.WaitGroup
+	wg        sync.WaitGroup
 
 	reqSeq        atomic.Int64
 	currentStep   atomic.Int64
