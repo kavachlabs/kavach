@@ -14,7 +14,7 @@ description: >
   already reproduces.
 compatibility: Requires the `kavach` CLI on PATH (or `kavach mcp` registered).
 metadata:
-  version: "0.2.0"
+  version: "0.4.0"
 ---
 
 # Fix an Incident with Kavach (`kavach-fix`)
