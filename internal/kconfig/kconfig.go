@@ -14,12 +14,13 @@ import (
 
 // Default git-native .kavach/ paths.
 const (
-	DefaultDir            = ".kavach"
-	DefaultConfigFile     = ".kavach/config.yaml"
-	DefaultInvariantsFile = ".kavach/invariants.yaml"
-	DefaultCapsulesDir    = ".kavach/capsules"
-	DefaultMapJSONFile    = ".kavach/map.json"
-	DefaultMapHTMLFile    = ".kavach/map.html"
+	DefaultDir               = ".kavach"
+	DefaultConfigFile        = ".kavach/config.yaml"
+	DefaultInvariantsFile    = ".kavach/invariants.yaml"
+	DefaultKnownFindingsFile = ".kavach/known-findings.yaml"
+	DefaultCapsulesDir       = ".kavach/capsules"
+	DefaultMapJSONFile       = ".kavach/map.json"
+	DefaultMapHTMLFile       = ".kavach/map.html"
 )
 
 // Supported declarative invariant kinds in .kavach/invariants.yaml.
@@ -28,6 +29,9 @@ const (
 	KindAntiLobotomy   = "anti_lobotomy"
 	KindNonNegative    = "non_negative"
 	KindConservation   = "conservation"
+	KindSometimes      = "sometimes"
+	KindEventually     = "eventually"
+	KindValueKeep      = "value_keep"
 )
 
 // Supported modes and PII scrubbing levels in .kavach/config.yaml.
@@ -72,6 +76,28 @@ type InvariantRule struct {
 	OnErrorEmitCount   *int     `yaml:"on_error_emit_count,omitempty" json:"on_error_emit_count,omitempty"`
 	MinRatioVsBaseline float64  `yaml:"min_ratio_vs_baseline,omitempty" json:"min_ratio_vs_baseline,omitempty"`
 	Expr               string   `yaml:"expr,omitempty" json:"expr,omitempty"`
+	Anchor             string   `yaml:"anchor,omitempty" json:"anchor,omitempty"`
+	Target             string   `yaml:"target,omitempty" json:"target,omitempty"`
+	WithinSteps        int      `yaml:"within_steps,omitempty" json:"within_steps,omitempty"`
+	WithinMS           int64    `yaml:"within_ms,omitempty" json:"within_ms,omitempty"`
+	Match              string   `yaml:"match,omitempty" json:"match,omitempty"`
+	OnceSet            bool     `yaml:"once_set,omitempty" json:"once_set,omitempty"`
+	Value              string   `yaml:"value,omitempty" json:"value,omitempty"`
+}
+
+// KnownFinding records a suppressed or acknowledged finding in
+// .kavach/known-findings.yaml.
+type KnownFinding struct {
+	Signature string `yaml:"signature" json:"signature"`
+	Reason    string `yaml:"reason,omitempty" json:"reason,omitempty"`
+	AddedAt   string `yaml:"added_at,omitempty" json:"added_at,omitempty"`
+	Fixture   string `yaml:"fixture,omitempty" json:"fixture,omitempty"`
+}
+
+// KnownFindingsFile represents .kavach/known-findings.yaml.
+type KnownFindingsFile struct {
+	Service  string         `yaml:"service,omitempty" json:"service,omitempty"`
+	Findings []KnownFinding `yaml:"findings" json:"findings"`
 }
 
 // IntPtr returns a pointer to v (useful for setting InvariantRule.OnErrorEmitCount).
@@ -263,6 +289,35 @@ func (r InvariantRule) Validate() error {
 		if strings.TrimSpace(r.Field) == "" && strings.TrimSpace(r.Expr) == "" {
 			return fmt.Errorf("invariant %q: conservation requires field", r.Name)
 		}
+	case KindSometimes:
+		if strings.TrimSpace(r.Match) == "" && strings.TrimSpace(r.Field) == "" &&
+			strings.TrimSpace(r.Target) == "" && strings.TrimSpace(r.Expr) == "" &&
+			len(r.TargetSinks()) == 0 {
+			return fmt.Errorf("invariant %q: sometimes requires match, field, target, expr, or sink", r.Name)
+		}
+		if r.WithinSteps < 0 {
+			return fmt.Errorf("invariant %q: within_steps must not be negative (%d)", r.Name, r.WithinSteps)
+		}
+		if r.WithinMS < 0 {
+			return fmt.Errorf("invariant %q: within_ms must not be negative (%d)", r.Name, r.WithinMS)
+		}
+	case KindEventually:
+		if strings.TrimSpace(r.Anchor) == "" {
+			return fmt.Errorf("invariant %q: eventually requires anchor", r.Name)
+		}
+		if strings.TrimSpace(r.Target) == "" {
+			return fmt.Errorf("invariant %q: eventually requires target", r.Name)
+		}
+		if r.WithinSteps < 0 {
+			return fmt.Errorf("invariant %q: within_steps must not be negative (%d)", r.Name, r.WithinSteps)
+		}
+		if r.WithinMS < 0 {
+			return fmt.Errorf("invariant %q: within_ms must not be negative (%d)", r.Name, r.WithinMS)
+		}
+	case KindValueKeep:
+		if strings.TrimSpace(r.Field) == "" && strings.TrimSpace(r.Expr) == "" {
+			return fmt.Errorf("invariant %q: value_keep requires field", r.Name)
+		}
 	case "":
 		return fmt.Errorf("invariant %q is missing kind", r.Name)
 	default:
@@ -383,9 +438,68 @@ func decodeInvariantRule(n *yamlNode) (InvariantRule, error) {
 			if r.Expr, err = v.asString(); err != nil {
 				return r, fmt.Errorf("expr: %w", err)
 			}
+		case "anchor":
+			if r.Anchor, err = v.asString(); err != nil {
+				return r, fmt.Errorf("anchor: %w", err)
+			}
+		case "target":
+			if r.Target, err = v.asString(); err != nil {
+				return r, fmt.Errorf("target: %w", err)
+			}
+		case "within_steps":
+			if r.WithinSteps, err = v.asInt(); err != nil {
+				return r, fmt.Errorf("within_steps: %w", err)
+			}
+		case "within_ms":
+			if r.WithinMS, err = asInt64Node(v); err != nil {
+				return r, fmt.Errorf("within_ms: %w", err)
+			}
+		case "match":
+			if r.Match, err = v.asString(); err != nil {
+				return r, fmt.Errorf("match: %w", err)
+			}
+		case "once_set":
+			if r.OnceSet, err = asBoolNode(v); err != nil {
+				return r, fmt.Errorf("once_set: %w", err)
+			}
+		case "value":
+			if r.Value, err = v.asString(); err != nil {
+				return r, fmt.Errorf("value: %w", err)
+			}
 		}
 	}
 	return r, nil
+}
+
+func asInt64Node(n *yamlNode) (int64, error) {
+	if n == nil || n.isNull() {
+		return 0, nil
+	}
+	if n.kind != yamlScalar {
+		return 0, fmt.Errorf("line %d: expected integer", n.line)
+	}
+	v, err := strconv.ParseInt(n.scalar, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("line %d: invalid integer %q", n.line, n.scalar)
+	}
+	return v, nil
+}
+
+func asBoolNode(n *yamlNode) (bool, error) {
+	if n == nil || n.isNull() {
+		return false, nil
+	}
+	if n.kind != yamlScalar {
+		return false, fmt.Errorf("line %d: expected boolean", n.line)
+	}
+	switch strings.ToLower(strings.TrimSpace(n.scalar)) {
+	case "true", "yes", "on", "1":
+		return true, nil
+	case "false", "no", "off", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("line %d: invalid boolean %q", n.line, n.scalar)
+	}
 }
 
 // LoadInvariants reads and parses a .kavach/invariants.yaml file.
@@ -438,6 +552,27 @@ func MarshalInvariants(inv *InvariantsFile) ([]byte, error) {
 		if r.Expr != "" {
 			b.WriteString("    expr: " + formatYAMLScalar(r.Expr) + "\n")
 		}
+		if r.Anchor != "" {
+			b.WriteString("    anchor: " + formatYAMLScalar(r.Anchor) + "\n")
+		}
+		if r.Target != "" {
+			b.WriteString("    target: " + formatYAMLScalar(r.Target) + "\n")
+		}
+		if r.WithinSteps > 0 {
+			b.WriteString("    within_steps: " + strconv.Itoa(r.WithinSteps) + "\n")
+		}
+		if r.WithinMS > 0 {
+			b.WriteString("    within_ms: " + strconv.FormatInt(r.WithinMS, 10) + "\n")
+		}
+		if r.Match != "" {
+			b.WriteString("    match: " + formatYAMLScalar(r.Match) + "\n")
+		}
+		if r.OnceSet {
+			b.WriteString("    once_set: true\n")
+		}
+		if r.Value != "" {
+			b.WriteString("    value: " + formatYAMLScalar(r.Value) + "\n")
+		}
 	}
 	return []byte(b.String()), nil
 }
@@ -453,6 +588,173 @@ func formatFloat(f float64) string {
 // WriteInvariants writes inv as YAML to path, creating parent directories as needed.
 func WriteInvariants(path string, inv *InvariantsFile) error {
 	b, err := MarshalInvariants(inv)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
+// FindKnownFindingsFile returns filepath.Join(dir, DefaultKnownFindingsFile)
+// if that file exists and is not a directory, or "" otherwise.
+func FindKnownFindingsFile(dir string) string {
+	if dir == "" {
+		dir = "."
+	}
+	p := filepath.Join(dir, DefaultKnownFindingsFile)
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	return p
+}
+
+// Validate checks a single KnownFinding for validity.
+func (f KnownFinding) Validate() error {
+	if strings.TrimSpace(f.Signature) == "" {
+		return errors.New("known finding is missing signature")
+	}
+	return nil
+}
+
+// Validate checks KnownFindingsFile and all contained findings for validity.
+func (kf *KnownFindingsFile) Validate() error {
+	if kf == nil {
+		return errors.New("kconfig: nil known findings file")
+	}
+	seen := make(map[string]bool, len(kf.Findings))
+	for i, f := range kf.Findings {
+		if err := f.Validate(); err != nil {
+			return fmt.Errorf("kconfig: finding[%d]: %w", i, err)
+		}
+		key := f.Signature + "\x00" + f.Fixture
+		if seen[key] {
+			return fmt.Errorf("kconfig: duplicate known finding signature %q", f.Signature)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// ParseKnownFindings parses YAML bytes into a validated KnownFindingsFile.
+func ParseKnownFindings(data []byte) (*KnownFindingsFile, error) {
+	root, err := parseYAML(data)
+	if err != nil {
+		return nil, fmt.Errorf("kconfig: parse known-findings.yaml: %w", err)
+	}
+	if root.kind != yamlMap {
+		return nil, errors.New("kconfig: parse known-findings.yaml: root must be a YAML mapping")
+	}
+	out := &KnownFindingsFile{}
+	for _, k := range root.keys {
+		v := root.fields[k]
+		switch k {
+		case "service":
+			if out.Service, err = v.asString(); err != nil {
+				return nil, fmt.Errorf("kconfig: service: %w", err)
+			}
+		case "findings":
+			if v.isNull() {
+				continue
+			}
+			if v.kind != yamlSeq {
+				return nil, fmt.Errorf("kconfig: findings: line %d: expected list", v.line)
+			}
+			for idx, item := range v.items {
+				f, err := decodeKnownFinding(item)
+				if err != nil {
+					return nil, fmt.Errorf("kconfig: findings[%d]: %w", idx, err)
+				}
+				out.Findings = append(out.Findings, f)
+			}
+		}
+	}
+	if err := out.Validate(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func decodeKnownFinding(n *yamlNode) (KnownFinding, error) {
+	if n == nil || n.kind != yamlMap {
+		line := 0
+		if n != nil {
+			line = n.line
+		}
+		return KnownFinding{}, fmt.Errorf("line %d: expected finding mapping", line)
+	}
+	var f KnownFinding
+	var err error
+	for _, k := range n.keys {
+		v := n.fields[k]
+		switch k {
+		case "signature":
+			if f.Signature, err = v.asString(); err != nil {
+				return f, fmt.Errorf("signature: %w", err)
+			}
+		case "reason":
+			if f.Reason, err = v.asString(); err != nil {
+				return f, fmt.Errorf("reason: %w", err)
+			}
+		case "added_at":
+			if f.AddedAt, err = v.asString(); err != nil {
+				return f, fmt.Errorf("added_at: %w", err)
+			}
+		case "fixture":
+			if f.Fixture, err = v.asString(); err != nil {
+				return f, fmt.Errorf("fixture: %w", err)
+			}
+		}
+	}
+	return f, nil
+}
+
+// LoadKnownFindings reads and parses a .kavach/known-findings.yaml file.
+func LoadKnownFindings(path string) (*KnownFindingsFile, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseKnownFindings(b)
+}
+
+// MarshalKnownFindings renders kf as clean, deterministic YAML.
+func MarshalKnownFindings(kf *KnownFindingsFile) ([]byte, error) {
+	if err := kf.Validate(); err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	if kf.Service != "" {
+		b.WriteString("service: " + formatYAMLScalar(kf.Service) + "\n")
+	}
+	if len(kf.Findings) == 0 {
+		b.WriteString("findings: []\n")
+		return []byte(b.String()), nil
+	}
+	b.WriteString("findings:\n")
+	for i, f := range kf.Findings {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("  - signature: " + formatYAMLScalar(f.Signature) + "\n")
+		if f.Reason != "" {
+			b.WriteString("    reason: " + formatYAMLScalar(f.Reason) + "\n")
+		}
+		if f.AddedAt != "" {
+			b.WriteString("    added_at: " + formatYAMLScalar(f.AddedAt) + "\n")
+		}
+		if f.Fixture != "" {
+			b.WriteString("    fixture: " + formatYAMLScalar(f.Fixture) + "\n")
+		}
+	}
+	return []byte(b.String()), nil
+}
+
+// WriteKnownFindings writes kf as YAML to path, creating parent directories as needed.
+func WriteKnownFindings(path string, kf *KnownFindingsFile) error {
+	b, err := MarshalKnownFindings(kf)
 	if err != nil {
 		return err
 	}

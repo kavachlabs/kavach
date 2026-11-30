@@ -225,3 +225,172 @@ func TestParseEmptyInvariantsAndValidationErrors(t *testing.T) {
 		t.Errorf("expected not-exist error, got %v", err)
 	}
 }
+
+func TestParseAndMarshalNewInvariantModalities(t *testing.T) {
+	raw := `
+service: payments
+invariants:
+  - name: refund_sometimes_seen
+    kind: sometimes
+    sink: kafka:events
+    match: '$.type == "refund"'
+    value: refund
+
+  - name: order_eventually_settled
+    kind: eventually
+    sinks: [kafka:orders, kafka:settlements]
+    anchor: '$.status == "created"'
+    target: '$.status == "settled"'
+    within_steps: 5
+    within_ms: 15000
+
+  - name: currency_never_changes
+    kind: value_keep
+    sink: ledger:entries
+    key: $.order_id
+    field: $.currency
+    once_set: true
+    value: USD
+`
+	inv, err := kconfig.ParseInvariants([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseInvariants failed: %v", err)
+	}
+	want := &kconfig.InvariantsFile{
+		Service: "payments",
+		Invariants: []kconfig.InvariantRule{
+			{
+				Name:  "refund_sometimes_seen",
+				Kind:  kconfig.KindSometimes,
+				Sink:  "kafka:events",
+				Match: `$.type == "refund"`,
+				Value: "refund",
+			},
+			{
+				Name:        "order_eventually_settled",
+				Kind:        kconfig.KindEventually,
+				Sinks:       []string{"kafka:orders", "kafka:settlements"},
+				Anchor:      `$.status == "created"`,
+				Target:      `$.status == "settled"`,
+				WithinSteps: 5,
+				WithinMS:    15000,
+			},
+			{
+				Name:    "currency_never_changes",
+				Kind:    kconfig.KindValueKeep,
+				Sink:    "ledger:entries",
+				Key:     "$.order_id",
+				Field:   "$.currency",
+				OnceSet: true,
+				Value:   "USD",
+			},
+		},
+	}
+	if !reflect.DeepEqual(inv, want) {
+		t.Fatalf("parsed mismatch:\ngot  %+v\nwant %+v", inv, want)
+	}
+
+	b, err := kconfig.MarshalInvariants(inv)
+	if err != nil {
+		t.Fatalf("MarshalInvariants failed: %v", err)
+	}
+	back, err := kconfig.ParseInvariants(b)
+	if err != nil {
+		t.Fatalf("round-trip ParseInvariants failed: %v\n%s", err, b)
+	}
+	if !reflect.DeepEqual(back, want) {
+		t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v\nyaml:\n%s", back, want, b)
+	}
+
+	badNew := []string{
+		"invariants:\n  - name: s\n    kind: sometimes\n",
+		"invariants:\n  - name: s\n    kind: sometimes\n    match: ok\n    within_steps: -1\n",
+		"invariants:\n  - name: e\n    kind: eventually\n    target: done\n",
+		"invariants:\n  - name: e\n    kind: eventually\n    anchor: start\n",
+		"invariants:\n  - name: e\n    kind: eventually\n    anchor: start\n    target: done\n    within_ms: -5\n",
+		"invariants:\n  - name: e\n    kind: eventually\n    anchor: start\n    target: done\n    within_steps: -2\n",
+		"invariants:\n  - name: v\n    kind: value_keep\n",
+		"invariants:\n  - name: v\n    kind: value_keep\n    field: $.a\n    once_set: maybe\n",
+		"invariants:\n  - name: e\n    kind: eventually\n    anchor: a\n    target: b\n    within_ms: notnum\n",
+	}
+	for _, s := range badNew {
+		if _, err := kconfig.ParseInvariants([]byte(s)); err == nil {
+			t.Errorf("expected error for invalid new invariant %q", s)
+		}
+	}
+}
+
+func TestKnownFindingsParseMarshalAndIO(t *testing.T) {
+	raw := `
+service: ledger
+findings:
+  - signature: "clock:wall_ttl:lease.go:42"
+    reason: "Legacy metrics timestamp only, not used for lease expiry"
+    added_at: "2026-11-30T10:00:00Z"
+    fixture: testdata/lease.kavach
+
+  - signature: "writes:no_idempotency:handler.go:88"
+    reason: "Read-only webhook validation endpoint"
+    added_at: "2026-11-30T10:05:00Z"
+`
+	kf, err := kconfig.ParseKnownFindings([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseKnownFindings failed: %v", err)
+	}
+	want := &kconfig.KnownFindingsFile{
+		Service: "ledger",
+		Findings: []kconfig.KnownFinding{
+			{
+				Signature: "clock:wall_ttl:lease.go:42",
+				Reason:    "Legacy metrics timestamp only, not used for lease expiry",
+				AddedAt:   "2026-11-30T10:00:00Z",
+				Fixture:   "testdata/lease.kavach",
+			},
+			{
+				Signature: "writes:no_idempotency:handler.go:88",
+				Reason:    "Read-only webhook validation endpoint",
+				AddedAt:   "2026-11-30T10:05:00Z",
+			},
+		},
+	}
+	if !reflect.DeepEqual(kf, want) {
+		t.Fatalf("parsed mismatch:\ngot  %+v\nwant %+v", kf, want)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, kconfig.DefaultKnownFindingsFile)
+	if err := kconfig.WriteKnownFindings(path, kf); err != nil {
+		t.Fatalf("WriteKnownFindings failed: %v", err)
+	}
+	if found := kconfig.FindKnownFindingsFile(dir); found != path {
+		t.Fatalf("FindKnownFindingsFile = %q, want %q", found, path)
+	}
+	loaded, err := kconfig.LoadKnownFindings(path)
+	if err != nil {
+		t.Fatalf("LoadKnownFindings failed: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, want) {
+		t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v", loaded, want)
+	}
+
+	// Empty findings round-trip.
+	empty, err := kconfig.ParseKnownFindings([]byte("service: demo\nfindings: []\n"))
+	if err != nil || empty.Service != "demo" || len(empty.Findings) != 0 {
+		t.Fatalf("empty known findings failed: %+v, %v", empty, err)
+	}
+
+	// Validation errors.
+	badKF := []string{
+		"findings:\n  - reason: missing sig\n",
+		"findings:\n  - signature: dup\n  - signature: dup\n",
+		"\tservice: bad\n",
+	}
+	for _, s := range badKF {
+		if _, err := kconfig.ParseKnownFindings([]byte(s)); err == nil {
+			t.Errorf("expected error for known findings %q", s)
+		}
+	}
+	if _, err := kconfig.LoadKnownFindings(filepath.Join(t.TempDir(), "missing.yaml")); !os.IsNotExist(err) {
+		t.Errorf("expected not-exist error, got %v", err)
+	}
+}

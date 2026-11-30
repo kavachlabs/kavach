@@ -152,6 +152,9 @@ type Result struct {
 	EnvChanges []EnvChange `json:"environment_changes,omitempty"`
 	// Invariants are the names of the invariants the handler declared.
 	Invariants []string `json:"invariants,omitempty"`
+	// InvariantStats records per-rule evaluation counts and status for
+	// declarative invariants.
+	InvariantStats []InvariantStat `json:"invariant_stats,omitempty"`
 	// Changed and Unreached are set only for a replay with feature steps
 	// (SPEC.md §6.4): the feature steps whose outputs differ from the recorded
 	// ones, and the seqs of those whose outputs do not.
@@ -300,6 +303,7 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 		baseline = recordBaselineOutputs(steps)
 	}
 	declEval := newDeclarativeEvaluator(declRules, baseline)
+	defer declEval.attachStats(res)
 	for _, st := range steps {
 		if st.marker != nil {
 			res.Recorded = &Failure{Seq: st.input.Seq, Kind: st.marker.Kind, Message: st.marker.Message}
@@ -442,6 +446,7 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 				env.lastClock = r.UnixNanos
 			}
 		}
+		declEval.observeStep(st, env.lastClock)
 
 		if nd, ok := pv.(nondeterminism); ok && panicked {
 			res.Steps = append(res.Steps, sr)
