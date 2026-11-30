@@ -1,0 +1,898 @@
+package replay
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/kavachlabs/kavach/internal/kconfig"
+	"github.com/kavachlabs/kavach/journal"
+	kavach "github.com/kavachlabs/kavach/sdk/go"
+)
+
+// DefaultExploreBudget is the default number of variant schedules evaluated by
+// ExploreWith when ExploreOptions.Budget <= 0.
+const DefaultExploreBudget = 64
+
+// ExploreFinding statuses relative to .kavach/known-findings.yaml.
+const (
+	FindingStatusNew         = "new"
+	FindingStatusPreExisting = "pre-existing"
+	FindingStatusFixed       = "fixed"
+)
+
+// ExploreOptions configures single-build proactive exploration in ExploreWith.
+type ExploreOptions struct {
+	// Budget bounds the total number of perturbed schedules evaluated across all
+	// supplied journals (0 defaults to DefaultExploreBudget).
+	Budget int
+	// Seed seeds deterministic schedule selection and compound fault generation
+	// (0 defaults to 1).
+	Seed int64
+	// ExcludeKinds lists mutation kinds (gateway_fault, clock, field, pair,
+	// move, drop, duplicate) to omit during exploration.
+	ExcludeKinds []string
+	// InvariantsPath optionally loads declarative invariants from YAML.
+	InvariantsPath string
+	// Invariants are inline declarative invariant rules evaluated alongside
+	// InvariantsPath rules and handler-declared invariants.
+	Invariants []kconfig.InvariantRule
+	// KnownFindingsPath optionally loads .kavach/known-findings.yaml to
+	// classify findings as new, pre-existing, or fixed.
+	KnownFindingsPath string
+	// KnownFindings overrides loading from KnownFindingsPath when non-nil.
+	KnownFindings *kconfig.KnownFindingsFile
+	// NoShrink disables automatic ddmin shrinking of unique findings.
+	NoShrink bool
+	// ShrinkFields enables payload JSON field minimization when shrinking.
+	ShrinkFields bool
+	// Parallel bounds concurrent replay evaluations (<= 1 runs sequentially).
+	Parallel int
+	// FixtureNames optionally gives display/path names corresponding 1:1 with
+	// the journals slice for reporting and known-findings fixture matching.
+	FixtureNames []string
+}
+
+// ExploreFinding describes one deduplicated failure discovered (or a known
+// finding marked fixed) during ExploreWith.
+type ExploreFinding struct {
+	ID            string           `json:"id"`
+	Signature     string           `json:"signature"`
+	Status        string           `json:"status"` // "new", "pre-existing", "fixed"
+	Reason        string           `json:"reason,omitempty"`
+	Fixture       string           `json:"fixture,omitempty"`
+	Mutation      string           `json:"mutation,omitempty"`
+	Kind          string           `json:"kind,omitempty"`
+	Failure       string           `json:"failure,omitempty"`
+	Verdict       string           `json:"verdict,omitempty"`
+	Detail        string           `json:"detail,omitempty"`
+	Seq           *uint64          `json:"seq,omitempty"`
+	HitCount      int              `json:"hit_count"`
+	OriginalSteps int              `json:"original_steps,omitempty"`
+	ShrunkSteps   int              `json:"shrunk_steps,omitempty"`
+	Shrunk        bool             `json:"shrunk,omitempty"`
+	ShrinkEvals   int              `json:"shrink_evaluations,omitempty"`
+	SavedFile     string           `json:"saved_file,omitempty"`
+	Journal       *journal.Journal `json:"-"`
+	Result        *Result          `json:"-"`
+}
+
+// ExploreReport summarizes an ExploreWith run across one or more capsules.
+type ExploreReport struct {
+	Seed            int64            `json:"seed"`
+	Budget          int              `json:"budget"`
+	SchedulesRun    int              `json:"schedules_run"`
+	CapsulesScanned int              `json:"capsules_scanned"`
+	UniqueFindings  int              `json:"unique_findings"`
+	NewFindings     int              `json:"new_findings"`
+	PreExisting     int              `json:"pre_existing_findings"`
+	FixedFindings   int              `json:"fixed_findings"`
+	TotalFailures   int              `json:"total_failures"`
+	Passed          bool             `json:"passed"`
+	Findings        []ExploreFinding `json:"findings"`
+	Fixed           []ExploreFinding `json:"fixed,omitempty"`
+	InvariantStats  []InvariantStat  `json:"invariant_stats,omitempty"`
+	ExcludeKinds    []string         `json:"exclude_kinds,omitempty"`
+	Summary         string           `json:"summary"`
+}
+
+var (
+	sigRFC3339RE = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?`)
+	sigDateRE    = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`)
+	sigUUIDRE    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	sigSeqRE     = regexp.MustCompile(`(?i)\bseq(?:\s*[:=]\s*|\s+)\d+\b`)
+	sigAtSeqRE   = regexp.MustCompile(`@\d+\b`)
+	sigHexRE     = regexp.MustCompile(`\b(?:0[xX][0-9a-fA-F]+|[0-9a-fA-F]{16,})\b`)
+	sigNumRE     = regexp.MustCompile(`(?:(?:^|[\s=:(\[,<>])[+-]?\d+|\b\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?`)
+	sigSpaceRE   = regexp.MustCompile(`\s+`)
+)
+
+// NormalizeSignatureText canonicalizes variable runtime literals (timestamps,
+// dates, UUIDs, step seq numbers, hex hashes, and numeric values) so equivalent
+// failure modes collapse to a single deterministic signature.
+func NormalizeSignatureText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = sigRFC3339RE.ReplaceAllString(s, "<ts>")
+	s = sigUUIDRE.ReplaceAllString(s, "<uuid>")
+	s = sigDateRE.ReplaceAllString(s, "<date>")
+	s = sigSeqRE.ReplaceAllString(s, "seq <seq>")
+	s = sigAtSeqRE.ReplaceAllString(s, "@<seq>")
+	s = sigHexRE.ReplaceAllString(s, "<hex>")
+	s = sigNumRE.ReplaceAllStringFunc(s, func(m string) string {
+		if len(m) > 0 {
+			switch m[0] {
+			case ' ', '\t', '\n', '\r', '=', ':', '(', '[', ',', '<', '>':
+				return m[:1] + "<num>"
+			}
+		}
+		return "<num>"
+	})
+	s = sigSpaceRE.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+// FailureSignature computes a normalized, deduplication-ready failure signature
+// for a non-passing replay Result, or "" if res passed.
+func FailureSignature(res *Result) string {
+	if res == nil || res.Passed() {
+		return ""
+	}
+	switch res.Status {
+	case StatusStillFailing:
+		if len(res.Steps) > 0 {
+			last := res.Steps[len(res.Steps)-1]
+			switch {
+			case last.Crash != "":
+				return "crash: " + NormalizeSignatureText(last.Crash)
+			case last.Timeout != "":
+				return "timeout: " + NormalizeSignatureText(last.Timeout)
+			case last.Panic != "":
+				return "panic: " + NormalizeSignatureText(last.Panic)
+			case last.Error != "":
+				return "error: " + NormalizeSignatureText(last.Error)
+			}
+		}
+		if res.Detail != "" {
+			return "still_failing: " + NormalizeSignatureText(res.Detail)
+		}
+		return "still_failing"
+	case StatusInvariantViolated:
+		name := res.Invariant
+		if name == "" {
+			name = "unknown"
+		}
+		if res.Detail != "" {
+			return fmt.Sprintf("invariant(%s): %s", name, NormalizeSignatureText(res.Detail))
+		}
+		return fmt.Sprintf("invariant(%s)", name)
+	case StatusNondeterministic:
+		if res.Detail != "" {
+			return "nondeterministic: " + NormalizeSignatureText(res.Detail)
+		}
+		return "nondeterministic"
+	case StatusDiverged:
+		if res.Detail != "" {
+			return "diverged: " + NormalizeSignatureText(res.Detail)
+		}
+		return "diverged"
+	default:
+		if res.Detail != "" {
+			return string(res.Status) + ": " + NormalizeSignatureText(res.Detail)
+		}
+		return string(res.Status)
+	}
+}
+
+type exploreCandidate struct {
+	fixture        string
+	journal        *journal.Journal
+	kind           string
+	mutation       string
+	stepsCount     int
+	evalBaseline   map[string]int
+	shrinkBaseline map[string]int
+}
+
+// Explore runs single-build proactive exploration in process using newHandler.
+func Explore(journals []*journal.Journal, newHandler func() kavach.Handler, opts ExploreOptions) (*ExploreReport, error) {
+	ropts := Options{InvariantsPath: opts.InvariantsPath, Invariants: opts.Invariants}
+	return ExploreWith(journals, func(j *journal.Journal) (*Result, error) {
+		return RunWith(j, newHandler, ropts)
+	}, opts)
+}
+
+// ExploreWith probes a single build across seeded fault, clock, ordering, and
+// boundary field schedules derived from journals, deduplicating failures by
+// normalized FailureSignature, classifying them against known-findings.yaml,
+// and ddmin-shrinking unique findings unless opts.NoShrink is true.
+func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreOptions) (*ExploreReport, error) {
+	if replayFn == nil {
+		return nil, errors.New("kavach: ExploreWith requires a non-nil replayFn")
+	}
+	if len(journals) == 0 {
+		return nil, errors.New("kavach: ExploreWith requires at least one journal")
+	}
+	for i, j := range journals {
+		if j == nil {
+			return nil, fmt.Errorf("kavach: journal[%d] is nil", i)
+		}
+	}
+
+	declRules, err := resolveInvariantRules(opts.InvariantsPath, opts.Invariants)
+	if err != nil {
+		return nil, err
+	}
+
+	knownFile := opts.KnownFindings
+	if knownFile == nil && opts.KnownFindingsPath != "" {
+		kf, err := kconfig.LoadKnownFindings(opts.KnownFindingsPath)
+		if err != nil {
+			return nil, fmt.Errorf("kavach: loading known findings %s: %w", opts.KnownFindingsPath, err)
+		}
+		knownFile = kf
+	}
+
+	budget := opts.Budget
+	if budget <= 0 {
+		budget = DefaultExploreBudget
+	}
+	seed := opts.Seed
+	if seed == 0 {
+		seed = 1
+	}
+	excluded := excludedKindSet(opts.ExcludeKinds)
+
+	report := &ExploreReport{
+		Seed:            seed,
+		Budget:          budget,
+		CapsulesScanned: len(journals),
+		Passed:          true,
+		Findings:        []ExploreFinding{},
+		ExcludeKinds:    append([]string(nil), opts.ExcludeKinds...),
+	}
+
+	fixtureNameFor := func(i int) string {
+		if i < len(opts.FixtureNames) && opts.FixtureNames[i] != "" {
+			return opts.FixtureNames[i]
+		}
+		if journals[i].Header.Meta.Service != "" {
+			return journals[i].Header.Meta.Service
+		}
+		return fmt.Sprintf("capsule-%d", i+1)
+	}
+
+	// Track aggregated InvariantStats across baseline & explored runs.
+	aggStats := newInvariantStatAggregator(declRules)
+
+	// Deduplication index by normalized FailureSignature.
+	seenSigs := map[string]int{}
+	matchedKnown := map[int]bool{}
+
+	matchKnown := func(sig, fixture string) (reason string, ok bool) {
+		if knownFile == nil {
+			return "", false
+		}
+		for i, kf := range knownFile.Findings {
+			if kf.Signature != sig {
+				continue
+			}
+			if kf.Fixture != "" && fixture != "" && kf.Fixture != fixture && filepath.Base(kf.Fixture) != filepath.Base(fixture) {
+				continue
+			}
+			matchedKnown[i] = true
+			return kf.Reason, true
+		}
+		return "", false
+	}
+
+	recordFailure := func(cand exploreCandidate, res *Result) error {
+		report.TotalFailures++
+		sig := FailureSignature(res)
+		if idx, dup := seenSigs[sig]; dup {
+			report.Findings[idx].HitCount++
+			return nil
+		}
+
+		findingJ := cand.journal
+		findingRes := res
+		origSteps := cand.stepsCount
+		shrunkSteps := cand.stepsCount
+		wasShrunk := false
+		shrinkEvals := 0
+
+		if !opts.NoShrink && origSteps > 0 {
+			sr, sErr := ShrinkWith(cand.journal, replayFn, ShrinkOptions{
+				InvariantsPath:  opts.InvariantsPath,
+				Invariants:      opts.Invariants,
+				ShrinkFields:    opts.ShrinkFields,
+				BaselineOutputs: cand.shrinkBaseline,
+				TargetFailure:   failureOf(res),
+			})
+			if sErr == nil && sr != nil && sr.Shrunk != nil && sr.Result != nil && !sr.Result.Passed() {
+				findingJ = sr.Shrunk
+				findingRes = sr.Result
+				origSteps = sr.OriginalSteps
+				shrunkSteps = sr.ShrunkSteps
+				shrinkEvals = sr.Evaluations
+				wasShrunk = sr.MinimizedSteps || sr.MinimizedFaults || sr.MinimizedClocks || sr.MinimizedFields
+			}
+		}
+
+		status := FindingStatusNew
+		reason := ""
+		if r, ok := matchKnown(sig, cand.fixture); ok {
+			status = FindingStatusPreExisting
+			reason = r
+			report.PreExisting++
+		} else {
+			report.NewFindings++
+			report.Passed = false
+		}
+
+		id := fmt.Sprintf("finding-%02d", len(report.Findings)+1)
+		f := ExploreFinding{
+			ID:            id,
+			Signature:     sig,
+			Status:        status,
+			Reason:        reason,
+			Fixture:       cand.fixture,
+			Mutation:      cand.mutation,
+			Kind:          cand.kind,
+			Failure:       failureOf(findingRes),
+			Verdict:       findingRes.String(),
+			Detail:        findingRes.Detail,
+			Seq:           findingRes.Seq,
+			HitCount:      1,
+			OriginalSteps: origSteps,
+			ShrunkSteps:   shrunkSteps,
+			Shrunk:        wasShrunk,
+			ShrinkEvals:   shrinkEvals,
+			Journal:       findingJ,
+			Result:        findingRes,
+		}
+		seenSigs[sig] = len(report.Findings)
+		report.Findings = append(report.Findings, f)
+		return nil
+	}
+
+	// Step 1: Run clean baseline replays and gather per-journal candidate streams.
+	rng := rand.New(rand.NewSource(seed))
+	var streams [][]exploreCandidate
+
+	for ji, j := range journals {
+		fxName := fixtureNameFor(ji)
+		baseBaseline := baselineForJournal(j)
+		baseRes, err := replayFn(j)
+		if err != nil {
+			return nil, fmt.Errorf("kavach: baseline replay (%s): %w", fxName, err)
+		}
+		if baseRes == nil {
+			return nil, fmt.Errorf("kavach: baseline replay (%s) returned nil result", fxName)
+		}
+		applyDeclarativeInvariants(baseRes, declRules, baseBaseline)
+		aggStats.observe(baseRes.InvariantStats)
+
+		_, _, origSteps, err := variantSource(j)
+		if err != nil {
+			return nil, fmt.Errorf("kavach: parse %s: %w", fxName, err)
+		}
+
+		if !baseRes.Passed() {
+			if err := recordFailure(exploreCandidate{
+				fixture:        fxName,
+				journal:        j,
+				kind:           "baseline",
+				mutation:       "clean baseline replay",
+				stepsCount:     len(origSteps),
+				evalBaseline:   baseBaseline,
+				shrinkBaseline: baseBaseline,
+			}, baseRes); err != nil {
+				return nil, err
+			}
+		}
+
+		jStreams := buildExploreStreams(j, fxName, origSteps, excluded, budget, rng)
+		streams = append(streams, jStreams...)
+	}
+
+	// Step 2: Interleave candidates across streams up to budget.
+	schedule := interleaveExploreCandidates(streams, budget)
+	report.SchedulesRun = len(schedule)
+
+	if len(schedule) > 0 {
+		results := make([]*Result, len(schedule))
+		if err := parallel(len(schedule), opts.Parallel, func(i int) error {
+			c := schedule[i]
+			res, err := replayFn(c.journal)
+			if err != nil {
+				return fmt.Errorf("kavach: explore replay (%s, %s): %w", c.fixture, c.mutation, err)
+			}
+			if res == nil {
+				return fmt.Errorf("kavach: explore replay (%s, %s) returned nil result", c.fixture, c.mutation)
+			}
+			applyDeclarativeInvariants(res, declRules, c.evalBaseline)
+			results[i] = res
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+
+		for i, c := range schedule {
+			res := results[i]
+			aggStats.observe(res.InvariantStats)
+			if !res.Passed() {
+				if err := recordFailure(c, res); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	// Step 3: Identify any known findings that were not observed (fixed).
+	if knownFile != nil {
+		scannedSet := map[string]bool{}
+		for i := range journals {
+			n := fixtureNameFor(i)
+			scannedSet[n] = true
+			scannedSet[filepath.Base(n)] = true
+		}
+		for i, kf := range knownFile.Findings {
+			if matchedKnown[i] {
+				continue
+			}
+			if kf.Fixture != "" && len(opts.FixtureNames) > 0 && !scannedSet[kf.Fixture] && !scannedSet[filepath.Base(kf.Fixture)] {
+				continue
+			}
+			report.Fixed = append(report.Fixed, ExploreFinding{
+				ID:        fmt.Sprintf("fixed-%02d", len(report.Fixed)+1),
+				Signature: kf.Signature,
+				Status:    FindingStatusFixed,
+				Reason:    kf.Reason,
+				Fixture:   kf.Fixture,
+			})
+		}
+	}
+
+	report.UniqueFindings = len(report.Findings)
+	report.FixedFindings = len(report.Fixed)
+	report.InvariantStats = aggStats.finalize()
+	report.Summary = fmt.Sprintf("%d schedule(s) across %d capsule(s): %d unique finding(s) (%d new, %d pre-existing, %d fixed)",
+		report.SchedulesRun, report.CapsulesScanned, report.UniqueFindings, report.NewFindings, report.PreExisting, report.FixedFindings)
+	return report, nil
+}
+
+func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, excluded map[string]bool, budget int, rng *rand.Rand) [][]exploreCandidate {
+	if len(origSteps) == 0 {
+		return nil
+	}
+	snap, env, _, err := variantSource(j)
+	if err != nil {
+		return nil
+	}
+
+	var streams [][]exploreCandidate
+
+	// If j already carries a failure marker, include standard incident variants
+	// with ambiguous-commit and stale-read fault injection enabled.
+	hasMarker := false
+	for _, st := range origSteps {
+		if st.marker != nil {
+			hasMarker = true
+			break
+		}
+	}
+	if hasMarker {
+		if ivs, err := VariantsWithOptions(j, VariantOptions{
+			ExcludeKinds:           excludedKeysSlice(excluded),
+			IncludeAmbiguousCommit: true,
+			IncludeStaleReads:      true,
+		}); err == nil && len(ivs) > 0 {
+			var incStream []exploreCandidate
+			for _, vj := range ivs {
+				_, _, vsteps, _ := variantSource(vj)
+				k := vj.Header.Meta.Variant.Kind
+				var base map[string]int
+				if k == KindGatewayFault || k == KindClock || k == KindDuplicate {
+					base = computeStepBaseline(origSteps, 0, len(origSteps), -1)
+				}
+				incStream = append(incStream, exploreCandidate{
+					fixture:        fxName,
+					journal:        vj,
+					kind:           k,
+					mutation:       vj.Header.Meta.Variant.Mutation,
+					stepsCount:     len(vsteps),
+					evalBaseline:   base,
+					shrinkBaseline: base,
+				})
+			}
+			if len(incStream) > 0 {
+				streams = append(streams, incStream)
+			}
+		}
+	}
+
+	// Gateway fault stream (includes primary/double/alt faults, clock+fault,
+	// history-drop+fault, field+fault, ambiguous-commit, and stale reads),
+	// keeping trailing steps intact for full-trace invariants.
+	if !excluded[KindGatewayFault] {
+		bundles, err := baselineFaultBundlesWithOptions(j, max(budget, MaxCandidates), FaultVariantOptions{
+			ExcludeKinds:           excludedKeysSlice(excluded),
+			IncludeAmbiguousCommit: true,
+			IncludeStaleReads:      true,
+		})
+		if err == nil && len(bundles) > 0 {
+			var gwCore, gwAmbStale []exploreCandidate
+			for _, b := range bundles {
+				_, _, vsteps, _ := variantSource(b.journal)
+				mut := b.journal.Header.Meta.Variant.Mutation
+				ec := exploreCandidate{
+					fixture:        fxName,
+					journal:        b.journal,
+					kind:           KindGatewayFault,
+					mutation:       mut,
+					stepsCount:     len(vsteps),
+					evalBaseline:   b.baseline,
+					shrinkBaseline: b.baseline,
+				}
+				if strings.Contains(mut, "ambiguous-commit") || strings.Contains(mut, staleReadMutationTag) {
+					gwAmbStale = append(gwAmbStale, ec)
+				} else {
+					gwCore = append(gwCore, ec)
+				}
+			}
+			if len(gwCore) > 0 {
+				streams = append(streams, gwCore)
+			}
+			if len(gwAmbStale) > 0 {
+				streams = append(streams, gwAmbStale)
+			}
+		}
+	}
+
+	// Per-kind streams across all steps (from last step backward, interleaved).
+	perKind := map[string][]exploreCandidate{}
+	kindOrder := []string{KindClock, KindDuplicate, KindDrop, KindMove, KindField, KindPair}
+
+	fopts := FaultVariantOptions{
+		ExcludeKinds:           excludedKeysSlice(excluded),
+		IncludeAmbiguousCommit: true,
+		IncludeStaleReads:      true,
+	}
+	for k := len(origSteps) - 1; k >= 0; k-- {
+		classes, activeKinds := candidatesFiltered(origSteps, k, mutationOpts{signPreserving: false}, excluded, fopts)
+		prefixBase := computeStepBaseline(origSteps, 0, k+1, -1)
+		for ci, kind := range activeKinds {
+			if kind == KindGatewayFault {
+				continue // already covered with full tail above
+			}
+			cands := classes[ci]
+			if len(cands) == 0 {
+				continue
+			}
+			var evalBase map[string]int
+			if kind == KindClock || kind == KindDuplicate || kind == KindMove {
+				evalBase = prefixBase
+			}
+			for _, c := range cands {
+				info := journal.Variant{
+					ID:       len(perKind[kind]) + 1,
+					Mutation: c.mutation,
+					Kind:     kind,
+				}
+				vj := buildVariant(j.Header.Meta, snap, env, c.steps, info)
+				perKind[kind] = append(perKind[kind], exploreCandidate{
+					fixture:        fxName,
+					journal:        vj,
+					kind:           kind,
+					mutation:       c.mutation,
+					stepsCount:     len(c.steps),
+					evalBaseline:   evalBase,
+					shrinkBaseline: evalBase,
+				})
+			}
+		}
+	}
+
+	for _, kind := range kindOrder {
+		if cs := perKind[kind]; len(cs) > 0 {
+			streams = append(streams, cs)
+		}
+	}
+
+	// Seeded compound schedules combining multiple fault classes (e.g., clock
+	// skew + duplicate/drop/field/gateway fault) so seed variations explore
+	// multi-fault interactions deterministically.
+	if compound := buildSeededCompoundCandidates(j, fxName, snap, env, origSteps, perKind, excluded, budget, rng); len(compound) > 0 {
+		streams = append(streams, compound)
+	}
+
+	return streams
+}
+
+func buildSeededCompoundCandidates(
+	j *journal.Journal,
+	fxName string,
+	snap, env *journal.Record,
+	origSteps []*step,
+	perKind map[string][]exploreCandidate,
+	excluded map[string]bool,
+	budget int,
+	rng *rand.Rand,
+) []exploreCandidate {
+	if rng == nil || len(origSteps) == 0 {
+		return nil
+	}
+	maxCompound := max(4, budget/4)
+	if maxCompound > 24 {
+		maxCompound = 24
+	}
+
+	var out []exploreCandidate
+	for n := 0; n < maxCompound; n++ {
+		k := rng.Intn(len(origSteps))
+		base := make([]vstep, len(origSteps))
+		for i, st := range origSteps {
+			base[i] = vstep{input: st.input.Clone(), reads: cloneRecordsSlice(st.reads), incident: i == k}
+		}
+
+		var parts []string
+		// 1. Optional clock perturbation.
+		if !excluded[KindClock] && hasAnyClockReads(base) {
+			clocks := clockShifts(base[:k+1], k)
+			if len(clocks) > 0 {
+				pick := clocks[rng.Intn(len(clocks))]
+				for i := 0; i <= k && i < len(pick.steps); i++ {
+					base[i].reads = pick.steps[i].reads
+				}
+				parts = append(parts, pick.mutation)
+			}
+		}
+
+		// 2. Optional field perturbation on step k (or drop/dup on earlier step).
+		appliedSecond := false
+		if !excluded[KindField] && rng.Intn(2) == 0 {
+			fms := fieldMutationsWith(base[:k+1], k, mutationOpts{signPreserving: false})
+			if len(fms) > 0 {
+				pick := fms[rng.Intn(len(fms))]
+				base[k].input.Data = pick.steps[k].input.Data
+				parts = append(parts, pick.mutation)
+				appliedSecond = true
+			}
+		}
+		if !appliedSecond && !excluded[KindDuplicate] {
+			dups := duplicates(base[:k+1], k)
+			if len(dups) > 0 {
+				pick := dups[rng.Intn(len(dups))]
+				tail := cloneSteps(base[k+1:])
+				base = append(cloneSteps(pick.steps), tail...)
+				parts = append(parts, pick.mutation)
+				appliedSecond = true
+			}
+		}
+		if !appliedSecond && !excluded[KindDrop] && k > 0 {
+			dropIdx := rng.Intn(k)
+			parts = append(parts, fmt.Sprintf("input seq %d dropped", base[dropIdx].input.Seq))
+			base = append(cloneSteps(base[:dropIdx]), base[dropIdx+1:]...)
+			appliedSecond = true
+		}
+
+		// 3. Optional gateway fault on a step with gateway calls.
+		if !excluded[KindGatewayFault] {
+			var gwStepIdxs []int
+			for si, st := range base {
+				for _, r := range st.reads {
+					if r.Type == journal.TypeGateway && r.Error == "" {
+						gwStepIdxs = append(gwStepIdxs, si)
+						break
+					}
+				}
+			}
+			if len(gwStepIdxs) > 0 {
+				si := gwStepIdxs[rng.Intn(len(gwStepIdxs))]
+				var gwReadIdxs []int
+				for ri, r := range base[si].reads {
+					if r.Type == journal.TypeGateway && r.Error == "" {
+						gwReadIdxs = append(gwReadIdxs, ri)
+					}
+				}
+				if len(gwReadIdxs) > 0 {
+					ri := gwReadIdxs[rng.Intn(len(gwReadIdxs))]
+					gw := base[si].reads[ri].Gateway
+					errMsg := transientFaultForGateway(gw)
+					faulted := vstep{
+						input:    base[si].input.Clone(),
+						reads:    cloneReadsWithFault(base[si].reads, ri, errMsg),
+						incident: false,
+					}
+					retry := vstep{
+						input:    base[si].input.Clone(),
+						reads:    cloneReadsShiftClock(base[si].reads, 100*time.Millisecond),
+						incident: true,
+					}
+					nextBase := make([]vstep, 0, len(base)+1)
+					nextBase = append(nextBase, base[:si]...)
+					nextBase = append(nextBase, faulted, retry)
+					nextBase = append(nextBase, base[si+1:]...)
+					base = nextBase
+					parts = append(parts, fmt.Sprintf("%s on %s: %s + redelivery", gatewayFaultMutationPrefix, gw, errMsg))
+				}
+			}
+		}
+
+		if len(parts) < 2 {
+			continue
+		}
+		kind := "compound"
+		if !excluded[KindGatewayFault] && hasAnyGatewayFault(base) {
+			kind = KindGatewayFault
+		}
+		desc := "seeded compound: " + strings.Join(parts, " + ")
+		info := journal.Variant{
+			ID:       n + 1,
+			Mutation: desc,
+			Kind:     kind,
+		}
+		vj := buildVariant(j.Header.Meta, snap, env, base, info)
+		out = append(out, exploreCandidate{
+			fixture:    fxName,
+			journal:    vj,
+			kind:       kind,
+			mutation:   desc,
+			stepsCount: len(base),
+		})
+	}
+	return out
+}
+
+func interleaveExploreCandidates(streams [][]exploreCandidate, budget int) []exploreCandidate {
+	if budget <= 0 || len(streams) == 0 {
+		return nil
+	}
+	out := make([]exploreCandidate, 0, budget)
+	for round := 0; len(out) < budget; round++ {
+		added := false
+		for _, st := range streams {
+			if round < len(st) && len(out) < budget {
+				cand := st[round]
+				if cand.journal != nil && cand.journal.Header.Meta.Variant != nil {
+					// Copy Meta.Variant ID sequentially for clean numbering.
+					cj := *cand.journal
+					meta := cj.Header.Meta
+					vcopy := *meta.Variant
+					vcopy.ID = len(out) + 1
+					meta.Variant = &vcopy
+					cj.Header.Meta = meta
+					cand.journal = &cj
+				}
+				out = append(out, cand)
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	return out
+}
+
+func excludedKeysSlice(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for _, k := range kinds {
+		if m[k] {
+			out = append(out, k)
+		}
+	}
+	for k := range m {
+		known := false
+		for _, std := range kinds {
+			if k == std {
+				known = true
+				break
+			}
+		}
+		if !known {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+type invariantStatAggregator struct {
+	order []string
+	byKey map[string]*InvariantStat
+}
+
+func newInvariantStatAggregator(rules []kconfig.InvariantRule) *invariantStatAggregator {
+	agg := &invariantStatAggregator{
+		order: make([]string, 0, len(rules)),
+		byKey: make(map[string]*InvariantStat, len(rules)),
+	}
+	for _, r := range rules {
+		agg.order = append(agg.order, r.Name)
+		agg.byKey[r.Name] = &InvariantStat{
+			Name:   r.Name,
+			Kind:   r.Kind,
+			Status: InvariantStatusVacuous,
+		}
+		if r.Kind == kconfig.KindSometimes {
+			agg.byKey[r.Name].Status = InvariantStatusNotExercised
+		}
+	}
+	return agg
+}
+
+func (a *invariantStatAggregator) observe(stats []InvariantStat) {
+	for _, st := range stats {
+		cur, ok := a.byKey[st.Name]
+		if !ok {
+			copySt := st
+			a.order = append(a.order, st.Name)
+			a.byKey[st.Name] = &copySt
+			continue
+		}
+		cur.Cases += st.Cases
+		if statPriority(st.Status) > statPriority(cur.Status) {
+			cur.Status = st.Status
+			if st.Detail != "" {
+				cur.Detail = st.Detail
+			}
+		} else if cur.Detail == "" && st.Detail != "" {
+			cur.Detail = st.Detail
+		}
+	}
+}
+
+func statPriority(status string) int {
+	switch status {
+	case InvariantStatusViolated:
+		return 4
+	case InvariantStatusHolds:
+		return 3
+	case InvariantStatusNotExercised:
+		return 2
+	case InvariantStatusVacuous:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (a *invariantStatAggregator) finalize() []InvariantStat {
+	if len(a.order) == 0 {
+		return nil
+	}
+	out := make([]InvariantStat, 0, len(a.order))
+	for _, name := range a.order {
+		st := *a.byKey[name]
+		if st.Status == InvariantStatusViolated {
+			out = append(out, st)
+			continue
+		}
+		if st.Cases > 0 {
+			st.Status = InvariantStatusHolds
+			st.Detail = ""
+		} else if st.Kind == kconfig.KindSometimes {
+			st.Status = InvariantStatusNotExercised
+			if st.Detail == "" {
+				st.Detail = "sometimes condition never matched across explored runs"
+			}
+		} else {
+			st.Status = InvariantStatusVacuous
+			if st.Detail == "" {
+				st.Detail = "rule evaluated 0 cases across explored runs"
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}

@@ -2,6 +2,7 @@ package replay
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -9,7 +10,55 @@ import (
 	"github.com/kavachlabs/kavach/journal"
 )
 
-const gatewayFaultMutationPrefix = "gateway fault"
+const (
+	gatewayFaultMutationPrefix = "gateway fault"
+	staleReadMutationTag       = "stale read"
+)
+
+// FaultVariantOptions configure gateway fault-injection variant generation.
+type FaultVariantOptions struct {
+	// ExcludeKinds lists mutation kinds (e.g. KindGatewayFault, KindClock,
+	// KindDrop, KindField) to omit.
+	ExcludeKinds []string
+	// IncludeAmbiguousCommit enables ambiguous-commit retry fault variants on
+	// write-like gateway calls (Attempt 1 timeout/EOF/reset -> Attempt 2
+	// post-commit conflict).
+	IncludeAmbiguousCommit bool
+	// IncludeStaleReads enables stale/reordered read injection variants when
+	// >= 2 reads share (gateway, normalized_op).
+	IncludeStaleReads bool
+}
+
+var ambiguousAttempt1Errors = []string{
+	"context deadline exceeded",
+	"EOF",
+	"connection reset by peer",
+}
+
+var writeLikeGatewayVerbs = map[string]bool{
+	"INSERT": true,
+	"UPDATE": true,
+	"DELETE": true,
+	"POST":   true,
+	"PUT":    true,
+	"SET":    true,
+	"HSET":   true,
+}
+
+func postCommitConflictForGateway(gateway string) string {
+	drv := driverOf(gateway)
+	if isSQLGateway(gateway) {
+		return "ERROR: duplicate key value violates unique constraint (SQLSTATE 23505)"
+	}
+	switch drv {
+	case "http", "https":
+		return "409 Conflict"
+	case "redis":
+		return "ERR key already exists"
+	default:
+		return "409 Conflict"
+	}
+}
 
 // transientFaultForGateway returns the primary realistic transient error
 // injected for a gateway call during driver-level fault & retry mutation.
@@ -67,6 +116,13 @@ func isFaultInjectionVariant(j *journal.Journal) bool {
 	}
 	v := j.Header.Meta.Variant
 	return v.Kind == KindGatewayFault || strings.HasPrefix(v.Mutation, gatewayFaultMutationPrefix)
+}
+
+func isStaleReadVariant(j *journal.Journal) bool {
+	if !isFaultInjectionVariant(j) {
+		return false
+	}
+	return strings.Contains(j.Header.Meta.Variant.Mutation, ": "+staleReadMutationTag+" (")
 }
 
 // isRetryableFaultAttempt reports whether step idx inside a fault-injection
@@ -147,7 +203,11 @@ func cloneReadsShiftClock(reads []journal.Record, delta time.Duration) []journal
 // for step k inside base[0..k] (used by Variants on incident journals that
 // contain Gateway calls). Returns nil if base[k] has no healthy Gateway reads.
 func gatewayFaults(base []vstep, origSteps []*step, k int) []candidate {
-	raw := faultCandidatesForStep(base, origSteps, k, false)
+	return gatewayFaultsWithOptions(base, origSteps, k, FaultVariantOptions{})
+}
+
+func gatewayFaultsWithOptions(base []vstep, origSteps []*step, k int, opts FaultVariantOptions) []candidate {
+	raw := faultCandidatesForStep(base, origSteps, k, false, opts)
 	if len(raw) == 0 {
 		return nil
 	}
@@ -164,7 +224,12 @@ func gatewayFaults(base []vstep, origSteps []*step, k int) []candidate {
 // step and immediately redelivers the identical input with the original
 // recorded gateway responses.
 func BaselineFaultVariants(j *journal.Journal, limit int) ([]*journal.Journal, error) {
-	bundles, err := baselineFaultBundles(j, limit)
+	return BaselineFaultVariantsWithOptions(j, limit, FaultVariantOptions{})
+}
+
+// BaselineFaultVariantsWithOptions is BaselineFaultVariants configured by opts.
+func BaselineFaultVariantsWithOptions(j *journal.Journal, limit int, opts FaultVariantOptions) ([]*journal.Journal, error) {
+	bundles, err := baselineFaultBundlesWithOptions(j, limit, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -176,6 +241,13 @@ func BaselineFaultVariants(j *journal.Journal, limit int) ([]*journal.Journal, e
 }
 
 func baselineFaultBundles(j *journal.Journal, limit int) ([]variantBundle, error) {
+	return baselineFaultBundlesWithOptions(j, limit, FaultVariantOptions{})
+}
+
+func baselineFaultBundlesWithOptions(j *journal.Journal, limit int, opts FaultVariantOptions) ([]variantBundle, error) {
+	if excludedKindSet(opts.ExcludeKinds)[KindGatewayFault] {
+		return nil, nil
+	}
 	if limit <= 0 {
 		limit = MaxCandidates
 	}
@@ -195,7 +267,7 @@ func baselineFaultBundles(j *journal.Journal, limit int) ([]variantBundle, error
 	// step and driver gets covered early).
 	var perStep [][]faultCandidate
 	for sIdx := len(steps) - 1; sIdx >= 0; sIdx-- {
-		cs := faultCandidatesForStep(base, steps, sIdx, true)
+		cs := faultCandidatesForStep(base, steps, sIdx, true, opts)
 		if len(cs) > 0 {
 			perStep = append(perStep, cs)
 		}
@@ -231,7 +303,11 @@ func baselineFaultBundles(j *journal.Journal, limit int) ([]variantBundle, error
 // fault-injection + redelivery schedules for step sIdx.
 // When keepTail is true (healthy baseline capsules), steps after sIdx are
 // preserved so full-trace invariants (like anti_lobotomy) remain accurate.
-func faultCandidatesForStep(base []vstep, origSteps []*step, sIdx int, keepTail bool) []faultCandidate {
+func faultCandidatesForStep(base []vstep, origSteps []*step, sIdx int, keepTail bool, opts FaultVariantOptions) []faultCandidate {
+	excluded := excludedKindSet(opts.ExcludeKinds)
+	if excluded[KindGatewayFault] {
+		return nil
+	}
 	st := base[sIdx]
 	type gwSlot struct {
 		readIdx       int
@@ -325,6 +401,51 @@ func faultCandidatesForStep(base []vstep, origSteps []*step, sIdx int, keepTail 
 		return out
 	}
 
+	makeAmbiguousCommitSteps := func(prefix []vstep, faultReadIdx int, attempt1Err, conflictErr string, tail []vstep) []vstep {
+		out := make([]vstep, 0, len(prefix)+2+len(tail))
+		for _, p := range prefix {
+			cp := p
+			cp.incident = false
+			out = append(out, cp)
+		}
+		a1Reads := cloneReadsWithFault(st.reads, faultReadIdx, attempt1Err)
+		out = append(out, vstep{input: st.input.Clone(), reads: a1Reads, incident: false})
+
+		a2Reads := cloneReadsWithFault(st.reads, faultReadIdx, conflictErr)
+		a2Reads = cloneReadsShiftClock(a2Reads, 100*time.Millisecond)
+		out = append(out, vstep{input: st.input.Clone(), reads: a2Reads, incident: true})
+
+		for _, t := range tail {
+			ct := t
+			ct.incident = false
+			out = append(out, ct)
+		}
+		return out
+	}
+
+	makeStaleReadSteps := func(prefix []vstep, readIdx int, staleResp []byte, tail []vstep) []vstep {
+		out := make([]vstep, 0, len(prefix)+1+len(tail))
+		for _, p := range prefix {
+			cp := p
+			cp.incident = false
+			out = append(out, cp)
+		}
+		reads := make([]journal.Record, len(st.reads))
+		for i, r := range st.reads {
+			reads[i] = r.Clone()
+		}
+		reads[readIdx].Response = append([]byte(nil), staleResp...)
+		reads[readIdx].Error = ""
+		out = append(out, vstep{input: st.input.Clone(), reads: reads, incident: true})
+
+		for _, t := range tail {
+			ct := t
+			ct.incident = false
+			out = append(out, ct)
+		}
+		return out
+	}
+
 	var tail []vstep
 	if keepTail && sIdx+1 < len(base) {
 		tail = base[sIdx+1:]
@@ -381,7 +502,7 @@ func faultCandidatesForStep(base []vstep, origSteps []*step, sIdx int, keepTail 
 	}
 
 	// Group 4: Primary transient fault + clock shifts (only when clock reads exist).
-	if hasAnyClockReads(base) {
+	if !excluded[KindClock] && hasAnyClockReads(base) {
 		faultClockShifts := []struct {
 			d     time.Duration
 			label string
@@ -411,7 +532,7 @@ func faultCandidatesForStep(base []vstep, origSteps []*step, sIdx int, keepTail 
 	}
 
 	// Group 5: Primary transient fault + history drop / prior redelivery (when sIdx > 0).
-	if sIdx > 0 {
+	if !excluded[KindDrop] && sIdx > 0 {
 		var gHist []faultCandidate
 		for d := sIdx - 1; d >= 0; d-- {
 			droppedPrefix := append(cloneSteps(prefix[:d]), prefix[d+1:]...)
@@ -439,46 +560,99 @@ func faultCandidatesForStep(base []vstep, origSteps []*step, sIdx int, keepTail 
 	// copy a unique-per-step identifier/key from another step (which would
 	// create an artificial cross-step duplicate key collision under
 	// at_most_once_emit).
-	fieldCands := fieldMutationsWith(base[:sIdx+1], sIdx, mutationOpts{signPreserving: true})
-	if len(fieldCands) > 0 {
-		var gFields []faultCandidate
-		added := 0
-		const maxFieldMuts = 20
-		for _, fc := range fieldCands {
-			if added >= maxFieldMuts {
-				break
+	if !excluded[KindField] {
+		fieldCands := fieldMutationsWith(base[:sIdx+1], sIdx, mutationOpts{signPreserving: true})
+		if len(fieldCands) > 0 {
+			var gFields []faultCandidate
+			added := 0
+			const maxFieldMuts = 20
+			for _, fc := range fieldCands {
+				if added >= maxFieldMuts {
+					break
+				}
+				// Skip field removals on fault-injection variants so required schema
+				// keys aren't stripped before the handler even reaches the gateway.
+				if strings.HasSuffix(fc.mutation, " removed") {
+					continue
+				}
+				mutData := fc.steps[sIdx].input.Data
+				if introducesCrossStepKeyCollision(base, sIdx, mutData) {
+					continue
+				}
+				added++
+				mutLabel := fc.mutation
+				if idx := strings.Index(mutLabel, ": "); idx >= 0 {
+					mutLabel = mutLabel[idx+2:]
+				}
+				for _, sl := range deepSlots {
+					errMsg := transientFaultForGateway(sl.gateway)
+					desc := fmt.Sprintf("%s on step seq %d (%s #%d): %s + redelivery (%s)",
+						gatewayFaultMutationPrefix, st.input.Seq, sl.gateway, sl.callNum, errMsg, mutLabel)
+					gFields = append(gFields, faultCandidate{
+						cand:     candidate{mutation: desc, steps: makeSteps(prefix, 1, sl.readIdx, errMsg, mutData, 0, tail)},
+						baseline: fullBaseline,
+					})
+				}
 			}
-			// Skip field removals on fault-injection variants so required schema
-			// keys aren't stripped before the handler even reaches the gateway.
-			if strings.HasSuffix(fc.mutation, " removed") {
-				continue
+			if len(gFields) > 0 {
+				groups = append(groups, gFields)
 			}
-			mutData := fc.steps[sIdx].input.Data
-			if introducesCrossStepKeyCollision(base, sIdx, mutData) {
-				continue
-			}
-			added++
-			mutLabel := fc.mutation
-			if idx := strings.Index(mutLabel, ": "); idx >= 0 {
-				mutLabel = mutLabel[idx+2:]
-			}
-			for _, sl := range deepSlots {
-				errMsg := transientFaultForGateway(sl.gateway)
-				desc := fmt.Sprintf("%s on step seq %d (%s #%d): %s + redelivery (%s)",
-					gatewayFaultMutationPrefix, st.input.Seq, sl.gateway, sl.callNum, errMsg, mutLabel)
-				gFields = append(gFields, faultCandidate{
-					cand:     candidate{mutation: desc, steps: makeSteps(prefix, 1, sl.readIdx, errMsg, mutData, 0, tail)},
+		}
+	}
+
+	// Group 7: Ambiguous-commit retries on write-like gateway calls:
+	// Attempt 1 injects timeout/EOF/reset, Attempt 2 returns post-commit conflict.
+	if opts.IncludeAmbiguousCommit {
+		var gAmb []faultCandidate
+		for _, attempt1Err := range ambiguousAttempt1Errors {
+			for _, sl := range slots {
+				if !isWriteLikeGatewayCall(st.reads[sl.readIdx]) {
+					continue
+				}
+				conflictErr := postCommitConflictForGateway(sl.gateway)
+				desc := fmt.Sprintf("%s on step seq %d (%s #%d): ambiguous-commit (%s -> %s)",
+					gatewayFaultMutationPrefix, st.input.Seq, sl.gateway, sl.callNum, attempt1Err, conflictErr)
+				gAmb = append(gAmb, faultCandidate{
+					cand:     candidate{mutation: desc, steps: makeAmbiguousCommitSteps(prefix, sl.readIdx, attempt1Err, conflictErr, tail)},
 					baseline: fullBaseline,
 				})
 			}
 		}
-		if len(gFields) > 0 {
-			groups = append(groups, gFields)
+		if len(gAmb) > 0 {
+			groups = append(groups, gAmb)
+		}
+	}
+
+	// Group 8: Stale/reordered read injection when >=2 reads share (gateway, normalized_op).
+	if opts.IncludeStaleReads {
+		var gStale []faultCandidate
+		for _, sl := range slots {
+			cur := st.reads[sl.readIdx]
+			if isWriteLikeGatewayCall(cur) {
+				continue
+			}
+			opKey, ok := staleReadOpKey(cur)
+			if !ok {
+				continue
+			}
+			earlier := collectEarlierReads(base, sIdx, sl.readIdx, cur, opKey)
+			for _, er := range earlier {
+				desc := fmt.Sprintf("%s on step seq %d (%s #%d): %s (replayed seq %d response)",
+					gatewayFaultMutationPrefix, st.input.Seq, sl.gateway, sl.callNum, staleReadMutationTag, er.Seq)
+				gStale = append(gStale, faultCandidate{
+					cand:     candidate{mutation: desc, steps: makeStaleReadSteps(prefix, sl.readIdx, er.Response, tail)},
+					baseline: fullBaseline,
+				})
+			}
+		}
+		if len(gStale) > 0 {
+			groups = append(groups, gStale)
 		}
 	}
 
 	// Interleave across groups so early candidates test diverse fault classes
-	// (primary, double-retry, alt faults, clock shifts, history drops, field mutations).
+	// (primary, double-retry, alt faults, clock shifts, history drops, field mutations,
+	// ambiguous-commit, stale reads).
 	var out []faultCandidate
 	for i := 0; ; i++ {
 		more := false
@@ -568,4 +742,157 @@ func introducesCrossStepKeyCollision(base []vstep, sIdx int, mutData []byte) boo
 		}
 	}
 	return false
+}
+
+func firstUpperWord(s string) string {
+	fields := strings.Fields(strings.TrimSpace(s))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToUpper(fields[0])
+}
+
+func gatewayVerb(r journal.Record) string {
+	if op, ok := gatewayNormalizedOp(r.Gateway, r.Request); ok {
+		if w := firstUpperWord(op); w != "" {
+			return w
+		}
+	}
+	trimmed := bytes.TrimSpace(r.Request)
+	drv := driverOf(r.Gateway)
+	if len(trimmed) > 0 {
+		switch trimmed[0] {
+		case '{':
+			var m map[string]any
+			if json.Unmarshal(trimmed, &m) == nil {
+				for _, k := range []string{"method", "cmd", "command", "op", "normalized_op", "sql", "query", "statement"} {
+					if s, ok := m[k].(string); ok {
+						if w := firstUpperWord(s); w != "" {
+							return w
+						}
+					}
+				}
+			}
+		case '[':
+			var arr []any
+			if json.Unmarshal(trimmed, &arr) == nil && len(arr) > 0 {
+				if s, ok := arr[0].(string); ok {
+					if w := firstUpperWord(s); w != "" {
+						return w
+					}
+				}
+			}
+		default:
+			if drv == "redis" || drv == "http" || drv == "https" {
+				if w := firstUpperWord(string(trimmed)); w != "" {
+					return w
+				}
+			}
+		}
+	}
+	if idx := strings.IndexByte(r.Gateway, ':'); idx >= 0 {
+		rest := strings.TrimSpace(r.Gateway[idx+1:])
+		if w := firstUpperWord(rest); w != "" {
+			if slash := strings.IndexByte(w, '/'); slash > 0 {
+				w = w[:slash]
+			}
+			return w
+		}
+	}
+	return ""
+}
+
+func isWriteLikeGatewayCall(r journal.Record) bool {
+	return writeLikeGatewayVerbs[gatewayVerb(r)]
+}
+
+func canonicalGatewayName(gw string) string {
+	switch driverOf(gw) {
+	case "redis", "pg", "pgx", "postgres", "postgresql", "sql", "mysql", "sqlite", "http", "https":
+		return strings.ToLower(strings.TrimSpace(gw))
+	default:
+		return strings.TrimSpace(gw)
+	}
+}
+
+func staleReadOpKey(r journal.Record) (string, bool) {
+	gw := canonicalGatewayName(r.Gateway)
+	if op, ok := gatewayNormalizedOp(r.Gateway, r.Request); ok {
+		return gw + "|" + op, true
+	}
+	trimmed := bytes.TrimSpace(r.Request)
+	drv := driverOf(r.Gateway)
+	if drv == "redis" && len(trimmed) > 0 {
+		if trimmed[0] == '[' {
+			var arr []any
+			if json.Unmarshal(trimmed, &arr) == nil && len(arr) > 0 {
+				if s, ok := arr[0].(string); ok && strings.TrimSpace(s) != "" {
+					return gw + "|" + strings.ToUpper(strings.TrimSpace(s)), true
+				}
+			}
+		} else if w := firstUpperWord(string(trimmed)); w != "" {
+			return gw + "|" + w, true
+		}
+	}
+	if (drv == "http" || drv == "https") && strings.Contains(r.Gateway, ":") {
+		idx := strings.IndexByte(r.Gateway, ':')
+		if rest := strings.TrimSpace(r.Gateway[idx+1:]); rest != "" {
+			if qi := strings.IndexByte(rest, '?'); qi >= 0 {
+				rest = rest[:qi]
+			}
+			return gw + "|" + rest, true
+		}
+	}
+	return "", false
+}
+
+func collectEarlierReads(base []vstep, sIdx, readIdx int, cur journal.Record, opKey string) []journal.Record {
+	var exactReq, sameOp []journal.Record
+	consider := func(er journal.Record) {
+		if er.Type != journal.TypeGateway || er.Error != "" {
+			return
+		}
+		if bytes.Equal(er.Response, cur.Response) {
+			return
+		}
+		erKey, ok := staleReadOpKey(er)
+		if !ok || erKey != opKey {
+			return
+		}
+		if bytes.Equal(er.Request, cur.Request) {
+			exactReq = append(exactReq, er)
+		} else {
+			sameOp = append(sameOp, er)
+		}
+	}
+	for j := readIdx - 1; j >= 0; j-- {
+		consider(base[sIdx].reads[j])
+	}
+	for i := sIdx - 1; i >= 0; i-- {
+		for j := len(base[i].reads) - 1; j >= 0; j-- {
+			consider(base[i].reads[j])
+		}
+	}
+
+	const maxStalePerSlot = 3
+	seen := map[string]bool{}
+	var out []journal.Record
+	add := func(er journal.Record) {
+		if len(out) >= maxStalePerSlot {
+			return
+		}
+		respKey := string(er.Response)
+		if seen[respKey] {
+			return
+		}
+		seen[respKey] = true
+		out = append(out, er)
+	}
+	for _, er := range exactReq {
+		add(er)
+	}
+	for _, er := range sameOp {
+		add(er)
+	}
+	return out
 }

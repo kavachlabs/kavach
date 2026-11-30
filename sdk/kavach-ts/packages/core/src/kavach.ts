@@ -33,6 +33,8 @@ import {
   inputFingerprint,
 } from "./step.js";
 
+export const MARKER_ASSERT = "assert";
+
 export interface StepRunner {
   runStep(input: Input): void | Promise<void>;
 }
@@ -336,6 +338,21 @@ export class Kavach {
   recordOutput(out: Output): void {
     const sc = this.activeStep();
     if (sc) sc.recordOutput(out);
+  }
+
+  sometimes(id: string, cond: boolean): void {
+    const sc = this.activeStep();
+    if (sc) sc.sometimes(id, cond);
+  }
+
+  reachable(id: string): void {
+    const sc = this.activeStep();
+    if (sc) sc.reachable(id);
+  }
+
+  unreachable(id: string): void {
+    const sc = this.activeStep();
+    if (sc) sc.unreachable(id);
   }
 
   nowNanos(): bigint {

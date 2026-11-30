@@ -23,6 +23,7 @@ export {
 
 export {
   Kavach,
+  MARKER_ASSERT,
   init,
   type CodeInvariantFn,
   type ServeTarget,
@@ -137,20 +138,30 @@ export {
 } from "./matcher.js";
 
 export {
+  INVARIANT_STATUS_HOLDS,
+  INVARIANT_STATUS_NOT_EXERCISED,
+  INVARIANT_STATUS_VACUOUS,
+  INVARIANT_STATUS_VIOLATED,
   InvariantEvaluator,
   KIND_ANTI_LOBOTOMY,
   KIND_AT_MOST_ONCE_EMIT,
   KIND_CONSERVATION,
+  KIND_EVENTUALLY,
   KIND_NON_NEGATIVE,
+  KIND_SOMETIMES,
+  KIND_VALUE_KEEP,
   extractJSONPath,
   extractJSONPathNumbers,
   extractJSONPathString,
   loadInvariantsFile,
   parseInvariantsYAML,
   sinkMatches,
+  type InvariantInput,
   type InvariantOutput,
   type InvariantRule,
+  type InvariantStat,
   type InvariantsFile,
+  type RuleStat,
   type StepSnapshot,
   type Violation,
 } from "./invariants.js";

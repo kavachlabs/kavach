@@ -170,6 +170,19 @@ func normalizeKeySegment(s string) string {
 	return strings.Trim(b.String(), "_")
 }
 
+// VariantOptions configure variant generation.
+type VariantOptions struct {
+	// ExcludeKinds lists mutation kinds (e.g. KindClock, KindGatewayFault)
+	// to omit from generated variants.
+	ExcludeKinds []string
+	// IncludeAmbiguousCommit enables ambiguous-commit retry fault variants on
+	// write-like gateway calls.
+	IncludeAmbiguousCommit bool
+	// IncludeStaleReads enables stale/reordered read injection variants when
+	// multiple reads share (gateway, normalized_op).
+	IncludeStaleReads bool
+}
+
 // Variants derives perturbed versions of the incident recorded in j: the
 // failing input with its JSON fields changed, removed or added; the failing
 // input moved earlier; earlier inputs dropped or delivered twice; and the clock
@@ -178,6 +191,11 @@ func normalizeKeySegment(s string) string {
 //
 // It returns no variants when j recorded no failure.
 func Variants(j *journal.Journal) ([]*journal.Journal, error) {
+	return VariantsWithOptions(j, VariantOptions{})
+}
+
+// VariantsWithOptions is Variants configured by opts.
+func VariantsWithOptions(j *journal.Journal, opts VariantOptions) ([]*journal.Journal, error) {
 	snap, env, steps, err := variantSource(j)
 	if err != nil {
 		return nil, err
@@ -192,7 +210,17 @@ func Variants(j *journal.Journal) ([]*journal.Journal, error) {
 	if k < 0 {
 		return nil, nil
 	}
-	return interleave(j.Header.Meta, snap, env, [][][]candidate{candidates(steps, k)}, markerFailure(*steps[k].marker), kinds, MaxCandidates), nil
+	excluded := excludedKindSet(opts.ExcludeKinds)
+	fopts := FaultVariantOptions{
+		ExcludeKinds:           opts.ExcludeKinds,
+		IncludeAmbiguousCommit: opts.IncludeAmbiguousCommit,
+		IncludeStaleReads:      opts.IncludeStaleReads,
+	}
+	classes, activeKinds := candidatesFiltered(steps, k, mutationOpts{}, excluded, fopts)
+	if len(classes) == 0 {
+		return nil, nil
+	}
+	return interleave(j.Header.Meta, snap, env, [][][]candidate{classes}, markerFailure(*steps[k].marker), activeKinds, MaxCandidates), nil
 }
 
 // FeatureVariants derives variants of a journal's feature steps (SPEC.md
@@ -234,19 +262,45 @@ func candidates(steps []*step, k int) [][]candidate {
 }
 
 func candidatesWith(steps []*step, k int, opts mutationOpts) [][]candidate {
+	classes, _ := candidatesFiltered(steps, k, opts, nil, FaultVariantOptions{})
+	return classes
+}
+
+func excludedKindSet(exclude []string) map[string]bool {
+	if len(exclude) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(exclude))
+	for _, k := range exclude {
+		if norm := strings.ToLower(strings.TrimSpace(k)); norm != "" {
+			out[norm] = true
+		}
+	}
+	return out
+}
+
+func candidatesFiltered(steps []*step, k int, opts mutationOpts, excluded map[string]bool, fopts FaultVariantOptions) ([][]candidate, []string) {
 	base := make([]vstep, k+1)
 	for i, st := range steps[:k+1] {
 		base[i] = vstep{input: st.input, reads: st.reads, incident: i == k}
 	}
-	return [][]candidate{
-		fieldMutationsWith(base, k, opts),
-		pairMutationsWith(base, k, opts),
-		moves(base, k),
-		drops(base, k),
-		duplicates(base, k),
-		clockShifts(base, k),
-		gatewayFaults(base, steps, k),
+	var classes [][]candidate
+	var activeKinds []string
+	addClass := func(kind string, cs []candidate) {
+		if excluded[kind] {
+			return
+		}
+		classes = append(classes, cs)
+		activeKinds = append(activeKinds, kind)
 	}
+	addClass(KindField, fieldMutationsWith(base, k, opts))
+	addClass(KindPair, pairMutationsWith(base, k, opts))
+	addClass(KindMove, moves(base, k))
+	addClass(KindDrop, drops(base, k))
+	addClass(KindDuplicate, duplicates(base, k))
+	addClass(KindClock, clockShifts(base, k))
+	addClass(KindGatewayFault, gatewayFaultsWithOptions(base, steps, k, fopts))
+	return classes, activeKinds
 }
 
 // interleave builds up to limit variants, taking the i-th candidate of every
@@ -666,6 +720,24 @@ var relativeClockSkews = []struct {
 	{time.Hour, "+1h"},
 }
 
+var backwardNTPSkews = []struct {
+	d     time.Duration
+	label string
+}{
+	{-500 * time.Millisecond, "-500ms"},
+	{-5 * time.Second, "-5s"},
+	{-5 * time.Minute, "-5m"},
+	{-time.Hour, "-1h"},
+}
+
+var intraStepBackwardSkews = []struct {
+	d     time.Duration
+	label string
+}{
+	{500 * time.Millisecond, "-500ms"},
+	{5 * time.Second, "-5s"},
+}
+
 func hasClockReads(rs []journal.Record) bool {
 	for _, r := range rs {
 		if r.Type == journal.TypeClock {
@@ -675,38 +747,143 @@ func hasClockReads(rs []journal.Record) bool {
 	return false
 }
 
+func shiftAllClocks(base []vstep, deltaNanos int64) []vstep {
+	s := cloneSteps(base)
+	for i := range s {
+		reads := make([]journal.Record, len(s[i].reads))
+		for j, r := range s[i].reads {
+			if r.Type == journal.TypeClock {
+				r.UnixNanos += deltaNanos
+			}
+			reads[j] = r
+		}
+		s[i].reads = reads
+	}
+	return s
+}
+
+func shiftStepClocks(base []vstep, k int, deltaNanos int64) []vstep {
+	s := cloneSteps(base)
+	reads := make([]journal.Record, len(s[k].reads))
+	for j, r := range s[k].reads {
+		if r.Type == journal.TypeClock {
+			r.UnixNanos += deltaNanos
+		}
+		reads[j] = r
+	}
+	s[k].reads = reads
+	return s
+}
+
+func referenceClockNanos(base []vstep, k int) (int64, bool) {
+	for _, r := range base[k].reads {
+		if r.Type == journal.TypeClock {
+			return r.UnixNanos, true
+		}
+	}
+	for i := k - 1; i >= 0; i-- {
+		for j := len(base[i].reads) - 1; j >= 0; j-- {
+			if base[i].reads[j].Type == journal.TypeClock {
+				return base[i].reads[j].UnixNanos, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func calendarBoundaryCandidates(base []vstep, k int) []candidate {
+	refNanos, ok := referenceClockNanos(base, k)
+	if !ok {
+		return nil
+	}
+	refTime := time.Unix(0, refNanos).UTC()
+	y, m, d := refTime.Date()
+	boundaries := []struct {
+		label string
+		at    time.Time
+	}{
+		{"@day", time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)},
+		{"@month", time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC)},
+		{"@year", time.Date(y+1, time.January, 1, 0, 0, 0, 0, time.UTC)},
+		{"@hour", refTime.Truncate(time.Hour).Add(time.Hour)},
+	}
+	straddles := []struct {
+		suffix string
+		offset time.Duration
+	}{
+		{"", 0},
+		{"-2s", -2 * time.Second},
+		{"+2s", 2 * time.Second},
+	}
+	var out []candidate
+	for _, st := range straddles {
+		for _, b := range boundaries {
+			target := b.at.Add(st.offset)
+			delta := target.UnixNano() - refNanos
+			label := b.label + st.suffix
+			out = append(out, candidate{
+				mutation: "calendar boundary clock jump " + label,
+				steps:    shiftAllClocks(base, delta),
+			})
+		}
+	}
+	return out
+}
+
 func clockShifts(base []vstep, k int) []candidate {
 	var out []candidate
 	for _, off := range clockOffsets {
-		s := cloneSteps(base)
-		for i := range s {
-			reads := make([]journal.Record, len(s[i].reads))
-			for j, r := range s[i].reads {
-				if r.Type == journal.TypeClock {
-					r.UnixNanos += int64(off.d)
-				}
-				reads[j] = r
-			}
-			s[i].reads = reads
-		}
-		out = append(out, candidate{"clock shifted by " + off.label, s})
+		out = append(out, candidate{"clock shifted by " + off.label, shiftAllClocks(base, int64(off.d))})
 	}
+
+	var subGroups [][]candidate
 	if k > 0 && hasClockReads(base[k].reads) {
-		maxPriorClock, hasPriorClock := maxClockInSteps(base[:k])
+		var rel []candidate
 		for _, skew := range relativeClockSkews {
-			s := cloneSteps(base)
-			reads := make([]journal.Record, len(s[k].reads))
-			for j, r := range s[k].reads {
-				if r.Type == journal.TypeClock {
-					r.UnixNanos += int64(skew.d)
-					if hasPriorClock && r.UnixNanos < maxPriorClock {
-						r.UnixNanos = maxPriorClock
-					}
-				}
-				reads[j] = r
+			rel = append(rel, candidate{"failing step clock skewed by " + skew.label, shiftStepClocks(base, k, int64(skew.d))})
+		}
+		subGroups = append(subGroups, rel)
+	}
+	if hasClockReads(base[k].reads) {
+		var ntp []candidate
+		for _, skew := range backwardNTPSkews {
+			ntp = append(ntp, candidate{"backward NTP clock step " + skew.label, shiftStepClocks(base, k, int64(skew.d))})
+		}
+		subGroups = append(subGroups, ntp)
+
+		var clockIdxs []int
+		for j, r := range base[k].reads {
+			if r.Type == journal.TypeClock {
+				clockIdxs = append(clockIdxs, j)
 			}
-			s[k].reads = reads
-			out = append(out, candidate{"failing step clock skewed by " + skew.label, s})
+		}
+		if len(clockIdxs) >= 2 {
+			t1 := base[k].reads[clockIdxs[0]].UnixNanos
+			var intra []candidate
+			for _, skew := range intraStepBackwardSkews {
+				s := cloneSteps(base)
+				reads := append([]journal.Record(nil), s[k].reads...)
+				reads[clockIdxs[1]].UnixNanos = t1 - int64(skew.d)
+				s[k].reads = reads
+				intra = append(intra, candidate{"intra-step clock stepped backward " + skew.label, s})
+			}
+			subGroups = append(subGroups, intra)
+		}
+	}
+	if cal := calendarBoundaryCandidates(base, k); len(cal) > 0 {
+		subGroups = append(subGroups, cal)
+	}
+
+	for i := 0; ; i++ {
+		more := false
+		for _, g := range subGroups {
+			if i < len(g) {
+				out = append(out, g[i])
+				more = true
+			}
+		}
+		if !more {
+			break
 		}
 	}
 	return out

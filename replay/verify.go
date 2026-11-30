@@ -55,6 +55,15 @@ type VerifyOptions struct {
 	// Invariants are inline declarative invariant rules evaluated alongside
 	// any InvariantsPath rules and handler-declared invariants.
 	Invariants []kconfig.InvariantRule
+	// ExcludeKinds lists mutation kinds (gateway_fault, clock, field, pair,
+	// move, drop, duplicate) to omit during verification.
+	ExcludeKinds []string
+	// IncludeAmbiguousCommit enables ambiguous-commit retry fault variants on
+	// write-like gateway calls.
+	IncludeAmbiguousCommit bool
+	// IncludeStaleReads enables stale/reordered read injection variants when
+	// multiple reads share (gateway, normalized_op).
+	IncludeStaleReads bool
 }
 
 // ReplayFunc replays a journal against one build of a handler.
@@ -197,7 +206,11 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 		return verifyHealthyBaselineFaults(j, v, replayOld, replayNew, opts, min, declRules)
 	}
 
-	variants, err := Variants(j)
+	variants, err := VariantsWithOptions(j, VariantOptions{
+		ExcludeKinds:           opts.ExcludeKinds,
+		IncludeAmbiguousCommit: opts.IncludeAmbiguousCommit,
+		IncludeStaleReads:      opts.IncludeStaleReads,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +330,11 @@ func verifyHealthyBaselineFaults(
 	if min*3 > limit {
 		limit = min * 3
 	}
-	bundles, err := baselineFaultBundles(j, limit)
+	bundles, err := baselineFaultBundlesWithOptions(j, limit, FaultVariantOptions{
+		ExcludeKinds:           opts.ExcludeKinds,
+		IncludeAmbiguousCommit: opts.IncludeAmbiguousCommit,
+		IncludeStaleReads:      opts.IncludeStaleReads,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -341,8 +358,10 @@ func verifyHealthyBaselineFaults(
 		if !o.Passed() {
 			// Ignore variants where the old build failed or dropped outputs
 			// (e.g. rejected a mutated/malformed input) before the injected
-			// gateway fault was ever triggered.
-			if !anyFaultInjected(o) {
+			// gateway fault was ever triggered. Stale-read variants inject a
+			// response rather than an error, so FaultsInjected stays 0.
+			staleReached := isStaleReadVariant(b.journal) && (o.Seq == nil || *o.Seq >= info.Incident)
+			if !staleReached && !anyFaultInjected(o) {
 				checks[i] = c
 				return nil
 			}
