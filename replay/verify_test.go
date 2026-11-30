@@ -58,8 +58,9 @@ func TestVariantsOfPlainInputs(t *testing.T) {
 	}
 	// The inputs are not JSON, so only structural mutations apply: 3 moves,
 	// 3 drops plus dropping all history, 6 redeliveries (3 immediate, 2
-	// delayed, 1 failing-step), and 8 clock shifts (4 uniform, 4 relative).
-	if len(vs) != 21 {
+	// delayed, 1 failing-step), and 24 clock shifts (4 uniform, 4 relative,
+	// 4 backward NTP, 12 calendar boundary).
+	if len(vs) != 37 {
 		t.Fatalf("got %d variants", len(vs))
 	}
 	var muts []string
@@ -194,7 +195,7 @@ func TestVariantsOfJSONInput(t *testing.T) {
 
 func TestVerifyFixed(t *testing.T) {
 	v := verify(t, crashJournal(t), fixedWallet, replay.VerifyOptions{})
-	if v.String() != "fixed" || !v.Passed() || v.Candidates != 21 || v.Reproducing != 20 || v.Passing != 20 {
+	if v.String() != "fixed" || !v.Passed() || v.Candidates != 37 || v.Reproducing != 36 || v.Passing != 36 {
 		t.Fatalf("got %s: %d candidates, %d reproduce, %d pass; %s", v, v.Candidates, v.Reproducing, v.Passing, v.Detail)
 	}
 	if v.Old.String() != "still_failing@13" || v.New.String() != "fixed" {
@@ -244,8 +245,8 @@ func TestVerifyRejectsVariantDivergence(t *testing.T) {
 
 func TestVerifyUnverifiedAndDisabled(t *testing.T) {
 	j := crashJournal(t)
-	v := verify(t, j, fixedWallet, replay.VerifyOptions{MinVariants: 25})
-	if v.Status != replay.StatusUnverified || v.Passed() || !strings.Contains(v.Detail, "only 20 of 21 variants") {
+	v := verify(t, j, fixedWallet, replay.VerifyOptions{MinVariants: 60})
+	if v.Status != replay.StatusUnverified || v.Passed() || !strings.Contains(v.Detail, "only 36 of 37 variants") {
 		t.Fatalf("got %s: %s", v, v.Detail)
 	}
 	v = verify(t, j, fixedWallet, replay.VerifyOptions{MinVariants: -1})
