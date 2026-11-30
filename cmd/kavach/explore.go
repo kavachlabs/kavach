@@ -80,6 +80,23 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 
 	payload := exploreJSONPayload(rep, *bin, capsules, wall)
 
+	if *outDir != "" {
+		if err := os.MkdirAll(*outDir, 0o755); err != nil {
+			fmt.Fprintf(stderr, "kavach explore: create %s: %v\n", *outDir, err)
+			return exitError
+		}
+		raw, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "kavach explore: marshal exploration.json: %v\n", err)
+			return exitError
+		}
+		expPath := filepath.Join(*outDir, "exploration.json")
+		if err := os.WriteFile(expPath, append(raw, '\n'), 0o644); err != nil {
+			fmt.Fprintf(stderr, "kavach explore: write %s: %v\n", expPath, err)
+			return exitError
+		}
+	}
+
 	if *mdOut != "" {
 		raw, err := json.Marshal(payload)
 		if err != nil {

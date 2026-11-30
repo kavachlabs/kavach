@@ -101,6 +101,17 @@ walks through this loop.
 | `baseline_mismatch(V)` | `--old` does not replay the traffic. | Wrong old build, or the traffic is not from it. |
 | `unapproved`, `stale_lock` | The build meets the contract, but no one approved it, or it changed since. | Ask the person. |
 
+## Proactive exploration & rule checking
+
+- `kavach rules scan [--dir .] [--kinds schema,state,api,writes,docs,tests,clock] [--json]` discovers invariant candidates and wall-clock hazards across Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, and Markdown.
+- `kavach rules check <capsule>... --bin <host> [--mutate] [--strict-vacuous] [--json]` verifies `.kavach/invariants.yaml` rules against recorded capsules, catching vacuous rules (`0` evaluated cases) and blind rules (`--mutate`).
+- `kavach explore <capsule>... --bin <host> [--budget N] [--seed S] [--without kind,...] [--known-findings FILE] [--out DIR] [--json]` hunts for bugs in a single build across gateway faults, clock jumps, duplicates, drops, reorderings, and field mutations, auto-shrinking findings and writing `<out>/exploration.json` + `finding-XX.kavach`.
+- `kavach shrink <fixture> --bin <host> [--shrink-fields] -o minimal.kavach` delta-debugs (`ddmin`) a failing capsule to the smallest reproducing step/record prefix.
+- `kavach findings list` / `kavach findings accept <signature> --reason "<why>"` records acknowledged baseline issues in `.kavach/known-findings.yaml`.
+- `kavach report <exploration-or-diff.json> [--format md|pr|issue|json] [-o FILE]` renders Markdown/PR/issue summaries from `explore --json`, `diff --json`, or `compose explore --json`.
+- `kavach compose init|run|explore` orchestrates black-box Docker Compose fault injection (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export).
+- Both `kavach diff` and `kavach explore` accept `--without <kind,...>` (e.g. `--without clock`) to skip specific perturbation classes when debugging or isolating regressions.
+
 ## Verdicts
 
 | Verdict | Meaning | What to do |
@@ -152,6 +163,9 @@ claude mcp add kavach -- kavach mcp
 | `kavach_contract_show` | `dir` (default `./contract`) | the contract, every input with the feature steps marked, and the lock |
 | `kavach_contract_check` | `dir`, `new`, `old`, `no_variants` | `verdict`, `passed`, and `report`: changed and unreached steps, variant failures, `round` and `streak` |
 | `kavach_map` | `spec`, `fixtures`, `bin`, `new`, `diffs`, `overlays`, `out`, `max_data`, `title`, `include_model` | lean map summary (`nodes`, `edges`, `flows`, per-fixture `runs`/`first_failure`, `stats`, optional `out_path`/`html_bytes`), or full `model` when `include_model: true` |
+| `kavach_explore` | `fixtures`, `bin`, `invariants`, `known_findings`, `budget`, `seed`, `without`, `out`, `no_shrink`, `shrink_fields` | `passed`, `schedules_run`, `new_findings`, `pre_existing_findings`, `findings` with kind, hits, steps, and saved shrunk capsules |
+| `kavach_shrink` | `fixture`, `bin`, `invariants`, `out`, `shrink_fields` | `reduced`, original vs shrunk steps/records/evaluations, and written fixture path |
+| `kavach_rules_check` | `fixtures`, `bin`, `invariants`, `mutate`, `strict_vacuous` | `passed`, per-rule vacuity status (`holds`, `vacuous`, `violated`), and mutation catch rates |
 
 There is no tool to approve a contract: a person does that.
 

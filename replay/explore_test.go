@@ -321,3 +321,43 @@ func TestExploreWithFindsAmbiguousCommitOnlyBugWithSmallBudget(t *testing.T) {
 		t.Fatalf("expected ambiguous-commit panic signature, got %q", rep.Findings[0].Signature)
 	}
 }
+
+func TestExploreWithSkipsCrossStepUniqueKeyCollision(t *testing.T) {
+	seen := map[string]bool{}
+	handler := func() kavach.Handler {
+		seen = map[string]bool{}
+		return kavach.HandlerFunc(func(env kavach.Env, in kavach.Input) error {
+			var msg struct {
+				TransactionID string `json:"transaction_id"`
+			}
+			if err := json.Unmarshal(in.Data, &msg); err != nil {
+				return err
+			}
+			if seen[msg.TransactionID] {
+				panic("duplicate transaction_id across steps: " + msg.TransactionID)
+			}
+			seen[msg.TransactionID] = true
+			return nil
+		})
+	}
+
+	j := hostJournal(nil,
+		journal.Record{Type: journal.TypeInput, Source: "webhook", Data: []byte(`{"transaction_id":"tx-1"}`)},
+		journal.Record{Type: journal.TypeInput, Source: "webhook", Data: []byte(`{"transaction_id":"tx-2"}`)},
+		journal.Record{Type: journal.TypeInput, Source: "webhook", Data: []byte(`{"transaction_id":"tx-3"}`)},
+	)
+
+	rep, err := replay.ExploreWith([]*journal.Journal{j}, func(vj *journal.Journal) (*replay.Result, error) {
+		return replay.Run(vj, handler)
+	}, replay.ExploreOptions{
+		Budget:       32,
+		Seed:         1,
+		ExcludeKinds: []string{replay.KindDuplicate, replay.KindMove, replay.KindDrop, replay.KindClock, replay.KindGatewayFault},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Passed || rep.NewFindings != 0 {
+		t.Fatalf("expected field/pair exploration not to collide unique transaction_id across steps, got %+v", rep.Findings)
+	}
+}

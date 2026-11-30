@@ -669,3 +669,50 @@ func f() int64 { return time.Now().Unix() }
 		t.Fatalf("expected error for missing directory")
 	}
 }
+
+func TestScanRulesClockFalsePositiveGuards(t *testing.T) {
+	dir := t.TempDir()
+
+	writeFixtureFile(t, dir, "cache.go", `package cache
+import (
+	"log/slog"
+	"time"
+)
+
+func load(logger *slog.Logger) {
+	start := time.Now()
+	duration := time.Since(start)
+	logger.Info("done", slog.Int64("duration_ms", duration.Milliseconds()))
+}
+`)
+
+	writeFixtureFile(t, dir, "auth.rs", `use std::time::Instant;
+
+pub fn check(expiry: Instant) -> bool {
+	if Instant::now() >= expiry {
+		return false;
+	}
+	true
+}
+
+pub fn sql_check() -> &'static str {
+	"SELECT * FROM leases WHERE expires_at < NOW()"
+}
+`)
+
+	rep, err := ScanRules(dir, []string{RuleKindClock})
+	if err != nil {
+		t.Fatalf("ScanRules: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.File == "cache.go" {
+			t.Errorf("telemetry time.Since(start) should not be flagged as clock hazard: %+v", f)
+		}
+		if f.File == "auth.rs" && strings.Contains(f.Quote, "Instant::now()") {
+			t.Errorf("Instant::now() should not be flagged as SQL NOW() hazard: %+v", f)
+		}
+	}
+	if !hasFinding(rep, RuleKindClock, "auth.rs", "expires_at < NOW()") {
+		t.Errorf("expected real embedded SQL NOW() comparison in auth.rs to still be flagged, got %+v", rep.Findings)
+	}
+}

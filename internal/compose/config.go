@@ -82,6 +82,7 @@ type VolumeMount struct {
 
 // ComposeConfig represents .kavach/compose.yaml.
 type ComposeConfig struct {
+	BaseDir     string          `json:"-"`
 	ComposeFile string          `json:"compose_file"`
 	ProjectName string          `json:"project_name,omitempty"`
 	Services    []ServiceTarget `json:"services,omitempty"`
@@ -351,22 +352,22 @@ func parsePortMapping(node *yamlNode) (PortMapping, error) {
 	if node.kind == yamlMap {
 		pm := PortMapping{Protocol: "tcp"}
 		if t, ok := node.fields["target"]; ok {
-			pm.Target, _ = strconv.Atoi(t.scalar)
+			pm.Target, _ = strconv.Atoi(expandComposeVar(t.scalar))
 		}
 		if p, ok := node.fields["published"]; ok {
-			pm.Published, _ = strconv.Atoi(p.scalar)
+			pm.Published, _ = strconv.Atoi(expandComposeVar(p.scalar))
 		}
 		if h, ok := node.fields["host_ip"]; ok {
-			pm.HostIP = h.scalar
+			pm.HostIP = expandComposeVar(h.scalar)
 		}
 		if proto, ok := node.fields["protocol"]; ok && proto.scalar != "" {
-			pm.Protocol = proto.scalar
+			pm.Protocol = expandComposeVar(proto.scalar)
 		}
 		pm.Raw = fmt.Sprintf("%d:%d/%s", pm.Published, pm.Target, pm.Protocol)
 		return pm, nil
 	}
 
-	raw := strings.TrimSpace(node.scalar)
+	raw := expandComposeVar(strings.TrimSpace(node.scalar))
 	pm := PortMapping{Raw: raw, Protocol: "tcp"}
 	mainPart := raw
 	if before, after, ok := strings.Cut(raw, "/"); ok {
@@ -378,14 +379,14 @@ func parsePortMapping(node *yamlNode) (PortMapping, error) {
 	parts := strings.Split(mainPart, ":")
 	switch len(parts) {
 	case 1:
-		t, err := strconv.Atoi(parts[0])
+		t, err := parseComposePortInt(parts[0])
 		if err != nil {
 			return pm, fmt.Errorf("invalid port %q", raw)
 		}
 		pm.Target = t
 	case 2:
-		pub, err1 := strconv.Atoi(parts[0])
-		tgt, err2 := strconv.Atoi(parts[1])
+		pub, err1 := parseComposePortInt(parts[0])
+		tgt, err2 := parseComposePortInt(parts[1])
 		if err1 != nil || err2 != nil {
 			return pm, fmt.Errorf("invalid port %q", raw)
 		}
@@ -393,8 +394,8 @@ func parsePortMapping(node *yamlNode) (PortMapping, error) {
 		pm.Target = tgt
 	case 3:
 		pm.HostIP = parts[0]
-		pub, err1 := strconv.Atoi(parts[1])
-		tgt, err2 := strconv.Atoi(parts[2])
+		pub, err1 := parseComposePortInt(parts[1])
+		tgt, err2 := parseComposePortInt(parts[2])
 		if err1 != nil || err2 != nil {
 			return pm, fmt.Errorf("invalid port %q", raw)
 		}
@@ -404,6 +405,61 @@ func parsePortMapping(node *yamlNode) (PortMapping, error) {
 		return pm, fmt.Errorf("invalid port mapping %q", raw)
 	}
 	return pm, nil
+}
+
+func parseComposePortInt(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || (strings.Contains(s, "${") && strings.Contains(s, "}")) {
+		return 0, nil
+	}
+	return strconv.Atoi(s)
+}
+
+// expandComposeVar expands Docker Compose ${VAR:-default}, ${VAR-default}, and
+// ${VAR} expressions using os.LookupEnv while honoring $$ escapes.
+func expandComposeVar(s string) string {
+	if !strings.Contains(s, "$") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '$' {
+			b.WriteByte('$')
+			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '{' {
+			endRel := strings.IndexByte(s[i+2:], '}')
+			if endRel >= 0 {
+				expr := s[i+2 : i+2+endRel]
+				if name, def, ok := strings.Cut(expr, ":-"); ok {
+					if v, set := os.LookupEnv(name); set && v != "" {
+						b.WriteString(v)
+					} else {
+						b.WriteString(def)
+					}
+				} else if name, def, ok := strings.Cut(expr, "-"); ok {
+					if v, set := os.LookupEnv(name); set {
+						b.WriteString(v)
+					} else {
+						b.WriteString(def)
+					}
+				} else if v, set := os.LookupEnv(expr); set {
+					b.WriteString(v)
+				} else {
+					b.WriteString(s[i : i+3+endRel])
+				}
+				i += 2 + endRel
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func parseVolumeMount(node *yamlNode) VolumeMount {
@@ -501,7 +557,18 @@ func LoadComposeConfig(path string) (*ComposeConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compose: read config %s: %w", path, err)
 	}
-	return ParseComposeConfig(data)
+	cfg, err := ParseComposeConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		dir := filepath.Dir(abs)
+		if filepath.Base(dir) == DefaultKavachDir {
+			dir = filepath.Dir(dir)
+		}
+		cfg.BaseDir = dir
+	}
+	return cfg, nil
 }
 
 // ParseComposeConfig parses .kavach/compose.yaml bytes with zero external dependencies.
@@ -1146,7 +1213,7 @@ func buildConfigFromSpec(relCompose string, spec *ComposeSpec) *ComposeConfig {
 			} else if v.Target != "" {
 				target.Volumes = append(target.Volumes, v.Target)
 			}
-			if v.Type == "bind" && target.CorruptDir == "" {
+			if v.Type == "bind" && !v.ReadOnly && !looksLikeConfigFile(v.Source) && target.CorruptDir == "" {
 				target.CorruptDir = v.Source
 			}
 		}
@@ -1173,8 +1240,32 @@ func buildConfigFromSpec(relCompose string, spec *ComposeSpec) *ComposeConfig {
 	return cfg
 }
 
+func looksLikeConfigFile(src string) bool {
+	s := strings.TrimSpace(src)
+	if s == "" {
+		return true
+	}
+	clean := filepath.Clean(s)
+	if clean == "." || clean == "/" || strings.HasPrefix(clean, "/var/run/") || clean == "/var/run" {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(s))
+	switch ext {
+	case ".ini", ".conf", ".cfg", ".yml", ".yaml", ".json", ".toml", ".sql", ".sh", ".crt", ".pem", ".key", ".env", ".sock":
+		return true
+	}
+	return false
+}
+
 func isInfraImage(img string) bool {
-	for _, kw := range []string{"postgres", "mysql", "mariadb", "redis", "mongo", "kafka", "rabbitmq", "nats", "zookeeper", "etcd"} {
+	for _, kw := range []string{
+		"postgres", "mysql", "mariadb", "pgbouncer", "redis", "mongo",
+		"clickhouse", "typesense", "meilisearch", "minio",
+		"kafka", "redpanda", "rabbitmq", "nats", "zookeeper", "etcd",
+		"prometheus", "grafana", "jaeger", "tempo", "loki", "otel",
+		"mailhog", "mailpit", "localstack", "vector", "envoy",
+		"curlimages", "alpine", "busybox", "debian", "ubuntu",
+	} {
 		if strings.Contains(img, kw) {
 			return true
 		}
@@ -1252,7 +1343,8 @@ func parseYAML(data []byte) (*yamlNode, error) {
 	if len(lines) == 0 {
 		return &yamlNode{kind: yamlMap, fields: map[string]*yamlNode{}}, nil
 	}
-	node, next, err := parseYAMLBlock(lines, 0, lines[0].indent)
+	anchors := map[string]*yamlNode{}
+	node, next, err := parseYAMLBlock(lines, 0, lines[0].indent, anchors)
 	if err != nil {
 		return nil, err
 	}
@@ -1328,21 +1420,136 @@ func stripYAMLComment(s string) string {
 	return s
 }
 
-func parseYAMLBlock(lines []yamlLine, pos, baseIndent int) (*yamlNode, int, error) {
+func cloneYAMLNode(n *yamlNode) *yamlNode {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if len(n.keys) > 0 {
+		cp.keys = append([]string(nil), n.keys...)
+	}
+	if n.fields != nil {
+		cp.fields = make(map[string]*yamlNode, len(n.fields))
+		for k, v := range n.fields {
+			cp.fields[k] = cloneYAMLNode(v)
+		}
+	}
+	if len(n.items) > 0 {
+		cp.items = make([]*yamlNode, len(n.items))
+		for i, it := range n.items {
+			cp.items[i] = cloneYAMLNode(it)
+		}
+	}
+	return &cp
+}
+
+func extractYAMLAnchor(s string) (anchor, rest string) {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "&") {
+		return "", t
+	}
+	i := 1
+	for i < len(t) && t[i] != ' ' && t[i] != '\t' && t[i] != '[' && t[i] != '{' {
+		i++
+	}
+	if i == 1 {
+		return "", t
+	}
+	return t[1:i], strings.TrimSpace(t[i:])
+}
+
+func isYAMLAliasToken(t string) (string, bool) {
+	if len(t) > 1 && t[0] == '*' && !strings.ContainsAny(t[1:], " \t*/[]{},\"'") {
+		return t[1:], true
+	}
+	return "", false
+}
+
+func collectYAMLFlow(lines []yamlLine, pos int, initial string) (string, int, error) {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(initial))
+	inSingle, inDouble, escaped := false, false, false
+	depth := 0
+	scan := func(seg string) {
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if inDouble {
+				if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inDouble = false
+				}
+				continue
+			}
+			if inSingle {
+				if c == '\'' {
+					if i+1 < len(seg) && seg[i+1] == '\'' {
+						i++
+						continue
+					}
+					inSingle = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inDouble = true
+			case '\'':
+				inSingle = true
+			case '[', '{':
+				depth++
+			case ']', '}':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+	}
+	scan(b.String())
+	for depth > 0 {
+		pos++
+		if pos >= len(lines) {
+			return "", pos, fmt.Errorf("line %d: unterminated YAML flow collection", lines[pos-1].num)
+		}
+		seg := strings.TrimSpace(lines[pos].text)
+		b.WriteByte(' ')
+		b.WriteString(seg)
+		scan(seg)
+	}
+	return b.String(), pos + 1, nil
+}
+
+func parseYAMLBlock(lines []yamlLine, pos, baseIndent int, anchors map[string]*yamlNode) (*yamlNode, int, error) {
 	if pos >= len(lines) {
 		return &yamlNode{kind: yamlScalar}, pos, nil
 	}
-	if isYAMLSeqItem(lines[pos].text) {
-		return parseYAMLSeq(lines, pos, baseIndent)
+	t := lines[pos].text
+	if strings.HasPrefix(t, "[") || strings.HasPrefix(t, "{") {
+		flowText, nextPos, err := collectYAMLFlow(lines, pos, t)
+		if err != nil {
+			return nil, pos, err
+		}
+		node, err := parseYAMLValueToken(flowText, lines[pos].num, anchors)
+		if err != nil {
+			return nil, pos, err
+		}
+		return node, nextPos, nil
 	}
-	return parseYAMLMap(lines, pos, baseIndent)
+	if isYAMLSeqItem(t) {
+		return parseYAMLSeq(lines, pos, baseIndent, anchors)
+	}
+	return parseYAMLMap(lines, pos, baseIndent, anchors)
 }
 
 func isYAMLSeqItem(text string) bool {
 	return text == "-" || strings.HasPrefix(text, "- ")
 }
 
-func parseYAMLSeq(lines []yamlLine, pos, baseIndent int) (*yamlNode, int, error) {
+func parseYAMLSeq(lines []yamlLine, pos, baseIndent int, anchors map[string]*yamlNode) (*yamlNode, int, error) {
 	seq := &yamlNode{kind: yamlSeq, line: lines[pos].num}
 	for pos < len(lines) {
 		ln := lines[pos]
@@ -1366,35 +1573,51 @@ func parseYAMLSeq(lines []yamlLine, pos, baseIndent int) (*yamlNode, int, error)
 				itemIndent = ln.indent + 1 + spaces
 			}
 		}
-		if rest == "" {
+		itemAnchor, rem := extractYAMLAnchor(rest)
+		if rem == "" {
 			pos++
+			var child *yamlNode
 			if pos < len(lines) && lines[pos].indent > ln.indent {
-				child, next, err := parseYAMLBlock(lines, pos, lines[pos].indent)
+				var next int
+				var err error
+				child, next, err = parseYAMLBlock(lines, pos, lines[pos].indent, anchors)
 				if err != nil {
 					return nil, next, err
 				}
-				seq.items = append(seq.items, child)
 				pos = next
 			} else {
-				seq.items = append(seq.items, &yamlNode{kind: yamlScalar, line: ln.num})
+				child = &yamlNode{kind: yamlScalar, line: ln.num}
 			}
+			if itemAnchor != "" {
+				anchors[itemAnchor] = child
+			}
+			seq.items = append(seq.items, child)
 			continue
 		}
-		if k, v, isKV := splitYAMLKeyVal(rest); isKV {
+		if k, v, isKV := splitYAMLKeyVal(rem); isKV {
 			itemMap := &yamlNode{
 				kind:   yamlMap,
 				line:   ln.num,
 				fields: make(map[string]*yamlNode),
 			}
-			valNode, nextPos, err := parseYAMLMapValue(lines, pos, itemIndent, v, ln.num)
+			valNode, nextPos, err := parseYAMLMapValue(lines, pos, itemIndent, v, ln.num, anchors)
 			if err != nil {
 				return nil, nextPos, err
 			}
-			itemMap.keys = append(itemMap.keys, k)
-			itemMap.fields[k] = valNode
+			var merges []*yamlNode
+			if k == "<<" {
+				if valNode.kind == yamlSeq {
+					merges = append(merges, valNode.items...)
+				} else {
+					merges = append(merges, valNode)
+				}
+			} else {
+				itemMap.keys = append(itemMap.keys, k)
+				itemMap.fields[k] = valNode
+			}
 			pos = nextPos
 			if pos < len(lines) && lines[pos].indent == itemIndent && !isYAMLSeqItem(lines[pos].text) {
-				cont, next, err := parseYAMLMap(lines, pos, itemIndent)
+				cont, next, err := parseYAMLMap(lines, pos, itemIndent, anchors)
 				if err != nil {
 					return nil, next, err
 				}
@@ -1406,12 +1629,39 @@ func parseYAMLSeq(lines []yamlLine, pos, baseIndent int) (*yamlNode, int, error)
 				}
 				pos = next
 			}
+			if len(merges) > 0 {
+				if err := applyYAMLMerges(itemMap, merges); err != nil {
+					return nil, pos, err
+				}
+			}
+			if itemAnchor != "" {
+				anchors[itemAnchor] = itemMap
+			}
 			seq.items = append(seq.items, itemMap)
 			continue
 		}
-		itemNode, err := parseYAMLValueToken(rest, ln.num)
+		if strings.HasPrefix(rem, "[") || strings.HasPrefix(rem, "{") {
+			flowText, nextPos, err := collectYAMLFlow(lines, pos, rem)
+			if err != nil {
+				return nil, pos, err
+			}
+			itemNode, err := parseYAMLValueToken(flowText, ln.num, anchors)
+			if err != nil {
+				return nil, pos, err
+			}
+			if itemAnchor != "" {
+				anchors[itemAnchor] = itemNode
+			}
+			seq.items = append(seq.items, itemNode)
+			pos = nextPos
+			continue
+		}
+		itemNode, err := parseYAMLValueToken(rem, ln.num, anchors)
 		if err != nil {
 			return nil, pos, err
+		}
+		if itemAnchor != "" {
+			anchors[itemAnchor] = itemNode
 		}
 		seq.items = append(seq.items, itemNode)
 		pos++
@@ -1419,12 +1669,32 @@ func parseYAMLSeq(lines []yamlLine, pos, baseIndent int) (*yamlNode, int, error)
 	return seq, pos, nil
 }
 
-func parseYAMLMap(lines []yamlLine, pos, baseIndent int) (*yamlNode, int, error) {
+func applyYAMLMerges(m *yamlNode, merges []*yamlNode) error {
+	for _, src := range merges {
+		if src == nil || src.kind != yamlMap {
+			line := 0
+			if src != nil {
+				line = src.line
+			}
+			return fmt.Errorf("line %d: merge key << expects mapping or sequence of mappings", line)
+		}
+		for _, mk := range src.keys {
+			if _, exists := m.fields[mk]; !exists {
+				m.keys = append(m.keys, mk)
+				m.fields[mk] = cloneYAMLNode(src.fields[mk])
+			}
+		}
+	}
+	return nil
+}
+
+func parseYAMLMap(lines []yamlLine, pos, baseIndent int, anchors map[string]*yamlNode) (*yamlNode, int, error) {
 	m := &yamlNode{
 		kind:   yamlMap,
 		line:   lines[pos].num,
 		fields: make(map[string]*yamlNode),
 	}
+	var merges []*yamlNode
 	for pos < len(lines) {
 		ln := lines[pos]
 		if ln.indent < baseIndent {
@@ -1440,21 +1710,42 @@ func parseYAMLMap(lines []yamlLine, pos, baseIndent int) (*yamlNode, int, error)
 		if !ok {
 			return nil, pos, fmt.Errorf("line %d: expected key: value, got %q", ln.num, ln.text)
 		}
-		valNode, nextPos, err := parseYAMLMapValue(lines, pos, baseIndent, v, ln.num)
+		valNode, nextPos, err := parseYAMLMapValue(lines, pos, baseIndent, v, ln.num, anchors)
 		if err != nil {
 			return nil, nextPos, err
 		}
-		if _, exists := m.fields[k]; !exists {
-			m.keys = append(m.keys, k)
+		if k == "<<" {
+			if valNode.kind == yamlSeq {
+				merges = append(merges, valNode.items...)
+			} else {
+				merges = append(merges, valNode)
+			}
+		} else {
+			if _, exists := m.fields[k]; !exists {
+				m.keys = append(m.keys, k)
+			}
+			m.fields[k] = valNode
 		}
-		m.fields[k] = valNode
 		pos = nextPos
+	}
+	if len(merges) > 0 {
+		if err := applyYAMLMerges(m, merges); err != nil {
+			return nil, pos, err
+		}
 	}
 	return m, pos, nil
 }
 
-func parseYAMLMapValue(lines []yamlLine, pos, keyIndent int, valText string, lineNum int) (*yamlNode, int, error) {
-	if valText == "|" || valText == ">" || valText == "|-" || valText == ">-" {
+func parseYAMLMapValue(lines []yamlLine, pos, keyIndent int, valText string, lineNum int, anchors map[string]*yamlNode) (*yamlNode, int, error) {
+	anchor, rem := extractYAMLAnchor(valText)
+	store := func(n *yamlNode) *yamlNode {
+		if anchor != "" {
+			anchors[anchor] = n
+		}
+		return n
+	}
+
+	if rem == "|" || rem == ">" || rem == "|-" || rem == ">-" || rem == "|+" || rem == ">+" {
 		// Block scalar: consume lines indented strictly deeper than keyIndent.
 		pos++
 		var parts []string
@@ -1471,27 +1762,42 @@ func parseYAMLMapValue(lines []yamlLine, pos, keyIndent int, valText string, lin
 			pos++
 		}
 		sep := "\n"
-		if strings.HasPrefix(valText, ">") {
+		if strings.HasPrefix(rem, ">") {
 			sep = " "
 		}
-		return &yamlNode{kind: yamlScalar, scalar: strings.Join(parts, sep), line: lineNum}, pos, nil
+		return store(&yamlNode{kind: yamlScalar, scalar: strings.Join(parts, sep), line: lineNum}), pos, nil
 	}
-	if valText != "" {
-		node, err := parseYAMLValueToken(valText, lineNum)
+	if rem != "" {
+		if strings.HasPrefix(rem, "[") || strings.HasPrefix(rem, "{") {
+			flowText, nextPos, err := collectYAMLFlow(lines, pos, rem)
+			if err != nil {
+				return nil, pos, err
+			}
+			node, err := parseYAMLValueToken(flowText, lineNum, anchors)
+			if err != nil {
+				return nil, pos, err
+			}
+			return store(node), nextPos, nil
+		}
+		node, err := parseYAMLValueToken(rem, lineNum, anchors)
 		if err != nil {
 			return nil, pos, err
 		}
-		return node, pos + 1, nil
+		return store(node), pos + 1, nil
 	}
 	pos++
 	if pos >= len(lines) {
-		return &yamlNode{kind: yamlScalar, line: lineNum}, pos, nil
+		return store(&yamlNode{kind: yamlScalar, line: lineNum}), pos, nil
 	}
 	next := lines[pos]
 	if next.indent < keyIndent || (next.indent == keyIndent && !isYAMLSeqItem(next.text)) {
-		return &yamlNode{kind: yamlScalar, line: lineNum}, pos, nil
+		return store(&yamlNode{kind: yamlScalar, line: lineNum}), pos, nil
 	}
-	return parseYAMLBlock(lines, pos, next.indent)
+	node, nextPos, err := parseYAMLBlock(lines, pos, next.indent, anchors)
+	if err != nil {
+		return nil, nextPos, err
+	}
+	return store(node), nextPos, nil
 }
 
 func splitYAMLKeyVal(text string) (string, string, bool) {
@@ -1543,13 +1849,34 @@ func splitYAMLKeyVal(text string) (string, string, bool) {
 	return "", "", false
 }
 
-func parseYAMLValueToken(text string, lineNum int) (*yamlNode, error) {
-	t := strings.TrimSpace(text)
+func parseYAMLValueToken(text string, lineNum int, anchors map[string]*yamlNode) (*yamlNode, error) {
+	anchor, t := extractYAMLAnchor(text)
+	wrap := func(n *yamlNode) *yamlNode {
+		if anchor != "" && anchors != nil {
+			anchors[anchor] = n
+		}
+		return n
+	}
+	if name, isAlias := isYAMLAliasToken(t); isAlias {
+		target, ok := anchors[name]
+		if !ok {
+			return nil, fmt.Errorf("line %d: undefined YAML alias *%s", lineNum, name)
+		}
+		return wrap(cloneYAMLNode(target)), nil
+	}
 	if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
-		return parseYAMLFlowSeq(t[1:len(t)-1], lineNum)
+		n, err := parseYAMLFlowSeq(t[1:len(t)-1], lineNum, anchors)
+		if err != nil {
+			return nil, err
+		}
+		return wrap(n), nil
 	}
 	if strings.HasPrefix(t, "{") && strings.HasSuffix(t, "}") {
-		return parseYAMLFlowMap(t[1:len(t)-1], lineNum)
+		n, err := parseYAMLFlowMap(t[1:len(t)-1], lineNum, anchors)
+		if err != nil {
+			return nil, err
+		}
+		return wrap(n), nil
 	}
 	s, quoted, err := parseYAMLScalar(t)
 	if err != nil {
@@ -1558,17 +1885,17 @@ func parseYAMLValueToken(text string, lineNum int) (*yamlNode, error) {
 	if !quoted && (s == "~" || s == "null") {
 		s = ""
 	}
-	return &yamlNode{kind: yamlScalar, scalar: s, quoted: quoted, line: lineNum}, nil
+	return wrap(&yamlNode{kind: yamlScalar, scalar: s, quoted: quoted, line: lineNum}), nil
 }
 
-func parseYAMLFlowSeq(inner string, lineNum int) (*yamlNode, error) {
+func parseYAMLFlowSeq(inner string, lineNum int, anchors map[string]*yamlNode) (*yamlNode, error) {
 	seq := &yamlNode{kind: yamlSeq, line: lineNum}
 	parts := splitFlowCSV(inner)
 	for _, p := range parts {
 		if p == "" {
 			continue
 		}
-		n, err := parseYAMLValueToken(p, lineNum)
+		n, err := parseYAMLValueToken(p, lineNum, anchors)
 		if err != nil {
 			return nil, err
 		}
@@ -1577,7 +1904,7 @@ func parseYAMLFlowSeq(inner string, lineNum int) (*yamlNode, error) {
 	return seq, nil
 }
 
-func parseYAMLFlowMap(inner string, lineNum int) (*yamlNode, error) {
+func parseYAMLFlowMap(inner string, lineNum int, anchors map[string]*yamlNode) (*yamlNode, error) {
 	m := &yamlNode{kind: yamlMap, line: lineNum, fields: make(map[string]*yamlNode)}
 	parts := splitFlowCSV(inner)
 	for _, p := range parts {
@@ -1588,7 +1915,7 @@ func parseYAMLFlowMap(inner string, lineNum int) (*yamlNode, error) {
 		if !ok {
 			return nil, fmt.Errorf("line %d: invalid flow map entry %q", lineNum, p)
 		}
-		val, err := parseYAMLValueToken(v, lineNum)
+		val, err := parseYAMLValueToken(v, lineNum, anchors)
 		if err != nil {
 			return nil, err
 		}

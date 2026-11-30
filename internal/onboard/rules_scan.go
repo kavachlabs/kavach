@@ -375,12 +375,21 @@ var (
 	reSQL23505      = regexp.MustCompile(`23505|duplicate key value violates unique constraint`)
 
 	// SQL clock hazard patterns (excluding DEFAULT NOW() and SET updated_at = NOW()).
-	reSQLNowFn         = regexp.MustCompile(`(?i)\b(?:NOW|CLOCK_TIMESTAMP|STATEMENT_TIMESTAMP|TRANSACTION_TIMESTAMP)\s*\(\s*\)|\bCURRENT_TIMESTAMP\b|\bDATETIME\s*\(\s*'now'\s*\)`)
-	reSQLNowCompare    = regexp.MustCompile(`(?i)(?:(?:<|<=|>|>=|=|!=|<>)\s*(?:NOW|CLOCK_TIMESTAMP)\s*\(\s*\)|(?:NOW|CLOCK_TIMESTAMP)\s*\(\s*\)\s*(?:<|<=|>|>=|=|!=|<>)|(?:<|<=|>|>=|=|!=|<>)\s*CURRENT_TIMESTAMP\b|\bCURRENT_TIMESTAMP\s*(?:<|<=|>|>=|=|!=|<>)|EXTRACT\s*\(\s*EPOCH\s+FROM\s+[^)]*(?:NOW|CURRENT_TIMESTAMP))`)
-	reSQLNowInterval   = regexp.MustCompile(`(?i)(?:\b(?:NOW|CLOCK_TIMESTAMP)\s*\(\s*\)|\bCURRENT_TIMESTAMP\b)\s*[+-]\s*(?:INTERVAL\b|[0-9]+)`)
-	reSQLAuditSetNow   = regexp.MustCompile(`(?i)\b(?:DEFAULT\s+(?:NOW\s*\(\s*\)|CURRENT_TIMESTAMP)|(?:created_at|updated_at|deleted_at|modified_at|inserted_at|logged_at)\s*=\s*(?:NOW\s*\(\s*\)|CURRENT_TIMESTAMP))`)
-	reClockContextName = regexp.MustCompile(`(?i)(?:expir|deadline|lease|ttl|lock|valid_?until|timeout|cutoff|elapsed|duration|since|retry_?after|backoff)`)
+	reSQLNowFn          = regexp.MustCompile(`(?i)\b(?:NOW|CLOCK_TIMESTAMP|STATEMENT_TIMESTAMP|TRANSACTION_TIMESTAMP)\s*\(\s*\)|\bCURRENT_TIMESTAMP\b|\bDATETIME\s*\(\s*'now'\s*\)`)
+	reSQLNowCompare     = regexp.MustCompile(`(?i)(?:(?:<|<=|>|>=|=|!=|<>)\s*(?:NOW|CLOCK_TIMESTAMP)\s*\(\s*\)|(?:NOW|CLOCK_TIMESTAMP)\s*\(\s*\)\s*(?:<|<=|>|>=|=|!=|<>)|(?:<|<=|>|>=|=|!=|<>)\s*CURRENT_TIMESTAMP\b|\bCURRENT_TIMESTAMP\s*(?:<|<=|>|>=|=|!=|<>)|EXTRACT\s*\(\s*EPOCH\s+FROM\s+[^)]*(?:NOW|CURRENT_TIMESTAMP))`)
+	reSQLNowInterval    = regexp.MustCompile(`(?i)(?:\b(?:NOW|CLOCK_TIMESTAMP)\s*\(\s*\)|\bCURRENT_TIMESTAMP\b)\s*[+-]\s*(?:INTERVAL\b|[0-9]+)`)
+	reSQLAuditSetNow    = regexp.MustCompile(`(?i)\b(?:DEFAULT\s+(?:NOW\s*\(\s*\)|CURRENT_TIMESTAMP)|(?:created_at|updated_at|deleted_at|modified_at|inserted_at|logged_at)\s*=\s*(?:NOW\s*\(\s*\)|CURRENT_TIMESTAMP))`)
+	reNonSQLDotColonNow = regexp.MustCompile(`(?i)(?:\.|::)\s*(?:NOW|CLOCK_TIMESTAMP|STATEMENT_TIMESTAMP|TRANSACTION_TIMESTAMP)\s*\(\s*\)`)
+	reClockContextName  = regexp.MustCompile(`(?i)(?:expir|deadline|lease|ttl|lock|valid_?until|timeout|cutoff|retry_?after|backoff)`)
 )
+
+func hasEmbeddedSQLNowHazard(s string) bool {
+	if reNonSQLDotColonNow.MatchString(s) {
+		return false
+	}
+	return reSQLNowFn.MatchString(s) && !reSQLAuditSetNow.MatchString(s) &&
+		(reSQLNowCompare.MatchString(s) || reSQLNowInterval.MatchString(s))
+}
 
 // --- Go AST scanner ---
 
@@ -1766,8 +1775,7 @@ func scanTSRules(col *ruleCollector, relPath, src string) {
 					orig,
 					"Inject deterministic clock instead of Date.now()/new Date() and test under backward NTP skew",
 				)
-			} else if reSQLNowFn.MatchString(l) && !reSQLAuditSetNow.MatchString(l) &&
-				(reSQLNowCompare.MatchString(l) || reSQLNowInterval.MatchString(l)) {
+			} else if hasEmbeddedSQLNowHazard(l) {
 				col.add(RuleKindClock, relPath, ln, ConfidenceHigh,
 					"Embedded SQL NOW()/CURRENT_TIMESTAMP comparison or interval arithmetic",
 					orig,
@@ -1944,8 +1952,7 @@ func scanRustRules(col *ruleCollector, relPath, src string) {
 						orig,
 						"Replace wall-clock arithmetic with injected deterministic clock or handle SystemTimeError",
 					)
-				} else if reSQLNowFn.MatchString(l) && !reSQLAuditSetNow.MatchString(l) &&
-					(reSQLNowCompare.MatchString(l) || reSQLNowInterval.MatchString(l)) {
+				} else if hasEmbeddedSQLNowHazard(l) {
 					col.add(RuleKindClock, relPath, ln, ConfidenceHigh,
 						"Embedded SQL NOW()/CURRENT_TIMESTAMP comparison or interval arithmetic",
 						orig,
@@ -2116,8 +2123,7 @@ func scanPythonRules(col *ruleCollector, relPath, src string) {
 					orig,
 					"Inject deterministic clock instead of time.time()/datetime.now() and test under NTP skew",
 				)
-			} else if reSQLNowFn.MatchString(code) && !reSQLAuditSetNow.MatchString(code) &&
-				(reSQLNowCompare.MatchString(code) || reSQLNowInterval.MatchString(code)) {
+			} else if hasEmbeddedSQLNowHazard(code) {
 				col.add(RuleKindClock, relPath, ln, ConfidenceHigh,
 					"Embedded SQL NOW()/CURRENT_TIMESTAMP comparison or interval arithmetic",
 					orig,

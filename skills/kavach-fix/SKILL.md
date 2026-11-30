@@ -25,9 +25,10 @@ Use `kavach replay` and `kavach diff` (or the `kavach_list_incidents`, `kavach_r
 
 1. **Never edit, regenerate, or delete a `.kavach` fixture** to make a check pass. A fixture is an immutable record of what happened in production.
 2. **Always reproduce the failure on the unpatched build first** (`still_failing@N` or `invariant_violated(X)@N`) before editing any code.
-3. **Never write a narrow patch** that checks only the recorded event ID, timestamp, or single command branch. `kavach diff` perturbs fields, order, delivery, and clock across 10+ incident variants and up to 48 neighbour regression variants; a narrow patch will be rejected with `variant_failed(K)@N` or `regressed(K)@N`.
-4. **Keep the determinism boundary clean:** handlers must read time, random bytes, gateways, and config—and emit effects—only through the SDK's `env`, never via language-native clocks, RNGs, or direct I/O.
-5. **Report the final verdict exactly as Kavach prints it.**
+3. **Never write a narrow patch** that checks only the recorded event ID, timestamp, or single command branch. `kavach diff` perturbs fields, order, delivery, and clock across 10+ incident variants and up to 48 neighbour regression variants (use `--without clock,...` only when explicitly excluding a mutation class); a narrow patch will be rejected with `variant_failed(K)@N` or `regressed(K)@N`.
+4. **Minimize noisy capsules or hunt proactively:** use `kavach shrink <fixture> --bin <cmd> -o minimal.kavach` (`ddmin`) to shrink large multi-step incidents, and `kavach explore <capsule>... --bin <cmd> --out .kavach/explore` + `kavach report .kavach/explore/exploration.json --format md` to uncover related retry/gateway/clock bugs before shipping.
+5. **Keep the determinism boundary clean:** handlers must read time, random bytes, gateways, and config—and emit effects—only through the SDK's `env`, never via language-native clocks, RNGs, or direct I/O.
+6. **Report the final verdict exactly as Kavach prints it.**
 
 ## Workflow
 

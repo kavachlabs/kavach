@@ -681,6 +681,26 @@ func TestStaleReadInjection(t *testing.T) {
 			t.Fatalf("expected second read to receive stale response {\"seq\":10}, got %v", resps)
 		}
 	})
+
+	t.Run("distinct-entity-args-not-mixed", func(t *testing.T) {
+		j := hostJournal(nil,
+			journal.Record{Type: journal.TypeInput, Source: "api", Data: []byte(`{"sub":"sub_a"}`)},
+			journal.Record{Type: journal.TypeGateway, Gateway: "pg:select", Request: []byte(`{"sql":"SELECT plan FROM subscriptions WHERE id = $1","args":["sub_a"]}`), Response: []byte(`{"plan":"pro"}`)},
+			journal.Record{Type: journal.TypeInput, Source: "api", Data: []byte(`{"sub":"sub_b"}`)},
+			journal.Record{Type: journal.TypeGateway, Gateway: "pg:select", Request: []byte(`{"sql":"SELECT plan FROM subscriptions WHERE id = $1","args":["sub_b"]}`), Response: []byte(`{"plan":"free"}`)},
+		)
+		fvs, err := replay.BaselineFaultVariantsWithOptions(j, 64, replay.FaultVariantOptions{
+			IncludeStaleReads: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fv := range fvs {
+			if strings.Contains(fv.Header.Meta.Variant.Mutation, "stale read") {
+				t.Fatalf("unexpected stale read across distinct entity args: %s", fv.Header.Meta.Variant.Mutation)
+			}
+		}
+	})
 }
 
 func TestExcludeKindsFiltering(t *testing.T) {

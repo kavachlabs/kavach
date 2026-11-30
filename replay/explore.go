@@ -557,6 +557,10 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 	}
 
 	// Per-kind streams across all steps (from last step backward, interleaved).
+	origBase := make([]vstep, len(origSteps))
+	for i, st := range origSteps {
+		origBase[i] = vstep{input: st.input.Clone(), reads: cloneRecordsSlice(st.reads)}
+	}
 	perKind := map[string][]exploreCandidate{}
 	kindOrder := []string{KindClock, KindDuplicate, KindDrop, KindMove, KindField, KindPair}
 
@@ -581,6 +585,9 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 				evalBase = prefixBase
 			}
 			for _, c := range cands {
+				if (kind == KindField || kind == KindPair) && k < len(c.steps) && introducesCrossStepKeyCollision(origBase, k, c.steps[k].input.Data) {
+					continue
+				}
 				info := journal.Variant{
 					ID:       len(perKind[kind]) + 1,
 					Mutation: c.mutation,
@@ -658,9 +665,14 @@ func buildSeededCompoundCandidates(
 		// 2. Optional field perturbation on step k (or drop/dup on earlier step).
 		appliedSecond := false
 		if !excluded[KindField] && rng.Intn(2) == 0 {
-			fms := fieldMutationsWith(base[:k+1], k, mutationOpts{signPreserving: false})
-			if len(fms) > 0 {
-				pick := fms[rng.Intn(len(fms))]
+			var filtered []candidate
+			for _, fm := range fieldMutationsWith(base[:k+1], k, mutationOpts{signPreserving: false}) {
+				if k < len(fm.steps) && !introducesCrossStepKeyCollision(base, k, fm.steps[k].input.Data) {
+					filtered = append(filtered, fm)
+				}
+			}
+			if len(filtered) > 0 {
+				pick := filtered[rng.Intn(len(filtered))]
 				base[k].input.Data = pick.steps[k].input.Data
 				parts = append(parts, pick.mutation)
 				appliedSecond = true
