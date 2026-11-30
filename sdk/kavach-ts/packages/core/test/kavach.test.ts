@@ -5,6 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import {
   FrameDecoder,
+  FrameKind,
+  INVARIANT_STATUS_HOLDS,
+  KIND_EVENTUALLY,
+  KIND_SOMETIMES,
+  KIND_VALUE_KEEP,
+  MARKER_ASSERT,
   RecordType,
   ReplayClockProvider,
   Ring,
@@ -121,4 +127,136 @@ test("Kavach runStepWithTable replays deterministic clock, rand, and reordered g
   assert.equal(result?.iso, "2023-11-14T22:13:20.000Z");
   assert.equal(result?.gw, "pg-ok");
   assert.match(result!.uuid, /^[0-9a-f-]{36}$/);
+});
+
+test("Kavach sometimes, reachable, and unreachable emit v0.2 TypeMarker(assert) in record and replay", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kavach-ts-assert-"));
+  const ringPath = path.join(dir, "assert.shm");
+  try {
+    const kv = init({
+      service: "assert-svc",
+      ringPath,
+      mode: "record",
+    });
+
+    await kv.runStep({ source: "http:POST /pay", data: Buffer.from('{"amount":100}') }, async () => {
+      kv.sometimes("high_amount", true);
+      kv.sometimes("zero_amount", false);
+      kv.reachable("charge_path");
+      kv.unreachable("impossible_branch");
+    });
+    await kv.close();
+
+    const reader = Ring.open(ringPath);
+    const bytes = reader.pollOnce();
+    assert.ok(bytes);
+    const dec = new FrameDecoder();
+    dec.feed(bytes);
+    const res = dec.finishEOF();
+    assert.equal(res.cleanClose, true);
+
+    const markers = res.frames
+      .filter((f) => f.kind === FrameKind.Record)
+      .map((f) => decodeRecord(f.payload))
+      .filter((r) => r.type === RecordType.Marker);
+    assert.equal(markers.length, 4);
+
+    const expected = [
+      { assert: "sometimes", id: "high_amount", cond: true },
+      { assert: "sometimes", id: "zero_amount", cond: false },
+      { assert: "reachable", id: "charge_path", cond: true },
+      { assert: "unreachable", id: "impossible_branch", cond: false },
+    ];
+    for (let i = 0; i < expected.length; i++) {
+      assert.equal(markers[i].kind, MARKER_ASSERT);
+      assert.equal(markers[i].flags, 0);
+      assert.equal(markers[i].message, expected[i].id);
+      const parsed = JSON.parse(Buffer.from(markers[i].data!).toString("utf8"));
+      assert.deepEqual(parsed, expected[i]);
+    }
+    reader.close();
+
+    // Replay mode records markers on StepContext without failing the step.
+    const kvRep = init({ service: "assert-svc", mode: "replay" });
+    const { step, error } = await kvRep.runStepWithTable(
+      { source: "q", data: Buffer.from("{}") },
+      new StepTable(1n, []),
+      async () => {
+        kvRep.sometimes("rep_some", true);
+        kvRep.reachable("rep_reach");
+        kvRep.unreachable("rep_unreach");
+      },
+    );
+    assert.equal(error, undefined);
+    assert.equal(step.markers().length, 3);
+    assert.equal(step.markers()[0].kind, MARKER_ASSERT);
+    assert.equal(step.markers()[2].message, "rep_unreach");
+
+    // Off mode is a no-op.
+    const kvOff = init({ service: "assert-svc", mode: "off" });
+    const scOff = kvOff.beginStep({ source: "q", data: Buffer.from("{}") });
+    kvOff.sometimes("ignored", true);
+    kvOff.reachable("ignored");
+    kvOff.unreachable("ignored");
+    kvOff.endStepSync();
+    assert.equal(scOff.markers().length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Kavach runStepWithTable enforces declarative eventually/sometimes/value_keep and exposes stats()", async () => {
+  const kv = init({ service: "order-svc", mode: "replay" });
+  kv.addInvariantRule({
+    name: "saw_settled",
+    kind: KIND_SOMETIMES,
+    sink: "kafka:orders",
+    match: '$.status == "settled"',
+  });
+  kv.addInvariantRule({
+    name: "settles_within_5s",
+    kind: KIND_EVENTUALLY,
+    anchor: 'input:$.cmd == "create"',
+    target: '$.status == "settled"',
+    within_steps: 2,
+    within_ms: 5000,
+  });
+  kv.addInvariantRule({
+    name: "currency_keep",
+    kind: KIND_VALUE_KEEP,
+    key: "$.id",
+    field: "$.currency",
+    once_set: true,
+  });
+
+  const c1 = new ReplayClockProvider({ stepSeq: 1n, clocks: [1_000_000_000n] });
+  const r1 = await kv.runStepWithTable(
+    { source: "q", data: Buffer.from('{"cmd":"create"}') },
+    new StepTable(1n, []),
+    async () => {
+      kv.now();
+      kv.recordOutput({ sink: "kafka:orders", data: Buffer.from('{"id":"o1","currency":"USD","status":"pending"}') });
+    },
+    c1,
+  );
+  assert.equal(r1.error, undefined);
+
+  const c2 = new ReplayClockProvider({ stepSeq: 2n, clocks: [3_000_000_000n] });
+  const r2 = await kv.runStepWithTable(
+    { source: "q", data: Buffer.from('{"cmd":"settle"}') },
+    new StepTable(2n, []),
+    async () => {
+      kv.now();
+      kv.recordOutput({ sink: "kafka:orders", data: Buffer.from('{"id":"o1","currency":"USD","status":"settled"}') });
+    },
+    c2,
+  );
+  assert.equal(r2.error, undefined);
+  assert.equal(kv.evaluatorInstance().checkSession(), null);
+
+  for (const st of kv.evaluatorInstance().stats()) {
+    assert.equal(st.status, INVARIANT_STATUS_HOLDS);
+    assert.equal(st.vacuous, false);
+    assert.ok(st.cases > 0);
+  }
 });

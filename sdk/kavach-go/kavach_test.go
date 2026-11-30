@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kavachlabs/kavach-go/clock"
+	"github.com/kavachlabs/kavach-go/invariants"
 	"github.com/kavachlabs/kavach-go/matcher"
 	"github.com/kavachlabs/kavach-go/ring"
 )
@@ -425,5 +426,185 @@ func TestInjectFaultNthAndOnceAcrossSteps(t *testing.T) {
 	_, err = kv.RunStepWithTable(context.Background(), in, tbl3, runner)
 	if !matcher.IsFault(err, CodeRedisLoading) {
 		t.Fatalf("after resetSession expected REDIS_LOADING on Nth=2 call again, got %v", err)
+	}
+}
+
+func TestAssertionHelpersRecordAndReplayWireCompat(t *testing.T) {
+	// 1. ModeRecord emits lightweight TypeMarker (kind: "assert") records into KVRING02.
+	ringFile := filepath.Join(t.TempDir(), "asserts.shm")
+	kv := Init(Config{
+		Service:      "assert-svc",
+		RingPath:     ringFile,
+		RingCapacity: 64 * 1024,
+		Mode:         ModeRecord,
+	})
+	ctx, sc := kv.BeginStep(context.Background(), Input{
+		Source: "http:POST /pay",
+		Data:   []byte(`{"amount":100}`),
+	})
+	kv.Sometimes(ctx, "high_amount", true)
+	kv.Sometimes(ctx, "zero_amount", false)
+	kv.Reachable(ctx, "charge_path")
+	kv.Unreachable(ctx, "impossible_branch")
+	if err := sc.End(nil); err != nil {
+		t.Fatalf("sc.End: %v", err)
+	}
+	if err := kv.Close(); err != nil {
+		t.Fatalf("kv.Close: %v", err)
+	}
+
+	consumer, err := ring.Open(ringFile)
+	if err != nil {
+		t.Fatalf("ring.Open: %v", err)
+	}
+	defer consumer.Close()
+	raw, err := consumer.PollOnce()
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	var dec ring.FrameDecoder
+	if _, err := dec.Feed(raw); err != nil {
+		t.Fatalf("Feed: %v", err)
+	}
+	res := dec.FinishEOF()
+	if !res.CleanClose {
+		t.Fatalf("expected CleanClose=true")
+	}
+
+	var markers []ring.Record
+	for _, f := range res.Frames {
+		if f.Kind != ring.FrameRecord {
+			continue
+		}
+		rec, err := ring.DecodeRecord(f.Payload)
+		if err != nil {
+			t.Fatalf("DecodeRecord: %v", err)
+		}
+		if rec.Type == ring.RecordMarker {
+			markers = append(markers, rec)
+		}
+	}
+	if len(markers) != 4 {
+		t.Fatalf("got %d marker records, want 4: %+v", len(markers), markers)
+	}
+
+	want := []struct {
+		id     string
+		assert string
+		cond   bool
+	}{
+		{"high_amount", "sometimes", true},
+		{"zero_amount", "sometimes", false},
+		{"charge_path", "reachable", true},
+		{"impossible_branch", "unreachable", false},
+	}
+	for i, w := range want {
+		m := markers[i]
+		if m.Kind != MarkerAssert || m.Flags != 0 || m.Message != w.id {
+			t.Fatalf("marker[%d] header = %+v, want kind=%q flags=0 message=%q", i, m, MarkerAssert, w.id)
+		}
+		var payload struct {
+			Assert string `json:"assert"`
+			ID     string `json:"id"`
+			Cond   bool   `json:"cond"`
+		}
+		if err := json.Unmarshal(m.Data, &payload); err != nil {
+			t.Fatalf("marker[%d] invalid JSON data %q: %v", i, m.Data, err)
+		}
+		if payload.Assert != w.assert || payload.ID != w.id || payload.Cond != w.cond {
+			t.Fatalf("marker[%d] payload = %+v, want %+v", i, payload, w)
+		}
+	}
+
+	// 2. ModeReplay captures lightweight markers on StepContext without failing the step.
+	kvRep := Init(Config{Service: "assert-svc", Mode: ModeReplay})
+	defer kvRep.Close()
+	scRep, err := kvRep.RunStepWithTable(context.Background(), Input{Source: "q", Data: []byte(`{}`)}, matcher.NewStepTable(1, nil, nil), StepFunc(func(ctx context.Context, _ Input) error {
+		Sometimes(ctx, "pkg_helper", true)
+		kvRep.Reachable(ctx, "replay_reached")
+		kvRep.Unreachable(ctx, "replay_unreached")
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("ModeReplay RunStepWithTable: %v", err)
+	}
+	if got := scRep.Markers(); len(got) != 3 || got[0].Kind != MarkerAssert || got[2].Message != "replay_unreached" {
+		t.Fatalf("unexpected replay markers: %+v", got)
+	}
+
+	// 3. ModeOff is a zero-overhead no-op.
+	kvOff := Init(Config{Service: "assert-svc", Mode: ModeOff})
+	defer kvOff.Close()
+	ctxOff, scOff := kvOff.BeginStep(context.Background(), Input{Source: "q", Data: []byte(`{}`)})
+	kvOff.Sometimes(ctxOff, "ignored", true)
+	kvOff.Reachable(ctxOff, "ignored")
+	kvOff.Unreachable(ctxOff, "ignored")
+	if err := scOff.End(nil); err != nil {
+		t.Fatalf("ModeOff End: %v", err)
+	}
+	if len(scOff.Markers()) != 0 {
+		t.Fatalf("expected 0 markers in ModeOff, got %+v", scOff.Markers())
+	}
+}
+
+func TestKavachDeclarativeEventuallySometimesValueKeepStats(t *testing.T) {
+	invPath := filepath.Join(t.TempDir(), "invariants.yaml")
+	yamlContent := `
+service: order-svc
+invariants:
+  - name: saw_settled
+    kind: sometimes
+    sink: kafka:orders
+    match: $.status == "settled"
+
+  - name: settles_within_5s
+    kind: eventually
+    anchor: 'input:$.cmd == "create"'
+    target: '$.status == "settled"'
+    within_steps: 2
+    within_ms: 5000
+
+  - name: currency_keep
+    kind: value_keep
+    key: $.id
+    field: $.currency
+    once_set: true
+`
+	if err := os.WriteFile(invPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	kv := Init(Config{Service: "order-svc", Mode: ModeReplay, InvariantsPath: invPath})
+	defer kv.Close()
+
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	ctx1 := clock.WithProvider(context.Background(), &clock.ReplayProvider{Clocks: []int64{base.UnixNano()}, Lenient: true})
+	if _, err := kv.RunStepWithTable(ctx1, Input{Source: "q", Data: []byte(`{"cmd":"create"}`)}, matcher.NewStepTable(1, nil, nil), StepFunc(func(ctx context.Context, _ Input) error {
+		_ = kv.Now(ctx)
+		kv.RecordOutput(ctx, Output{Sink: "kafka:orders", Data: []byte(`{"id":"o1","currency":"USD","status":"pending"}`)})
+		return nil
+	})); err != nil {
+		t.Fatalf("step 1 failed: %v", err)
+	}
+
+	ctx2 := clock.WithProvider(context.Background(), &clock.ReplayProvider{Clocks: []int64{base.Add(2 * time.Second).UnixNano()}, Lenient: true})
+	if _, err := kv.RunStepWithTable(ctx2, Input{Source: "q", Data: []byte(`{"cmd":"settle"}`)}, matcher.NewStepTable(2, nil, nil), StepFunc(func(ctx context.Context, _ Input) error {
+		_ = kv.Now(ctx)
+		kv.RecordOutput(ctx, Output{Sink: "kafka:orders", Data: []byte(`{"id":"o1","currency":"USD","status":"settled"}`)})
+		return nil
+	})); err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+
+	if v := kv.Evaluator().CheckSession(); v != nil {
+		t.Fatalf("CheckSession failed: %v", v)
+	}
+	stats := kv.Evaluator().Stats()
+	if len(stats) != 3 {
+		t.Fatalf("got %d stats, want 3", len(stats))
+	}
+	for _, st := range stats {
+		if st.Status != invariants.StatusHolds || st.Vacuous || st.Cases == 0 {
+			t.Fatalf("expected holds non-vacuous stat, got %+v", st)
+		}
 	}
 }

@@ -92,14 +92,16 @@ type StepContext struct {
 	input   Input
 	mode    Mode
 
-	mu       sync.Mutex
-	records  []ring.Record // buffered frames for atomic step commit in ModeRecord
-	outputs  []Output
-	err      error
-	panicked bool
-	ended    atomic.Bool
-	endOnce  sync.Once
-	endErr   error
+	mu          sync.Mutex
+	records     []ring.Record // buffered frames for atomic step commit in ModeRecord
+	outputs     []Output
+	err         error
+	panicked    bool
+	lastClockNS int64
+	hasClock    bool
+	ended       atomic.Bool
+	endOnce     sync.Once
+	endErr      error
 
 	hostEnv   *host.Env
 	table     *matcher.StepTable
@@ -145,18 +147,26 @@ func (s *StepContext) Now() time.Time {
 		return time.Now().UTC()
 	}
 	if s.mode == ModeReplay {
+		var t time.Time
 		if s.hostEnv != nil {
-			return s.hostEnv.Now()
+			t = s.hostEnv.Now()
+		} else if s.clockProv != nil {
+			t = s.clockProv.Now().UTC()
+		} else {
+			t = time.Unix(0, 0).UTC()
 		}
-		if s.clockProv != nil {
-			return s.clockProv.Now().UTC()
-		}
-		return time.Unix(0, 0).UTC()
+		s.mu.Lock()
+		s.lastClockNS = t.UnixNano()
+		s.hasClock = true
+		s.mu.Unlock()
+		return t
 	}
 	ns := time.Now().UTC().UnixNano()
 	if s.mode == ModeRecord {
 		s.mu.Lock()
 		if !s.ended.Load() {
+			s.lastClockNS = ns
+			s.hasClock = true
 			s.records = append(s.records, ring.Record{
 				Type:      ring.RecordClock,
 				UnixNanos: ns,
@@ -402,12 +412,19 @@ func (s *StepContext) snapshot() invariants.StepSnapshot {
 		}
 	}
 	return invariants.StepSnapshot{
-		Seq:             s.seq,
-		Attempt:         s.attempt,
+		Seq:     s.seq,
+		Attempt: s.attempt,
+		Input: &invariants.InputSnapshot{
+			Source:   s.input.Source,
+			Position: s.input.Position,
+			Data:     cloneSlice(s.input.Data),
+		},
 		Outputs:         outs,
 		BaselineOutputs: base,
 		Err:             s.err,
 		Panicked:        s.panicked,
+		TimeNanos:       s.lastClockNS,
+		HasClock:        s.hasClock,
 	}
 }
 

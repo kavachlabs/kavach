@@ -94,6 +94,8 @@ export class StepContext implements StepView, ClockProvider {
   private _ended = false;
   private _endErr?: Error;
   private _randSynthCounter = 0n;
+  private _lastClockNanos = 0n;
+  private _hasClock = false;
 
   constructor(opts: {
     hooks: StepRuntimeHooks;
@@ -170,12 +172,17 @@ export class StepContext implements StepView, ClockProvider {
   nowNanos(): bigint {
     if (this._ended) return wallNowNanos();
     if (this._mode === "replay") {
-      if (this.hostEnv) return this.hostEnv.nowNanos();
-      if (this.clockProv) return this.clockProv.nowNanos();
-      return 0n;
+      let ns = 0n;
+      if (this.hostEnv) ns = this.hostEnv.nowNanos();
+      else if (this.clockProv) ns = this.clockProv.nowNanos();
+      this._lastClockNanos = ns;
+      this._hasClock = true;
+      return ns;
     }
     const ns = wallNowNanos();
     if (this._mode === "record") {
+      this._lastClockNanos = ns;
+      this._hasClock = true;
       this.records.push({
         type: RecordType.Clock,
         unixNanos: ns,
@@ -338,6 +345,43 @@ export class StepContext implements StepView, ClockProvider {
     return { value: res.value, present: res.present };
   }
 
+  sometimes(id: string, cond: boolean): void {
+    this.recordAssert("sometimes", id, cond);
+  }
+
+  reachable(id: string): void {
+    this.recordAssert("reachable", id, true);
+  }
+
+  unreachable(id: string): void {
+    this.recordAssert("unreachable", id, false);
+  }
+
+  markers(): RingRecord[] {
+    const out: RingRecord[] = [];
+    for (const r of this.records) {
+      if (r.type === RecordType.Marker) {
+        out.push({
+          ...r,
+          data: r.data ? cloneBytes(r.data) : undefined,
+        });
+      }
+    }
+    return out;
+  }
+
+  private recordAssert(assertKind: "sometimes" | "reachable" | "unreachable", id: string, cond: boolean): void {
+    if (this._mode === "off" || !id || this._ended) return;
+    const payload = new Uint8Array(Buffer.from(JSON.stringify({ assert: assertKind, id, cond }), "utf8"));
+    this.records.push({
+      type: RecordType.Marker,
+      flags: 0,
+      kind: "assert",
+      message: id,
+      data: payload,
+    });
+  }
+
   assertAtMostOnceEmit(sink: string, jsonPathKey: string): Error | null {
     return this.hooks.assertAtMostOnceEmit(sink, jsonPathKey, this.snapshot());
   }
@@ -359,10 +403,17 @@ export class StepContext implements StepView, ClockProvider {
     return {
       seq: this._seq,
       attempt: this._attempt,
+      input: {
+        source: this._input.source,
+        position: this._input.position,
+        data: cloneBytes(this._input.data),
+      },
       outputs,
       baselineOutputs,
       err: this._err,
       panicked: this._panicked,
+      timeNanos: this._lastClockNanos,
+      hasClock: this._hasClock,
     };
   }
 

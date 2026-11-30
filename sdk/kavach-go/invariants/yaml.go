@@ -16,6 +16,9 @@ const (
 	KindAntiLobotomy   = "anti_lobotomy"
 	KindNonNegative    = "non_negative"
 	KindConservation   = "conservation"
+	KindSometimes      = "sometimes"
+	KindEventually     = "eventually"
+	KindValueKeep      = "value_keep"
 )
 
 // File represents a parsed .kavach/invariants.yaml document.
@@ -35,6 +38,33 @@ type Rule struct {
 	OnErrorEmitCount   *int     `json:"on_error_emit_count,omitempty"`
 	MinRatioVsBaseline *float64 `json:"min_ratio_vs_baseline,omitempty"`
 	Expr               string   `json:"expr,omitempty"`
+	Anchor             string   `json:"anchor,omitempty"`
+	Target             string   `json:"target,omitempty"`
+	WithinSteps        int      `json:"within_steps,omitempty"`
+	WithinMS           int64    `json:"within_ms,omitempty"`
+	Match              string   `json:"match,omitempty"`
+	OnceSet            bool     `json:"once_set,omitempty"`
+	Value              string   `json:"value,omitempty"`
+}
+
+// TargetSinks returns the deduplicated list of sinks referenced by Sink and Sinks.
+func (r Rule) TargetSinks() []string {
+	if r.Sink == "" && len(r.Sinks) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, 1+len(r.Sinks))
+	var out []string
+	if r.Sink != "" {
+		seen[r.Sink] = true
+		out = append(out, r.Sink)
+	}
+	for _, s := range r.Sinks {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // LoadFile reads and parses a .kavach/invariants.yaml file.
@@ -139,6 +169,12 @@ func ParseYAML(data []byte) (*File, error) {
 		if r.Kind == "" {
 			return nil, fmt.Errorf("invariants.yaml: invariant %q missing required field \"kind\"", r.Name)
 		}
+		if r.WithinSteps < 0 {
+			return nil, fmt.Errorf("invariants.yaml: invariant %q within_steps must not be negative (%d)", r.Name, r.WithinSteps)
+		}
+		if r.WithinMS < 0 {
+			return nil, fmt.Errorf("invariants.yaml: invariant %q within_ms must not be negative (%d)", r.Name, r.WithinMS)
+		}
 	}
 	return f, nil
 }
@@ -185,8 +221,51 @@ func applyRuleField(r *Rule, text string, lineNo int, inSinks *bool, sinksIndent
 			return fmt.Errorf("invariants.yaml:%d: invalid min_ratio_vs_baseline %q: %w", lineNo, v, err)
 		}
 		r.MinRatioVsBaseline = &f
+	case "anchor":
+		r.Anchor = unquoteYAML(v)
+	case "target":
+		r.Target = unquoteYAML(v)
+	case "within_steps":
+		n, err := strconv.Atoi(unquoteYAML(v))
+		if err != nil {
+			return fmt.Errorf("invariants.yaml:%d: invalid within_steps %q: %w", lineNo, v, err)
+		}
+		if n < 0 {
+			return fmt.Errorf("invariants.yaml:%d: within_steps must not be negative (%d)", lineNo, n)
+		}
+		r.WithinSteps = n
+	case "within_ms":
+		n, err := strconv.ParseInt(unquoteYAML(v), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invariants.yaml:%d: invalid within_ms %q: %w", lineNo, v, err)
+		}
+		if n < 0 {
+			return fmt.Errorf("invariants.yaml:%d: within_ms must not be negative (%d)", lineNo, n)
+		}
+		r.WithinMS = n
+	case "match":
+		r.Match = unquoteYAML(v)
+	case "once_set":
+		b, err := parseYAMLBool(unquoteYAML(v))
+		if err != nil {
+			return fmt.Errorf("invariants.yaml:%d: invalid once_set %q: %w", lineNo, v, err)
+		}
+		r.OnceSet = b
+	case "value":
+		r.Value = unquoteYAML(v)
 	}
 	return nil
+}
+
+func parseYAMLBool(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "false", "no", "off", "0":
+		return false, nil
+	case "true", "yes", "on", "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("expected boolean, got %q", s)
+	}
 }
 
 func parseInlineList(v string) ([]string, error) {
