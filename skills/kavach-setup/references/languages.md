@@ -13,10 +13,10 @@ Wrap your existing database, cache, queue, and HTTP drivers at initialization—
 Core `github.com/kavachlabs/kavach-go` has **zero third-party dependencies** (and includes `adapters/kavachhttp`). Install only the additional driver adapter modules your service uses:
 
 ```bash
-go get github.com/kavachlabs/kavach-go@v0.4.0
-go get github.com/kavachlabs/kavach-go/adapters/kavachpgx@v0.4.0
-go get github.com/kavachlabs/kavach-go/adapters/kavachredis@v0.4.0
-go get github.com/kavachlabs/kavach-go/adapters/kavachkgo@v0.4.0
+go get github.com/kavachlabs/kavach-go@v0.5.0
+go get github.com/kavachlabs/kavach-go/adapters/kavachpgx@v0.5.0
+go get github.com/kavachlabs/kavach-go/adapters/kavachredis@v0.5.0
+go get github.com/kavachlabs/kavach-go/adapters/kavachkgo@v0.5.0
 ```
 
 | Package | Libraries | Key Exports | Behavior (Record / Replay) |
@@ -25,7 +25,7 @@ go get github.com/kavachlabs/kavach-go/adapters/kavachkgo@v0.4.0
 | `.../adapters/kavachhttp` | `net/http`, `chi`, `gin`, `echo`, `http.Client` | `Wrap`, `WrapWithOptions`, `Middleware`, `WrapClient`, `WrapTransport` | Captures inbound HTTP (`Input`), outbound HTTP (`Gateway`), response (`Output`); offline replay via `httptest` (zero TCP sockets) |
 | `.../adapters/kavachpgx` | `pgx/v5`, `database/sql`, `gorm`, `ent` | `Wrap`, `NewPool`, `NewPGXPool`, `WrapPGXConfig`, `OpenSQL`, `WrapConnector`, `WrapStatefulConnector`, `WrapSQLDB`, `ReplaySQLDB` | `SELECT` → `Gateway` (`pg:select`), `INSERT`/`UPDATE`/`DELETE` → `Output` (`pg:exec`); offline replay + `SQLSTATE 40001` fault injection |
 | `.../adapters/kavachredis` | `go-redis/v9` | `Wrap`, `NewReplayClient`, `NewHook` | Records `(cmd, key)` replies as `Gateway`; offline startup `PING` → `PONG` + `LOADING` fault injection |
-| `.../adapters/kavachkgo` | `twmb/franz-go` (`kgo`) | `Wrap`, `NewClient`, `NewOfflineClient`, `WrapHandler`, `WrapBatchConsumer`, `NewRecordHook` | Captures `kafka:<topic>` `Input` & `Output`; zero broker socket in Replay |
+| `.../adapters/kavachkgo` | `twmb/franz-go` (`kgo`) | `Wrap`, `NewClient`, `NewOfflineClient`, `WrapHandler`, `WrapBatchConsumer`, `WrapCommitLoop`, `WrapPollClient`, `PartitionLedger`, `NewRecordHook` | Captures `kafka:<topic>` `Input` & `Output`; offline `PartitionLedger` enforces exact `franz-go` fetch-cursor, commit, seek, pause/resume, and rebalance semantics with zero broker socket |
 
 ```go
 package main

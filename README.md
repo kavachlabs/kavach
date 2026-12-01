@@ -21,7 +21,7 @@ AI coding agents ship backend PRs faster than unit tests can verify them. Kavach
 brew install kavachlabs/tap/kavach        # or: curl -fsSL https://www.thekavachlabs.com/install.sh | sh
 
 # Install Go or TypeScript/Node 22 driver SDK
-go get github.com/kavachlabs/kavach-go@v0.4.0                                            # Go (+ adapters/{kavachpgx,kavachredis,kavachkgo}@v0.4.0)
+go get github.com/kavachlabs/kavach-go@v0.5.0                                            # Go (+ adapters/{kavachpgx,kavachredis,kavachkgo}@v0.5.0)
 npm install @kavachlabs/core @kavachlabs/http @kavachlabs/pg @kavachlabs/ioredis @kavachlabs/kafkajs  # TypeScript
 
 # Equip Claude Code / Cursor / Codex / Antigravity + scaffold .kavach/ & CI workflow
@@ -96,17 +96,17 @@ Explore multi-arm coding agent runs on real open-source incidents at [benchmark.
 | --- | --- |
 | `kavach init` | Detects Go/TS/Rust drivers, scaffolds `.kavach/{config,invariants}.yaml`, Day-0 `.kavach/map.{json,html}`, and `.github/workflows/kavach.yml` |
 | `kavach doctor` | Static Go & TypeScript/JS audit (<2s): driver init sites, bare clock (`time.Now`/`Date.now`), rand/UUID, detached contexts, and tailored wrap snippet |
-| `kavach rules scan` | Multi-language repo scan (Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, Markdown) for `schema`, `state`, `api`, `writes`, `docs`, `tests`, and `clock` invariant candidates |
-| `kavach rules check` | Evaluates `.kavach/invariants.yaml` across capsules, flags vacuous (`0`-case) rules (`--strict-vacuous`), and runs synthetic mutations (`--mutate`) to detect blind rules |
+| `kavach rules scan` | Multi-language repo scan (Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, Markdown) for `schema`, `state`, `api`, `writes`, `docs`, `tests`, `clock`, and `transport` (offset commit / async-emit / wall-clock expiry) hazards |
+| `kavach rules check` | Evaluates `.kavach/invariants.yaml` (`sinks:` + `causal_order`, `offset_safety`, `at_least_once_emit`, `at_most_once_emit` with `retry_scope`, etc.), flags vacuous rules (`--strict-vacuous`), and runs synthetic mutations (`--mutate`) to detect blind rules |
 | `kavach dev --cmd "..."` | Runs your Go or Node service locally over a temp `KVRING02` ring and writes `.kavach` capsules to `.kavach/capsules/` with no external daemon |
-| `kavach explore <capsule>... --bin <cmd>` | Proactively injects gateway faults, backward/skewed clock jumps, redeliveries, drops, and reorderings against a single build, deduplicating and ddmin-shrinking findings (supports `--without`, `--known-findings`, `--out`) |
-| `kavach shrink <fixture> --bin <cmd>` | Minimizes any failing `.kavach` capsule with delta debugging (`ddmin`), optionally shrinking JSON payload fields (`--shrink-fields`) |
+| `kavach explore <capsule>... --bin <cmd>` | Proactively injects gateway faults, `batch_commit_advance` (partial-batch fail, rebalance rewind, commit fault), clock jumps, redeliveries, drops, and reorderings against a single build, deduplicating and ddmin-shrinking findings (supports `--without`, `--rebase-timestamps`, `--known-findings`, `--out`) |
+| `kavach shrink <fixture> --bin <cmd>` | Minimizes any failing `.kavach` capsule with delta debugging (`ddmin`), optionally shrinking JSON payload fields (`--shrink-fields`) and rebasing timestamps (`--rebase-timestamps`) |
 | `kavach findings [list\|accept]` | Lists or acknowledges known findings in `.kavach/known-findings.yaml` so `kavach explore` separates `new` from `pre-existing` bugs |
 | `kavach report <json>` | Renders `kavach explore`, `diff --json`, or `compose explore --json` output into Markdown/PR/issue reports (`--format md\|pr\|issue\|json`) |
 | `kavach compose [init\|run\|explore]` | Black-box Docker Compose fault exploration (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export) |
 | `kavach map [--auto] [--open]` | Generates & opens a standalone interactive HTML flow canvas (`--watch DIR` serves live updates over SSE) |
-| `kavach replay <fixture> --bin <cmd>` | Deterministically replays a `.kavach` capsule offline (supports `--invariants`, `--until`, `--probe`, `--hold`) |
-| `kavach diff <fixture>... --old <cmd> --new <cmd>` | Proves a fix across mutated retry, gateway fault-injection, clock-shift, and regression variants (supports `--without clock,...`) |
+| `kavach replay <fixture> --bin <cmd>` | Deterministically replays a `.kavach` capsule offline (supports `--invariants`, `--rebase-timestamps`, `--until`, `--probe`, `--hold`, and `clock_rot_warning` detection) |
+| `kavach diff <fixture>... --old <cmd> --new <cmd>` | Proves a fix across mutated retry, gateway fault-injection, `batch_commit_advance`, clock-shift, and regression variants (supports `--strict-effect-order` for `reordered_effects`, `--rebase-timestamps`, and `--without`) |
 | `kavach skills` / `kavach install-mcp` | 1-command Agent Skills & MCP server setup for Claude Code, Cursor, Codex, and Antigravity |
 
 ## Install CLI
@@ -216,7 +216,7 @@ No SDK for your language? Speak the host & recorder wire protocols directly via 
 `kavach init` generates a ready-to-commit `.github/workflows/kavach.yml` (Go or Node 22), or use the composite action directly:
 
 ```yaml
-- uses: kavachlabs/kavach@v0.4.0
+- uses: kavachlabs/kavach@v0.5.0
   with:
     fixtures: .kavach/capsules/*.kavach
     old: ./bin/service-base
@@ -228,8 +228,8 @@ No SDK for your language? Speak the host & recorder wire protocols directly via 
 
 | File | What it is |
 | --- | --- |
-| [sdk/kavach-go](sdk/kavach-go) | v0.2 zero-`memrepo` Go SDK + driver adapters (`kavachhttp`, `kavachpgx`, `kavachredis`, `kavachkgo`) |
-| [sdk/kavach-ts](sdk/kavach-ts) | v0.2 zero-`memrepo` TypeScript / Node 22 SDK + driver adapters (`@kavachlabs/{core,http,pg,ioredis,kafkajs}`) |
+| [sdk/kavach-go](sdk/kavach-go) | Zero-`memrepo` Go SDK + driver adapters (`kavachhttp`, `kavachpgx`, `kavachredis`, `kavachkgo` with `PartitionLedger`/`WrapCommitLoop`/`WrapPollClient`) |
+| [sdk/kavach-ts](sdk/kavach-ts) | Zero-`memrepo` TypeScript / Node 22 SDK + driver adapters (`@kavachlabs/{core,http,pg,ioredis,kafkajs}`) |
 | [SPEC.md](SPEC.md) | Journal and fixture format, and the host and recorder protocols |
 | [MAP.md](MAP.md) | `kavach map` CLI usage, `map.json` spec, invariant rules, and overlay schema |
 | [AGENTS.md](AGENTS.md) | How an AI coding agent should use Kavach |

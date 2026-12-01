@@ -103,14 +103,16 @@ walks through this loop.
 
 ## Proactive exploration & rule checking
 
-- `kavach rules scan [--dir .] [--kinds schema,state,api,writes,docs,tests,clock] [--json]` discovers invariant candidates and wall-clock hazards across Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, and Markdown.
-- `kavach rules check <capsule>... --bin <host> [--mutate] [--strict-vacuous] [--json]` verifies `.kavach/invariants.yaml` rules against recorded capsules, catching vacuous rules (`0` evaluated cases) and blind rules (`--mutate`).
-- `kavach explore <capsule>... --bin <host> [--budget N] [--seed S] [--without kind,...] [--known-findings FILE] [--out DIR] [--json]` hunts for bugs in a single build across gateway faults, clock jumps, duplicates, drops, reorderings, and field mutations, auto-shrinking findings and writing `<out>/exploration.json` + `finding-XX.kavach`.
-- `kavach shrink <fixture> --bin <host> [--shrink-fields] -o minimal.kavach` delta-debugs (`ddmin`) a failing capsule to the smallest reproducing step/record prefix.
+- `kavach rules scan [--dir .] [--kinds schema,state,api,writes,docs,tests,clock,transport] [--json]` discovers invariant candidates, transport offset/async-emit hazards (`commit_without_cursor_rewind`, `async_emit_before_fallible_call`), and wall-clock expiry hazards (`wall_clock_expiry_condition`) across Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, and Markdown.
+- `kavach rules check <capsule>... --bin <host> [--mutate] [--strict-vacuous] [--json]` verifies `.kavach/invariants.yaml` rules — including `sinks:` metadata (`delivery`, `idempotent`, `dedup_key`), `causal_order`, `offset_safety`, `at_least_once_emit`, and `retry_scope`-scoped `at_most_once_emit` — catching vacuous rules (`0` evaluated cases) and blind rules (`--mutate`).
+- `kavach explore <capsule>... --bin <host> [--budget N] [--seed S] [--without kind,...] [--rebase-timestamps] [--known-findings FILE] [--out DIR] [--json]` hunts for bugs in a single build across gateway faults, `batch_commit_advance` (partial-batch failures, rebalance rewinds, commit faults), clock jumps, duplicates, drops, reorderings, and field mutations, auto-shrinking findings and writing `<out>/exploration.json` + `finding-XX.kavach`.
+- `kavach shrink <fixture> --bin <host> [--shrink-fields] [--rebase-timestamps] -o minimal.kavach` delta-debugs (`ddmin`) a failing capsule to the smallest reproducing step/record prefix.
 - `kavach findings list` / `kavach findings accept <signature> --reason "<why>"` records acknowledged baseline issues in `.kavach/known-findings.yaml`.
 - `kavach report <exploration-or-diff.json> [--format md|pr|issue|json] [-o FILE]` renders Markdown/PR/issue summaries from `explore --json`, `diff --json`, or `compose explore --json`.
 - `kavach compose init|run|explore` orchestrates black-box Docker Compose fault injection (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export).
-- Both `kavach diff` and `kavach explore` accept `--without <kind,...>` (e.g. `--without clock`) to skip specific perturbation classes when debugging or isolating regressions.
+- `kavach replay`, `kavach diff`, `kavach explore`, `kavach shrink`, and `kavach contract check` support `--rebase-timestamps` to neutralize stale-capsule TTL rot (`clock_rot_warning`); `kavach diff` and `kavach contract check` also support `--strict-effect-order` to reject patches that swap intra-step gateway/output effect ordering (`reordered_effects@N`).
+- Both `kavach diff` and `kavach explore` accept `--without <kind,...>` (e.g. `--without clock,batch_commit_advance`) to skip specific perturbation classes when debugging or isolating regressions.
+- For Go `franz-go` Kafka consumers, use `kavachkgo.WrapCommitLoop` / `kavachkgo.WrapPollClient` backed by `kavachkgo.PartitionLedger` so real fetch-cursor, commit, seek, pause/resume, and rebalance semantics execute offline during replay.
 
 ## Verdicts
 
@@ -119,6 +121,7 @@ walks through this loop.
 | `fixed` | The recorded failure is gone, invariants hold, earlier steps match production, and every variant passes. | Done. |
 | `variant_failed(K)@N` | The recorded incident passes, but variant `K` still fails at its input `N`. | Your fix is too narrow. Replay the saved variant. |
 | `regressed(K)@N` | The recorded incident and its variants pass, but on regression variant `K` the new build's outputs at input `N` differ from the old build's (or it failed). | Your fix changed behaviour on an input like the failing one that the old build handled without failing. Replay the saved variant (`regressions.checks[].file`) on both builds with `--json`, and check which output the specification calls for before changing code. |
+| `reordered_effects@N` | With `--strict-effect-order`, `--new` swapped the intra-step execution order of mutating gateway calls and emitted outputs at input `N` relative to `--old`. | Check cross-service causal ordering before reordering side effects, or declare an explicit `causal_order` invariant. |
 | `unverified` | The recorded incident passes, but fewer than 10 variants reproduce it on the old build. | Report it; do not claim the fix is verified. |
 | `still_failing@N` | The step of input `N` panicked or returned an error. | Keep working. |
 | `invariant_violated(X)@N` | Declared invariant `X` broke after input `N`. | Your fix corrupted state. |
@@ -157,14 +160,14 @@ claude mcp add kavach -- kavach mcp
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `kavach_list_incidents` | `dir` (default: working directory) | every `*.kavach` under it, with the recorded failure's kind, seq and message |
-| `kavach_replay` | `fixture`, `bin` (default `$KAVACH_BIN`), `include_steps` | `verdict`, `passed`, `detail`, `recorded_failure` |
+| `kavach_replay` | `fixture`, `bin` (default `$KAVACH_BIN`), `invariants`, `rebase_timestamps`, `include_steps` | `verdict`, `passed`, `detail`, `recorded_failure`, `warnings` (including `clock_rot_warning`) |
 | `kavach_time_travel` | `fixture`, `bin` (default `$KAVACH_BIN`), `until`, `probes`, `include_steps` | `verdict`, `passed`, `until`, `held_at_seq`, and `probes` with each probe's outcome and outputs |
-| `kavach_diff` | `fixture`, `old`, `new`, `variants` (default 10), `regressions` (default 48, 0 skips), `keep` | `verdict`, `passed`, the old and new replays of the fixture, `variants` with every check and saved failing variants, and `regressions` with the same for regression variants |
+| `kavach_diff` | `fixture`, `old`, `new`, `invariants`, `variants` (default 10), `regressions` (default 48, 0 skips), `without`, `strict_effect_order`, `rebase_timestamps`, `keep` | `verdict`, `passed`, `warnings`, `effect_order_diffs`, old/new replays, `variants`, and `regressions` |
 | `kavach_contract_show` | `dir` (default `./contract`) | the contract, every input with the feature steps marked, and the lock |
-| `kavach_contract_check` | `dir`, `new`, `old`, `no_variants` | `verdict`, `passed`, and `report`: changed and unreached steps, variant failures, `round` and `streak` |
+| `kavach_contract_check` | `dir`, `new`, `old`, `no_variants`, `strict_effect_order`, `rebase_timestamps` | `verdict`, `passed`, and `report`: changed and unreached steps, variant failures, `round` and `streak` |
 | `kavach_map` | `spec`, `fixtures`, `bin`, `new`, `diffs`, `overlays`, `out`, `max_data`, `title`, `include_model` | lean map summary (`nodes`, `edges`, `flows`, per-fixture `runs`/`first_failure`, `stats`, optional `out_path`/`html_bytes`), or full `model` when `include_model: true` |
-| `kavach_explore` | `fixtures`, `bin`, `invariants`, `known_findings`, `budget`, `seed`, `without`, `out`, `no_shrink`, `shrink_fields` | `passed`, `schedules_run`, `new_findings`, `pre_existing_findings`, `findings` with kind, hits, steps, and saved shrunk capsules |
-| `kavach_shrink` | `fixture`, `bin`, `invariants`, `out`, `shrink_fields` | `reduced`, original vs shrunk steps/records/evaluations, and written fixture path |
+| `kavach_explore` | `fixtures`, `bin`, `invariants`, `known_findings`, `budget`, `seed`, `without`, `rebase_timestamps`, `out`, `no_shrink`, `shrink_fields` | `passed`, `schedules_run`, `new_findings`, `pre_existing_findings`, `warnings`, `findings` with kind, retry domain, hits, steps, and saved shrunk capsules |
+| `kavach_shrink` | `fixture`, `bin`, `invariants`, `out`, `shrink_fields`, `rebase_timestamps` | `reduced`, original vs shrunk steps/records/evaluations, and written fixture path |
 | `kavach_rules_check` | `fixtures`, `bin`, `invariants`, `mutate`, `strict_vacuous` | `passed`, per-rule vacuity status (`holds`, `vacuous`, `violated`), and mutation catch rates |
 
 There is no tool to approve a contract: a person does that.

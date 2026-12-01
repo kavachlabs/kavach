@@ -9,10 +9,10 @@ Wrap your existing Postgres, Redis, Kafka, and HTTP clients at initialization—
 brew install kavachlabs/tap/kavach        # or: curl -fsSL https://www.thekavachlabs.com/install.sh | sh
 
 # Install Go core + thin adapter(s) for your stack
-go get github.com/kavachlabs/kavach-go@v0.4.0
-go get github.com/kavachlabs/kavach-go/adapters/kavachpgx@v0.4.0
-go get github.com/kavachlabs/kavach-go/adapters/kavachredis@v0.4.0
-go get github.com/kavachlabs/kavach-go/adapters/kavachkgo@v0.4.0
+go get github.com/kavachlabs/kavach-go@v0.5.0
+go get github.com/kavachlabs/kavach-go/adapters/kavachpgx@v0.5.0
+go get github.com/kavachlabs/kavach-go/adapters/kavachredis@v0.5.0
+go get github.com/kavachlabs/kavach-go/adapters/kavachkgo@v0.5.0
 
 # Equip your coding agent & scaffold .kavach/
 npx skills@latest add kavachlabs/kavach --skill kavach-setup --skill kavach-invariants
@@ -78,7 +78,7 @@ Core `github.com/kavachlabs/kavach-go` has **zero third-party dependencies**. In
 | [`adapters/kavachhttp`](adapters/kavachhttp) | `net/http`, `chi`, `gin`, `echo`, `http.RoundTripper` | Captures inbound request (`Input`), clock (`Clock`), outbound HTTP (`Gateway`), response (`Output`) | Drives handler via `httptest` with no TCP socket; replays outbound HTTP offline |
 | [`adapters/kavachpgx`](adapters/kavachpgx) | `pgx/v5`, `database/sql`, `gorm` | Executes real SQL; records `SELECT` as `Gateway` and `INSERT`/`UPDATE`/`DELETE` as `Output` | Never dials Postgres; serves recorded rows (or injects `SQLSTATE 40001` faults) |
 | [`adapters/kavachredis`](adapters/kavachredis) | `go-redis/v9` | Executes real commands; records `(cmd, key)` replies as `Gateway` | Never dials Redis; serves recorded replies or injects `LOADING` faults on retry |
-| [`adapters/kavachkgo`](adapters/kavachkgo) | `twmb/franz-go` (`kgo`) | Captures consumed `kgo.Record` as `Input` and `Produce`/`ProduceSync` as `Output` (`kafka:<topic>`) | Never connects to Kafka; feeds recorded/mutated records and captures emitted outputs |
+| [`adapters/kavachkgo`](adapters/kavachkgo) | `twmb/franz-go` (`kgo`) | Captures consumed `kgo.Record` as `Input` and `Produce`/`ProduceSync` as `Output` (`kafka:<topic>`) | Offline `PartitionLedger`, `WrapCommitLoop`, and `WrapPollClient` enforce exact `franz-go` fetch-cursor, commit, seek, pause/resume, and rebalance semantics with zero broker socket |
 
 ## Declarative invariants (`.kavach/invariants.yaml`)
 
