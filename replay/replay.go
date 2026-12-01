@@ -47,8 +47,14 @@ type Failure struct {
 type StepResult struct {
 	Seq     uint64          `json:"seq"`
 	Outputs []kavach.Output `json:"outputs"`
-	Panic   string          `json:"panic,omitempty"`
-	Error   string          `json:"error,omitempty"`
+	// Effects is the unified causal timeline of Output emits and Gateway calls
+	// observed during this step in exact execution/wire order.
+	Effects []EffectEvent `json:"effects,omitempty"`
+	// EffectOrderVolatile is true when Options.Repeat > 1 observed differing
+	// effect ordering for this step across repeated runs.
+	EffectOrderVolatile bool   `json:"effect_order_volatile,omitempty"`
+	Panic               string `json:"panic,omitempty"`
+	Error               string `json:"error,omitempty"`
 	// Crash is set when the host process running the step exited during it
 	// (SPEC.md §9.5); it holds what happened.
 	Crash string `json:"crash,omitempty"`
@@ -160,6 +166,12 @@ type Result struct {
 	// ones, and the seqs of those whose outputs do not.
 	Changed   []Change `json:"changed,omitempty"`
 	Unreached []uint64 `json:"unreached,omitempty"`
+	// EffectOrderVolatile is true when Options.Repeat > 1 observed differing
+	// per-step EffectEvent ordering across repeated runs of the journal.
+	EffectOrderVolatile bool `json:"effect_order_volatile,omitempty"`
+	// Warnings carries non-fatal diagnostic advisories detected during replay
+	// (e.g. clock_rot_warning).
+	Warnings []Warning `json:"warnings,omitempty"`
 }
 
 // Change is a feature step whose outputs differ from the recorded ones.
@@ -200,6 +212,26 @@ type Options struct {
 	// no recorded output records). When nil on a non-variant journal, baseline
 	// counts are computed automatically from the journal's recorded outputs.
 	BaselineOutputs map[string]int
+	// Repeat, when > 1, replays the journal Repeat times against fresh
+	// handlers/hosts and flags Result.EffectOrderVolatile (and per-step
+	// StepResult.EffectOrderVolatile) when any step's EffectEvent order varies
+	// across runs.
+	Repeat int
+	// RebaseTimestamps shifts recorded ISO-8601/RFC3339 and Unix timestamp
+	// fields in JSON inputs and environment in-memory by
+	// (replayNow - journal.RecordedAt) before replay without modifying the
+	// journal on disk.
+	RebaseTimestamps bool
+	// Now overrides wall-clock time.Now for deterministic clock-rot detection
+	// and timestamp rebasing. When nil, time.Now is used.
+	Now func() time.Time
+}
+
+func (o Options) now() time.Time {
+	if o.Now != nil {
+		return o.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // String formats the status as an agent-facing verdict, e.g. "diverged@12",
@@ -232,6 +264,7 @@ type step struct {
 	reads      []journal.Record
 	outputs    []kavach.Output
 	outputSeqs []uint64
+	effects    []EffectEvent
 	marker     *journal.Record
 	envAfter   []journal.Record
 	lastSeq    uint64
@@ -246,23 +279,39 @@ func Run(j *journal.Journal, newHandler func() kavach.Handler) (*Result, error) 
 
 // RunWith is Run with options.
 func RunWith(j *journal.Journal, newHandler func() kavach.Handler, opts Options) (*Result, error) {
-	return replayJournal(j, opts, func(snapshot []byte) (kavach.Handler, error) {
-		h := newHandler()
-		if snapshot == nil {
+	if opts.RebaseTimestamps {
+		j, _ = RebaseJournalTimestamps(j, opts.now())
+		opts.RebaseTimestamps = false
+	}
+	return runWithRepeat(opts.Repeat, func(iter int) (*Result, error) {
+		iterOpts := opts
+		if iter > 0 {
+			iterOpts.Probes = nil
+			iterOpts.OnHold = nil
+		}
+		return replayJournal(j, iterOpts, func(snapshot []byte) (kavach.Handler, error) {
+			h := newHandler()
+			if snapshot == nil {
+				return h, nil
+			}
+			s, ok := h.(kavach.Snapshotter)
+			if !ok {
+				return nil, errors.New("kavach: fixture starts from a snapshot but the handler does not implement Snapshotter")
+			}
+			if err := s.Restore(snapshot); err != nil {
+				return nil, fmt.Errorf("kavach: restoring snapshot: %w", err)
+			}
 			return h, nil
-		}
-		s, ok := h.(kavach.Snapshotter)
-		if !ok {
-			return nil, errors.New("kavach: fixture starts from a snapshot but the handler does not implement Snapshotter")
-		}
-		if err := s.Restore(snapshot); err != nil {
-			return nil, fmt.Errorf("kavach: restoring snapshot: %w", err)
-		}
-		return h, nil
+		})
 	})
 }
 
 func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) (kavach.Handler, error)) (*Result, error) {
+	if opts.RebaseTimestamps {
+		j, _ = RebaseJournalTimestamps(j, opts.now())
+	}
+	replayNow := opts.now()
+	recordedAt, _ := parseJournalRecordedAt(j.Header.Meta.RecordedAt)
 	res := &Result{
 		Service: j.Header.Meta.Service,
 		Start:   j.Header.Meta.Start,
@@ -438,9 +487,15 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 		sr := StepResult{Seq: seq}
 		pv, panicked, herr := runReplayStep(h, env, kavach.Input{Source: st.input.Source, Position: st.input.Position, Data: st.input.Data})
 		sr.Outputs = append([]kavach.Output{}, env.outs...)
+		if len(env.effects) > 0 {
+			sr.Effects = cloneEffects(env.effects)
+		}
 		sr.Synthesized = env.synthesized
 		sr.ReorderedGateways = env.reorderedGateways
 		sr.FaultsInjected = env.faultsInjected
+		if w := detectStepClockRot(recordedAt, replayNow, st, sr, variant, baseline); w != nil {
+			res.Warnings = appendUniqueWarnings(res.Warnings, *w)
+		}
 		for _, r := range st.reads {
 			if r.Type == journal.TypeClock {
 				env.lastClock = r.UnixNanos
@@ -587,6 +642,9 @@ func splitSteps(recs []journal.Record) ([]*step, error) {
 				return nil, fmt.Errorf("kavach: %s record at seq %d precedes the first input", rec.Type, rec.Seq)
 			}
 			cur.reads = append(cur.reads, rec)
+			if rec.Type == journal.TypeGateway {
+				cur.effects = append(cur.effects, effectFromGateway(len(cur.effects), rec.Gateway, rec.Request, rec.Error))
+			}
 			cur.lastSeq = rec.Seq
 		case journal.TypeOutput:
 			if cur == nil {
@@ -594,6 +652,7 @@ func splitSteps(recs []journal.Record) ([]*step, error) {
 			}
 			cur.outputs = append(cur.outputs, kavach.Output{Sink: rec.Sink, Data: rec.Data})
 			cur.outputSeqs = append(cur.outputSeqs, rec.Seq)
+			cur.effects = append(cur.effects, effectFromOutput(len(cur.effects), rec.Sink, rec.Data))
 			cur.lastSeq = rec.Seq
 		case journal.TypeEnvironment:
 			if cur != nil {
@@ -751,6 +810,7 @@ type replayEnv struct {
 	reorderedGateways int
 	faultsInjected    int
 	outs              []kavach.Output
+	effects           []EffectEvent
 	lenient           bool
 	clockPos          int
 	randPos           int
@@ -778,7 +838,7 @@ func (e *replayEnv) reset(st *step, lenient bool) {
 	}
 	e.reorderedGateways = 0
 	e.faultsInjected = 0
-	e.pos, e.outs = 0, e.outs[:0]
+	e.pos, e.outs, e.effects = 0, e.outs[:0], e.effects[:0]
 	e.lenient, e.clockPos, e.randPos, e.synthesized, e.used = lenient, 0, 0, 0, nil
 }
 
@@ -879,6 +939,24 @@ func fillDeterministic(p []byte, seq uint64, n int) {
 func (e *replayEnv) Query(gateway string, request []byte) ([]byte, error) {
 	rec, ok, nextIdx := e.matchGateway(gateway, request)
 	if !ok {
+		if gateway == "kafka:commit" {
+			// kafka:commit is an optional fault-injection probe queried by
+			// kavachkgo.Client.CommitRecords/CommitOffsets during ModeReplay.
+			// When no kafka:commit gateway record or fault exists in the step,
+			// return "kavach: no recorded response" without panicking
+			// nondeterminism or recording a spurious failed EffectEvent.
+			if rec, ok = e.takeUnreadGateway(func(r journal.Record) bool {
+				return sameGatewayName(r.Gateway, gateway) && len(r.Request) == 0
+			}); ok {
+				goto matched
+			}
+			if e.lenient {
+				if rec, ok = e.lenientFallbackGateway(gateway, request); ok {
+					goto matched
+				}
+			}
+			return nil, errors.New("kavach: no recorded response")
+		}
 		if !e.lenient {
 			if nextIdx >= 0 {
 				r := e.gateways[nextIdx]
@@ -888,15 +966,20 @@ func (e *replayEnv) Query(gateway string, request []byte) ([]byte, error) {
 		}
 		e.synthesized++
 		if rec, ok = e.lenientFallbackGateway(gateway, request); !ok {
-			return nil, errors.New("kavach: no recorded response")
+			const errMsg = "kavach: no recorded response"
+			e.effects = append(e.effects, effectFromGateway(len(e.effects), gateway, request, errMsg))
+			return nil, errors.New(errMsg)
 		}
 	}
+matched:
 	if rec.Error != "" {
 		if e.lenient {
 			e.faultsInjected++
 		}
+		e.effects = append(e.effects, effectFromGateway(len(e.effects), gateway, request, rec.Error))
 		return nil, errors.New(rec.Error)
 	}
+	e.effects = append(e.effects, effectFromGateway(len(e.effects), gateway, request, ""))
 	return clone(rec.Response), nil
 }
 
@@ -922,6 +1005,7 @@ func (e *replayEnv) Config(key string) ([]byte, bool) {
 
 func (e *replayEnv) Emit(sink string, data []byte) {
 	e.outs = append(e.outs, kavach.Output{Sink: sink, Data: clone(data)})
+	e.effects = append(e.effects, effectFromOutput(len(e.effects), sink, data))
 }
 
 // Divergence is the first point where two replays of the same journal differ.

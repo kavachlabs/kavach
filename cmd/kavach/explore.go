@@ -24,7 +24,8 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 	budget := fs.Int("budget", replay.DefaultExploreBudget, "maximum perturbed schedules to evaluate")
 	seed := fs.Int64("seed", 1, "deterministic PRNG seed for exploration schedules")
 	var withoutFlags stringList
-	fs.Var(&withoutFlags, "without", "comma-separated mutation kinds to omit (gateway_fault,clock,field,pair,move,drop,duplicate)")
+	fs.Var(&withoutFlags, "without", "comma-separated mutation kinds to omit (gateway_fault,batch_commit_advance,clock,field,pair,move,drop,duplicate)")
+	rebaseTimestamps := fs.Bool("rebase-timestamps", false, "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) before exploring")
 	knownPath := fs.String("known-findings", "", "path to .kavach/known-findings.yaml (auto-detected if present; \"none\" disables)")
 	outDir := fs.String("out", "", "directory to save shrunk finding .kavach files (default: temp dir when findings occur)")
 	noShrink := fs.Bool("no-shrink", false, "skip automatic ddmin shrinking of unique findings")
@@ -68,6 +69,7 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 		Budget:            *budget,
 		Seed:              *seed,
 		ExcludeKinds:      excludeKinds,
+		RebaseTimestamps:  *rebaseTimestamps,
 		OutDir:            *outDir,
 		NoShrink:          *noShrink,
 		ShrinkFields:      *shrinkFields,
@@ -157,8 +159,12 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 			if f.Shrunk {
 				stepsInfo = fmt.Sprintf("%d→%d steps (shrunk)", f.OriginalSteps, f.ShrunkSteps)
 			}
+			kindDesc := orDash(f.Kind)
+			if f.RetryDomain != "" {
+				kindDesc += " · " + f.RetryDomain
+			}
 			fmt.Fprintf(stdout, "\n  %s [%s] (%s · %s · hits=%d)\n",
-				u.paint(f.ID, ansiBold, col), u.paint(f.Status, col), orDash(f.Kind), stepsInfo, f.HitCount)
+				u.paint(f.ID, ansiBold, col), u.paint(f.Status, col), kindDesc, stepsInfo, f.HitCount)
 			fmt.Fprintf(stdout, "    signature: %s\n", f.Signature)
 			if f.Mutation != "" {
 				fmt.Fprintf(stdout, "    trigger:   %s\n", f.Mutation)
@@ -169,6 +175,31 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 			if f.SavedFile != "" {
 				fmt.Fprintf(stdout, "    replay:    kavach replay %s --bin %s\n", f.SavedFile, *bin)
 			}
+		}
+
+		if rep.SuppressedDuplicates > 0 || len(rep.Informational) > 0 {
+			fmt.Fprintln(stdout)
+			fmt.Fprintf(stdout, "%s%d idempotent duplicate emit(s) downgraded to informational\n",
+				u.label("suppressed", 12), rep.SuppressedDuplicates)
+			for _, inf := range rep.Informational {
+				fmt.Fprintf(stdout, "  %s sink=%s domain=%s count=%d",
+					u.paint("["+inf.Code+"]", ansiCyan), orDash(inf.Sink), orDash(inf.RetryDomain), inf.Count)
+				if inf.Rule != "" {
+					fmt.Fprintf(stdout, " rule=%s", inf.Rule)
+				}
+				if inf.DedupKey != "" {
+					fmt.Fprintf(stdout, " dedup_key=%s", inf.DedupKey)
+				}
+				fmt.Fprintln(stdout)
+				if inf.Message != "" {
+					fmt.Fprintf(stdout, "            %s\n", u.paint(inf.Message, ansiDim))
+				}
+			}
+		}
+
+		if len(rep.Warnings) > 0 {
+			fmt.Fprintln(stdout)
+			printWarningsBlock(u, stdout, 12, rep.Warnings, false)
 		}
 
 		if len(rep.Fixed) > 0 {
@@ -200,6 +231,7 @@ type exploreCommandParams struct {
 	Budget            int
 	Seed              int64
 	ExcludeKinds      []string
+	RebaseTimestamps  bool
 	OutDir            string
 	NoShrink          bool
 	ShrinkFields      bool
@@ -230,6 +262,7 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 		Budget:            p.Budget,
 		Seed:              p.Seed,
 		ExcludeKinds:      p.ExcludeKinds,
+		RebaseTimestamps:  p.RebaseTimestamps,
 		InvariantsPath:    p.InvariantsPath,
 		KnownFindingsPath: p.KnownFindingsPath,
 		NoShrink:          p.NoShrink,
@@ -268,7 +301,7 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 }
 
 func exploreJSONPayload(rep *replay.ExploreReport, bin string, capsules []string, wall time.Duration) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"bin":                   bin,
 		"fixtures":              capsules,
 		"seed":                  rep.Seed,
@@ -288,6 +321,16 @@ func exploreJSONPayload(rep *replay.ExploreReport, bin string, capsules []string
 		"summary":               rep.Summary,
 		"wall_ms":               ms(wall),
 	}
+	if rep.SuppressedDuplicates > 0 {
+		out["suppressed_duplicates"] = rep.SuppressedDuplicates
+	}
+	if len(rep.Informational) > 0 {
+		out["informational"] = rep.Informational
+	}
+	if len(rep.Warnings) > 0 {
+		out["warnings"] = rep.Warnings
+	}
+	return out
 }
 
 func resolveKnownFindingsPath(flagVal, fixturePath string) string {

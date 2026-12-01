@@ -47,20 +47,21 @@ func cmdShrink(u ui, args []string, stdout, stderr io.Writer) int {
 
 	if *asJSON {
 		if writeJSON(stdout, stderr, map[string]any{
-			"fixture":          fixture,
-			"out_file":         outPath,
-			"failure":          sr.Failure,
-			"verdict":          sr.Result.String(),
-			"original_steps":   sr.OriginalSteps,
-			"shrunk_steps":     sr.ShrunkSteps,
-			"original_records": sr.OriginalRecords,
-			"shrunk_records":   sr.ShrunkRecords,
-			"evaluations":      sr.Evaluations,
-			"minimized_steps":  sr.MinimizedSteps,
-			"minimized_faults": sr.MinimizedFaults,
-			"minimized_clocks": sr.MinimizedClocks,
-			"minimized_fields": sr.MinimizedFields,
-			"wall_ms":          ms(wall),
+			"fixture":                 fixture,
+			"out_file":                outPath,
+			"failure":                 sr.Failure,
+			"verdict":                 sr.Result.String(),
+			"original_steps":          sr.OriginalSteps,
+			"shrunk_steps":            sr.ShrunkSteps,
+			"original_records":        sr.OriginalRecords,
+			"shrunk_records":          sr.ShrunkRecords,
+			"evaluations":             sr.Evaluations,
+			"minimized_steps":         sr.MinimizedSteps,
+			"minimized_batch_records": sr.MinimizedBatchRecords,
+			"minimized_faults":        sr.MinimizedFaults,
+			"minimized_clocks":        sr.MinimizedClocks,
+			"minimized_fields":        sr.MinimizedFields,
+			"wall_ms":                 ms(wall),
 		}) != exitPass {
 			return exitError
 		}

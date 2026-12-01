@@ -22,10 +22,11 @@ const (
 
 // Supported source report kinds.
 const (
-	KindAuto    = "auto"
-	KindExplore = "explore"
-	KindDiff    = "diff"
-	KindCompose = "compose"
+	KindAuto       = "auto"
+	KindExplore    = "explore"
+	KindDiff       = "diff"
+	KindCompose    = "compose"
+	KindRulesCheck = "rules_check"
 )
 
 // RenderOptions configures report rendering.
@@ -100,9 +101,13 @@ type DiffJSON struct {
 		Passing    int                   `json:"passing"`
 		Checks     []DiffRegressionCheck `json:"checks"`
 	} `json:"regressions"`
-	InvariantStats    []replay.InvariantStat `json:"invariant_stats,omitempty"`
-	OldInvariantStats []replay.InvariantStat `json:"old_invariant_stats,omitempty"`
-	WallMS            float64                `json:"wall_ms,omitempty"`
+	InvariantStats         []replay.InvariantStat   `json:"invariant_stats,omitempty"`
+	OldInvariantStats      []replay.InvariantStat   `json:"old_invariant_stats,omitempty"`
+	ReorderedEffects       []replay.ReorderedEffect `json:"reordered_effects,omitempty"`
+	Warnings               []replay.Warning         `json:"warnings,omitempty"`
+	EffectOrderVolatile    bool                     `json:"effect_order_volatile,omitempty"`
+	OldEffectOrderVolatile bool                     `json:"old_effect_order_volatile,omitempty"`
+	WallMS                 float64                  `json:"wall_ms,omitempty"`
 }
 
 // DiffMultiJSON models multi-fixture `kavach diff --json` output.
@@ -126,15 +131,28 @@ type ComposeRunJSON struct {
 	WallMS     float64 `json:"wall_ms,omitempty"`
 }
 
+// RulesCheckJSON models `kavach rules check --json` output (and raw replay.RuleCheckReport).
+type RulesCheckJSON struct {
+	replay.RuleCheckReport
+	InvariantsPath string   `json:"invariants_path,omitempty"`
+	Capsules       []string `json:"capsules,omitempty"`
+	WallMS         float64  `json:"wall_ms,omitempty"`
+}
+
 // NormalizedReport is the structured summary produced by FormatJSON.
 type NormalizedReport struct {
-	Kind           string                 `json:"kind"`
-	Title          string                 `json:"title"`
-	Passed         bool                   `json:"passed"`
-	Summary        string                 `json:"summary"`
-	Commands       []string               `json:"replay_commands,omitempty"`
-	InvariantStats []replay.InvariantStat `json:"invariant_stats,omitempty"`
-	Markdown       string                 `json:"markdown"`
+	Kind                 string                        `json:"kind"`
+	Title                string                        `json:"title"`
+	Passed               bool                          `json:"passed"`
+	Summary              string                        `json:"summary"`
+	Commands             []string                      `json:"replay_commands,omitempty"`
+	InvariantStats       []replay.InvariantStat        `json:"invariant_stats,omitempty"`
+	ReorderedEffects     []replay.ReorderedEffect      `json:"reordered_effects,omitempty"`
+	Warnings             []replay.Warning              `json:"warnings,omitempty"`
+	LintWarnings         []replay.RuleLintWarning      `json:"lint_warnings,omitempty"`
+	SuppressedDuplicates int                           `json:"suppressed_duplicates,omitempty"`
+	Informational        []replay.InformationalFinding `json:"informational,omitempty"`
+	Markdown             string                        `json:"markdown"`
 }
 
 // Render parses raw JSON from `kavach explore --json`, `kavach diff --json`, or
@@ -198,6 +216,12 @@ func Render(raw []byte, opts RenderOptions) (string, error) {
 			return "", fmt.Errorf("kreport: decode compose run JSON: %w", err)
 		}
 		return renderComposeRun(&crun, format)
+	case KindRulesCheck:
+		var rc RulesCheckJSON
+		if err := json.Unmarshal(raw, &rc); err != nil {
+			return "", fmt.Errorf("kreport: decode rules check JSON: %w", err)
+		}
+		return renderRulesCheck(&rc, format)
 	default:
 		return "", fmt.Errorf("kreport: unsupported report kind %q", kind)
 	}
@@ -246,7 +270,15 @@ func detectKind(top map[string]json.RawMessage) (string, error) {
 			return KindCompose, nil
 		}
 	}
-	return "", errors.New("kreport: unable to detect report kind (expected explore, diff, or compose JSON)")
+	if _, ok := top["rules"]; ok {
+		if _, hasInv := top["invariants_path"]; hasInv {
+			return KindRulesCheck, nil
+		}
+		if _, hasLint := top["lint_warnings"]; hasLint {
+			return KindRulesCheck, nil
+		}
+	}
+	return "", errors.New("kreport: unable to detect report kind (expected explore, diff, compose, or rules_check JSON)")
 }
 
 func renderExplore(exp *ExploreJSON, format string) (string, error) {
@@ -274,39 +306,73 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 		fmt.Fprintf(&b, "- **Result**: %s\n", passFailLabel(exp.Passed))
 		fmt.Fprintf(&b, "- **Schedules Run**: %d (budget %d, seed %d)\n", exp.SchedulesRun, exp.Budget, exp.Seed)
 		fmt.Fprintf(&b, "- **Capsules Scanned**: %d\n", exp.CapsulesScanned)
-		fmt.Fprintf(&b, "- **Breakdown**: %d new · %d pre-existing · %d fixed (%d total failure hits)\n\n",
+		fmt.Fprintf(&b, "- **Breakdown**: %d new · %d pre-existing · %d fixed (%d total failure hits)\n",
 			exp.NewFindings, exp.PreExisting, exp.FixedFindings, exp.TotalFailures)
+		if exp.SuppressedDuplicates > 0 {
+			fmt.Fprintf(&b, "- **Suppressed Idempotent Duplicates**: %d (downgraded to informational on `idempotent: true` sinks)\n", exp.SuppressedDuplicates)
+		}
+		b.WriteByte('\n')
 	case FormatPR:
 		badge := "✅ PASS"
 		if !exp.Passed {
 			badge = "❌ NEW FINDINGS"
 		}
 		fmt.Fprintf(&b, "### %s — Kavach Autonomous Exploration (`kavach explore`)\n\n", badge)
-		b.WriteString("*Proactive single-build exploration across gateway faults, clock skews, reorderings, and boundary mutations (distinct from `kavach diff` fix verification).*\n\n")
-		fmt.Fprintf(&b, "| Capsules | Schedules | Seed | New | Pre-existing | Fixed |\n")
-		fmt.Fprintf(&b, "| ---: | ---: | ---: | ---: | ---: | ---: |\n")
-		fmt.Fprintf(&b, "| %d | %d | %d | **%d** | %d | %d |\n\n",
-			exp.CapsulesScanned, exp.SchedulesRun, exp.Seed, exp.NewFindings, exp.PreExisting, exp.FixedFindings)
+		b.WriteString("*Proactive single-build exploration across gateway faults, batch commit/rebalance schedules, clock skews, reorderings, and boundary mutations (distinct from `kavach diff` fix verification).*\n\n")
+		if exp.SuppressedDuplicates > 0 {
+			fmt.Fprintf(&b, "| Capsules | Schedules | Seed | New | Pre-existing | Fixed | Suppressed Dups |\n")
+			fmt.Fprintf(&b, "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+			fmt.Fprintf(&b, "| %d | %d | %d | **%d** | %d | %d | %d |\n\n",
+				exp.CapsulesScanned, exp.SchedulesRun, exp.Seed, exp.NewFindings, exp.PreExisting, exp.FixedFindings, exp.SuppressedDuplicates)
+		} else {
+			fmt.Fprintf(&b, "| Capsules | Schedules | Seed | New | Pre-existing | Fixed |\n")
+			fmt.Fprintf(&b, "| ---: | ---: | ---: | ---: | ---: | ---: |\n")
+			fmt.Fprintf(&b, "| %d | %d | %d | **%d** | %d | %d |\n\n",
+				exp.CapsulesScanned, exp.SchedulesRun, exp.Seed, exp.NewFindings, exp.PreExisting, exp.FixedFindings)
+		}
 	default:
 		b.WriteString("## Kavach Autonomous Exploration (`kavach explore`)\n\n")
-		b.WriteString("*Single-build proactive fault/clock/input exploration (distinct from `kavach diff` fix verification).*\n\n")
+		b.WriteString("*Single-build proactive fault/transport/clock/input exploration (distinct from `kavach diff` fix verification).*\n\n")
 		fmt.Fprintf(&b, "- **Status**: %s\n", passFailLabel(exp.Passed))
 		fmt.Fprintf(&b, "- **Summary**: %s\n", exp.Summary)
-		fmt.Fprintf(&b, "- **Seed / Budget**: seed `%d` · budget `%d` · ran `%d` schedule(s) across `%d` capsule(s)\n\n",
+		fmt.Fprintf(&b, "- **Seed / Budget**: seed `%d` · budget `%d` · ran `%d` schedule(s) across `%d` capsule(s)\n",
 			exp.Seed, exp.Budget, exp.SchedulesRun, exp.CapsulesScanned)
+		if exp.SuppressedDuplicates > 0 {
+			fmt.Fprintf(&b, "- **Suppressed Idempotent Duplicates**: %d (informational)\n", exp.SuppressedDuplicates)
+		}
+		b.WriteByte('\n')
 	}
 
+	appendWarningsSection(&b, exp.Warnings, false)
+
 	if len(exp.Findings) > 0 {
+		hasRetryDomain := false
+		for _, f := range exp.Findings {
+			if f.RetryDomain != "" {
+				hasRetryDomain = true
+				break
+			}
+		}
 		b.WriteString("### Findings\n\n")
-		b.WriteString("| ID | Status | Kind | Steps | Hits | Verdict | Signature |\n")
-		b.WriteString("| --- | --- | --- | --- | ---: | --- | --- |\n")
+		if hasRetryDomain {
+			b.WriteString("| ID | Status | Kind | Retry Domain | Steps | Hits | Verdict | Signature |\n")
+			b.WriteString("| --- | --- | --- | --- | --- | ---: | --- | --- |\n")
+		} else {
+			b.WriteString("| ID | Status | Kind | Steps | Hits | Verdict | Signature |\n")
+			b.WriteString("| --- | --- | --- | --- | ---: | --- | --- |\n")
+		}
 		for _, f := range exp.Findings {
 			stepStr := fmt.Sprintf("%d", f.OriginalSteps)
 			if f.Shrunk && f.ShrunkSteps > 0 {
 				stepStr = fmt.Sprintf("%d → %d (shrunk)", f.OriginalSteps, f.ShrunkSteps)
 			}
-			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | %s | %d | `%s` | `%s` |\n",
-				f.ID, f.Status, orNA(f.Kind), stepStr, f.HitCount, orNA(f.Verdict), escapeMDCell(f.Signature))
+			if hasRetryDomain {
+				fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` | %s | %d | `%s` | `%s` |\n",
+					f.ID, f.Status, orNA(f.Kind), orNA(f.RetryDomain), stepStr, f.HitCount, orNA(f.Verdict), escapeMDCell(f.Signature))
+			} else {
+				fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | %s | %d | `%s` | `%s` |\n",
+					f.ID, f.Status, orNA(f.Kind), stepStr, f.HitCount, orNA(f.Verdict), escapeMDCell(f.Signature))
+			}
 		}
 		b.WriteByte('\n')
 
@@ -316,6 +382,12 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 		b.WriteString("### Reproduction & Details\n\n")
 		for _, f := range exp.Findings {
 			fmt.Fprintf(&b, "#### `%s` (`%s`)\n\n", f.ID, f.Status)
+			if f.Kind != "" {
+				fmt.Fprintf(&b, "- **Kind**: `%s`\n", f.Kind)
+			}
+			if f.RetryDomain != "" {
+				fmt.Fprintf(&b, "- **Retry Domain**: `%s`\n", f.RetryDomain)
+			}
 			if f.Fixture != "" {
 				fmt.Fprintf(&b, "- **Capsule**: `%s`\n", f.Fixture)
 			}
@@ -343,6 +415,20 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 		b.WriteString("No active failures found during exploration.\n\n")
 	}
 
+	if exp.SuppressedDuplicates > 0 || len(exp.Informational) > 0 {
+		b.WriteString("### ℹ️ Informational (Suppressed Idempotent Duplicates)\n\n")
+		fmt.Fprintf(&b, "> **Note**: %d identical-payload duplicate emit(s) on `idempotent: true` sinks were downgraded to informational under `rebalance_redelivery` / `broker_duplicate` schedules. Any payload divergence on the same `dedup_key` remains a hard `non_idempotent_duplicate` failure.\n\n", exp.SuppressedDuplicates)
+		if len(exp.Informational) > 0 {
+			b.WriteString("| Code | Sink | Retry Domain | Dedup Key | Count | Rule | Message |\n")
+			b.WriteString("| --- | --- | --- | --- | ---: | --- | --- |\n")
+			for _, inf := range exp.Informational {
+				fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` | %d | `%s` | %s |\n",
+					orNA(inf.Code), orNA(inf.Sink), orNA(inf.RetryDomain), orNA(inf.DedupKey), inf.Count, orNA(inf.Rule), escapeMDCell(orNA(inf.Message)))
+			}
+			b.WriteByte('\n')
+		}
+	}
+
 	if len(exp.Fixed) > 0 {
 		b.WriteString("### Fixed Known Findings\n\n")
 		b.WriteString("| ID | Fixture | Signature | Former Reason |\n")
@@ -359,13 +445,16 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 	md := b.String()
 	if format == FormatJSON {
 		norm := NormalizedReport{
-			Kind:           KindExplore,
-			Title:          "Kavach Autonomous Exploration",
-			Passed:         exp.Passed,
-			Summary:        exp.Summary,
-			Commands:       commands,
-			InvariantStats: exp.InvariantStats,
-			Markdown:       md,
+			Kind:                 KindExplore,
+			Title:                "Kavach Autonomous Exploration",
+			Passed:               exp.Passed,
+			Summary:              exp.Summary,
+			Commands:             commands,
+			InvariantStats:       exp.InvariantStats,
+			Warnings:             exp.Warnings,
+			SuppressedDuplicates: exp.SuppressedDuplicates,
+			Informational:        exp.Informational,
+			Markdown:             md,
 		}
 		out, err := json.MarshalIndent(norm, "", "  ")
 		return string(out) + "\n", err
@@ -439,6 +528,12 @@ func renderDiffSingle(d *DiffJSON, format, binOverride string) (string, error) {
 		b.WriteByte('\n')
 	}
 
+	appendReorderedEffectsSection(&b, d.ReorderedEffects)
+	appendWarningsSection(&b, d.Warnings, len(d.ReorderedEffects) > 0)
+	if d.EffectOrderVolatile {
+		b.WriteString("> ⚠️ **Effect Order Volatility**: Non-deterministic intra-step effect ordering was observed on `--new` across repeated runs (`--repeat`).\n\n")
+	}
+
 	var failedVars []DiffVariantCheck
 	for _, c := range d.Variants.Checks {
 		if c.Reproduces && !c.Passed {
@@ -493,13 +588,15 @@ func renderDiffSingle(d *DiffJSON, format, binOverride string) (string, error) {
 	md := b.String()
 	if format == FormatJSON {
 		norm := NormalizedReport{
-			Kind:           KindDiff,
-			Title:          "Kavach Fix Verification",
-			Passed:         passed,
-			Summary:        fmt.Sprintf("%s: %s (variants %d/%d, regressions %d/%d)", d.Fixture, d.Verdict, d.Variants.Passing, d.Variants.Reproducing, d.Regressions.Passing, d.Regressions.Counted),
-			Commands:       commands,
-			InvariantStats: d.InvariantStats,
-			Markdown:       md,
+			Kind:             KindDiff,
+			Title:            "Kavach Fix Verification",
+			Passed:           passed,
+			Summary:          fmt.Sprintf("%s: %s (variants %d/%d, regressions %d/%d)", d.Fixture, d.Verdict, d.Variants.Passing, d.Variants.Reproducing, d.Regressions.Passing, d.Regressions.Counted),
+			Commands:         commands,
+			InvariantStats:   d.InvariantStats,
+			ReorderedEffects: d.ReorderedEffects,
+			Warnings:         d.Warnings,
+			Markdown:         md,
 		}
 		out, err := json.MarshalIndent(norm, "", "  ")
 		return string(out) + "\n", err
@@ -527,6 +624,8 @@ func renderDiffMulti(m *DiffMultiJSON, format, binOverride string) (string, erro
 	b.WriteString("| --- | --- | --- | ---: | ---: | --- |\n")
 	var commands []string
 	var stats []replay.InvariantStat
+	var allReordered []replay.ReorderedEffect
+	var allWarnings []replay.Warning
 	for _, d := range m.Fixtures {
 		fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | %d / %d | %d / %d | **`%s`** |\n",
 			d.Fixture, d.Old, d.New, d.Variants.Passing, d.Variants.Reproducing, d.Regressions.Passing, d.Regressions.Counted, d.Verdict)
@@ -543,8 +642,13 @@ func renderDiffMulti(m *DiffMultiJSON, format, binOverride string) (string, erro
 			}
 		}
 		stats = append(stats, d.InvariantStats...)
+		allReordered = append(allReordered, d.ReorderedEffects...)
+		allWarnings = append(allWarnings, d.Warnings...)
 	}
 	b.WriteByte('\n')
+
+	appendReorderedEffectsSection(&b, allReordered)
+	appendWarningsSection(&b, allWarnings, len(allReordered) > 0)
 
 	if len(commands) > 0 {
 		b.WriteString("### Reproduction Commands\n\n```sh\n")
@@ -559,13 +663,15 @@ func renderDiffMulti(m *DiffMultiJSON, format, binOverride string) (string, erro
 	md := b.String()
 	if format == FormatJSON {
 		norm := NormalizedReport{
-			Kind:           KindDiff,
-			Title:          "Kavach Fix Verification (Multi-Fixture)",
-			Passed:         m.Passed,
-			Summary:        fmt.Sprintf("%d fixture(s), passed=%v", len(m.Fixtures), m.Passed),
-			Commands:       commands,
-			InvariantStats: stats,
-			Markdown:       md,
+			Kind:             KindDiff,
+			Title:            "Kavach Fix Verification (Multi-Fixture)",
+			Passed:           m.Passed,
+			Summary:          fmt.Sprintf("%d fixture(s), passed=%v", len(m.Fixtures), m.Passed),
+			Commands:         commands,
+			InvariantStats:   stats,
+			ReorderedEffects: allReordered,
+			Warnings:         allWarnings,
+			Markdown:         md,
 		}
 		out, err := json.MarshalIndent(norm, "", "  ")
 		return string(out) + "\n", err
@@ -705,6 +811,140 @@ func renderComposeRun(r *ComposeRunJSON, format string) (string, error) {
 		return string(out) + "\n", err
 	}
 	return md, nil
+}
+
+func renderRulesCheck(rc *RulesCheckJSON, format string) (string, error) {
+	var b strings.Builder
+	switch format {
+	case FormatIssue:
+		fmt.Fprintf(&b, "# [kavach rules check] %s (%s)\n\n", passFailLabel(rc.Passed), orNA(rc.Summary))
+		b.WriteString("> **Source**: Declarative invariant verification (`kavach rules check`).\n\n")
+	case FormatPR:
+		badge := "✅ PASS"
+		if !rc.Passed {
+			badge = "❌ FAIL"
+		}
+		fmt.Fprintf(&b, "### %s — Kavach Invariant Rules Check (`kavach rules check`)\n\n", badge)
+	default:
+		b.WriteString("## Kavach Invariant Rules Check (`kavach rules check`)\n\n")
+	}
+
+	if rc.InvariantsPath != "" {
+		fmt.Fprintf(&b, "- **Invariants File**: `%s`\n", rc.InvariantsPath)
+	}
+	if len(rc.Capsules) > 0 {
+		fmt.Fprintf(&b, "- **Capsules**: %d\n", len(rc.Capsules))
+	}
+	fmt.Fprintf(&b, "- **Status**: %s\n", passFailLabel(rc.Passed))
+	if rc.Summary != "" {
+		fmt.Fprintf(&b, "- **Summary**: %s\n", rc.Summary)
+	}
+	b.WriteByte('\n')
+
+	if len(rc.Rules) > 0 {
+		b.WriteString("### Rules\n\n")
+		b.WriteString("| Rule | Kind | Cases | Status | Mutation | Detail |\n")
+		b.WriteString("| --- | --- | ---: | --- | --- | --- |\n")
+		for _, r := range rc.Rules {
+			detail := r.Detail
+			if r.MutationDetail != "" && r.MutationStatus == "blind" {
+				if detail != "" {
+					detail += "; "
+				}
+				detail += r.MutationDetail
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | %d | `%s` | `%s` | %s |\n",
+				r.Name, r.Kind, r.Cases, r.Status, orNA(r.MutationStatus), escapeMDCell(orNA(detail)))
+		}
+		b.WriteByte('\n')
+	}
+
+	appendRuleLintWarningsSection(&b, rc.LintWarnings)
+
+	md := b.String()
+	if format == FormatJSON {
+		norm := NormalizedReport{
+			Kind:         KindRulesCheck,
+			Title:        "Kavach Invariant Rules Check",
+			Passed:       rc.Passed,
+			Summary:      rc.Summary,
+			LintWarnings: rc.LintWarnings,
+			Markdown:     md,
+		}
+		out, err := json.MarshalIndent(norm, "", "  ")
+		return string(out) + "\n", err
+	}
+	return md, nil
+}
+
+func appendRuleLintWarningsSection(b *strings.Builder, lints []replay.RuleLintWarning) {
+	if len(lints) == 0 {
+		return
+	}
+	b.WriteString("### ⚠️ Contract Consistency Lint Warnings\n\n")
+	for _, lw := range lints {
+		target := lw.Rule
+		if lw.Sink != "" {
+			if target != "" {
+				target += " (`" + lw.Sink + "`)"
+			} else {
+				target = "`" + lw.Sink + "`"
+			}
+		}
+		if target != "" {
+			fmt.Fprintf(b, "- **`%s`** — %s: %s\n", lw.Code, target, lw.Message)
+		} else {
+			fmt.Fprintf(b, "- **`%s`**: %s\n", lw.Code, lw.Message)
+		}
+	}
+	b.WriteByte('\n')
+}
+
+func appendReorderedEffectsSection(b *strings.Builder, reordered []replay.ReorderedEffect) {
+	if len(reordered) == 0 {
+		return
+	}
+	b.WriteString("### ⚠️ Reordered Mutating Effects (`reordered_effects`)\n\n")
+	b.WriteString("> **Warning**: The new build inverted the relative execution order of mutating effects compared to `--old`. Verify cross-service causal contracts (`causal_order`) or re-run with `--strict-effect-order` to fail hard.\n\n")
+	for _, re := range reordered {
+		for _, sp := range re.SwappedPairs {
+			fmt.Fprintf(b, "- **Step %d**: Patch moved `%s` ahead of `%s`\n", re.Step, sp.After, sp.Before)
+		}
+		if len(re.SwappedPairs) == 0 {
+			fmt.Fprintf(b, "- **Step %d**: Mutating effect order changed\n", re.Step)
+		}
+		fmt.Fprintf(b, "  - **Old order**: `%s`\n", strings.Join(re.OldOrder, " → "))
+		fmt.Fprintf(b, "  - **New order**: `%s`\n", strings.Join(re.NewOrder, " → "))
+	}
+	b.WriteByte('\n')
+}
+
+func appendWarningsSection(b *strings.Builder, warnings []replay.Warning, skipReordered bool) {
+	var filtered []replay.Warning
+	for _, w := range warnings {
+		if skipReordered && w.Code == replay.WarningReorderedEffects {
+			continue
+		}
+		filtered = append(filtered, w)
+	}
+	if len(filtered) == 0 {
+		return
+	}
+	b.WriteString("### ⚠️ Diagnostic Warnings\n\n")
+	for _, w := range filtered {
+		loc := ""
+		if w.Step > 0 {
+			loc = fmt.Sprintf(" (step %d)", w.Step)
+		}
+		fmt.Fprintf(b, "- **`%s`**%s: %s\n", w.Code, loc, w.Message)
+		if w.Detail != "" {
+			fmt.Fprintf(b, "  - %s\n", w.Detail)
+		}
+		if w.Code == replay.WarningClockRot && !strings.Contains(w.Detail, "--rebase-timestamps") {
+			b.WriteString("  - **Remediation**: Virtualize payload TTL checks via `env.Now()` / `kavach/clock`, or replay aged capsules with `--rebase-timestamps`.\n")
+		}
+	}
+	b.WriteByte('\n')
 }
 
 func appendInvariantCasesTable(b *strings.Builder, heading string, stats []replay.InvariantStat, collapsible bool) {

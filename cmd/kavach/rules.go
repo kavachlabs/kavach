@@ -21,7 +21,7 @@ const rulesUsage = `kavach rules scans source code for invariant/hazard signals 
 declarative .kavach/invariants.yaml rules against recorded capsules.
 
 Usage:
-  kavach rules scan  [dir] [--dir DIR] [--kinds schema,state,api,writes,docs,tests,clock|all] [--json]
+  kavach rules scan  [dir] [--dir DIR] [--kinds schema,state,api,writes,docs,tests,clock,transport|all] [--json]
   kavach rules check <capsule>... --bin <host-command> [--invariants FILE] [--mutate] [--strict-vacuous] [--json]
 `
 
@@ -48,7 +48,7 @@ func cmdRulesScan(u ui, args []string, stdout, stderr io.Writer) int {
 	fs := newFlags("rules scan", stderr)
 	dir := fs.String("dir", ".", "repository root directory to scan")
 	var kindsFlags stringList
-	fs.Var(&kindsFlags, "kinds", "comma-separated kinds: schema,state,api,writes,docs,tests,clock,all")
+	fs.Var(&kindsFlags, "kinds", "comma-separated kinds: schema,state,api,writes,docs,tests,clock,transport,all")
 	asJSON := fs.Bool("json", false, "print scan report as JSON")
 
 	pos, err := parse(fs, args)
@@ -88,7 +88,7 @@ func cmdRulesScan(u ui, args []string, stdout, stderr io.Writer) int {
 			} else if f.Confidence == onboard.ConfidenceLow {
 				confColor = ansiDim
 			}
-			fmt.Fprintf(stdout, "  %-7s %-6s %s:%d  %s\n",
+			fmt.Fprintf(stdout, "  %-9s %-6s %s:%d  %s\n",
 				u.paint(f.Kind, ansiBold, ansiCyan),
 				u.paint(f.Confidence, confColor),
 				f.File, f.Line, f.Summary)
@@ -147,13 +147,17 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *asJSON {
-		if writeJSON(stdout, stderr, map[string]any{
+		out := map[string]any{
 			"invariants_path": invPath,
 			"capsules":        capsules,
 			"passed":          rep.Passed,
 			"summary":         rep.Summary,
 			"rules":           rep.Rules,
-		}) != exitPass {
+		}
+		if len(rep.LintWarnings) > 0 {
+			out["lint_warnings"] = rep.LintWarnings
+		}
+		if writeJSON(stdout, stderr, out) != exitPass {
 			return exitError
 		}
 	} else {
@@ -192,6 +196,25 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stdout, "         %s\n", u.paint(r.MutationDetail, ansiRed))
 			}
 		}
+		if len(rep.LintWarnings) > 0 {
+			fmt.Fprintln(stdout)
+			fmt.Fprintf(stdout, "%s%s\n", u.label("lint", 12), u.paint(fmt.Sprintf("%d consistency warning(s)", len(rep.LintWarnings)), ansiBold, ansiYellow))
+			for _, lw := range rep.LintWarnings {
+				target := lw.Rule
+				if lw.Sink != "" {
+					if target != "" {
+						target += " (" + lw.Sink + ")"
+					} else {
+						target = lw.Sink
+					}
+				}
+				if target != "" {
+					fmt.Fprintf(stdout, "  %s %s: %s\n", u.paint("["+lw.Code+"]", ansiBold, ansiYellow), u.paint(target, ansiBold), lw.Message)
+				} else {
+					fmt.Fprintf(stdout, "  %s %s\n", u.paint("["+lw.Code+"]", ansiBold, ansiYellow), lw.Message)
+				}
+			}
+		}
 	}
 
 	if rep.Passed {
@@ -221,6 +244,7 @@ func runRulesCheck(capsules []string, bin, invPath string, mutate, strictVacuous
 	return replay.CheckRules(journals, invFile.Invariants, pool.Run, replay.RuleCheckOptions{
 		Mutate:        mutate,
 		StrictVacuous: strictVacuous,
+		Sinks:         invFile.Sinks,
 	})
 }
 

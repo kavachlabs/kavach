@@ -226,3 +226,285 @@ func TestRenderComposeExploreAndRun(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderDiffReorderedEffectsAndClockRotWarnings(t *testing.T) {
+	diffJSON := `{
+		"fixture": "capsules/01_retry.kavach",
+		"verdict": "ok",
+		"status": "ok",
+		"old": "ok",
+		"new": "ok",
+		"old_bin": "./bin/old",
+		"new_bin": "./bin/new",
+		"variants": {"required": 0, "candidates": 0, "reproducing": 0, "passing": 0, "checks": []},
+		"regressions": {"neighbours": 0, "candidates": 0, "counted": 0, "passing": 0, "checks": []},
+		"reordered_effects": [
+			{
+				"step": 3,
+				"seq": 3,
+				"old_order": ["kafka:events_enriched", "kafka:events_charged_in_advance", "redis:zadd"],
+				"new_order": ["redis:zadd", "kafka:events_enriched", "kafka:events_charged_in_advance"],
+				"swapped_pairs": [
+					{"before": "kafka:events_enriched", "after": "redis:zadd"},
+					{"before": "kafka:events_charged_in_advance", "after": "redis:zadd"}
+				]
+			}
+		],
+		"warnings": [
+			{
+				"code": "reordered_effects",
+				"step": 3,
+				"seq": 3,
+				"message": "patch moved \"redis:zadd\" ahead of \"kafka:events_enriched\" on step 3"
+			},
+			{
+				"code": "clock_rot_warning",
+				"step": 5,
+				"seq": 5,
+				"message": "possible wall-clock expiry rot on step 5: capsule is 144h0m0s old with 0 recorded clock reads",
+				"detail": "emitted expiry/DLQ output(s) [kafka:events_dead_letter] absent from baseline"
+			}
+		],
+		"effect_order_volatile": true
+	}`
+
+	for _, format := range []string{kreport.FormatMarkdown, kreport.FormatPR, kreport.FormatIssue} {
+		out, err := kreport.Render([]byte(diffJSON), kreport.RenderOptions{Format: format})
+		if err != nil {
+			t.Fatalf("format %s: %v", format, err)
+		}
+		for _, want := range []string{
+			"reordered_effects",
+			"Patch moved `redis:zadd` ahead of `kafka:events_enriched`",
+			"Patch moved `redis:zadd` ahead of `kafka:events_charged_in_advance`",
+			"clock_rot_warning",
+			"--rebase-timestamps",
+			"env.Now()",
+			"Effect Order Volatility",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("format %s missing %q:\n%s", format, want, out)
+			}
+		}
+	}
+
+	jsonOut, err := kreport.Render([]byte(diffJSON), kreport.RenderOptions{Format: kreport.FormatJSON})
+	if err != nil {
+		t.Fatalf("format json: %v", err)
+	}
+	var norm kreport.NormalizedReport
+	if err := json.Unmarshal([]byte(jsonOut), &norm); err != nil {
+		t.Fatalf("unmarshal normalized json: %v", err)
+	}
+	if len(norm.ReorderedEffects) != 1 || len(norm.ReorderedEffects[0].SwappedPairs) != 2 {
+		t.Fatalf("expected reordered_effects in normalized JSON, got %+v", norm.ReorderedEffects)
+	}
+	if len(norm.Warnings) != 2 {
+		t.Fatalf("expected 2 warnings in normalized JSON, got %+v", norm.Warnings)
+	}
+}
+
+func TestRenderDiffMultiAggregatesReorderedAndWarnings(t *testing.T) {
+	multi := `{
+		"passed": true,
+		"fixtures": [
+			{
+				"fixture": "a.kavach",
+				"verdict": "ok",
+				"status": "ok",
+				"old": "ok",
+				"new": "ok",
+				"variants": {"required": 0, "candidates": 0, "reproducing": 0, "passing": 0, "checks": []},
+				"regressions": {"neighbours": 0, "candidates": 0, "counted": 0, "passing": 0, "checks": []},
+				"reordered_effects": [
+					{
+						"step": 2,
+						"old_order": ["kafka:events_enriched", "redis:zadd"],
+						"new_order": ["redis:zadd", "kafka:events_enriched"],
+						"swapped_pairs": [{"before": "kafka:events_enriched", "after": "redis:zadd"}]
+					}
+				],
+				"warnings": [
+					{
+						"code": "clock_rot_warning",
+						"step": 2,
+						"message": "possible wall-clock expiry rot on step 2"
+					}
+				]
+			}
+		]
+	}`
+	out, err := kreport.Render([]byte(multi), kreport.RenderOptions{Format: kreport.FormatPR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Patch moved `redis:zadd` ahead of `kafka:events_enriched`") ||
+		!strings.Contains(out, "clock_rot_warning") ||
+		!strings.Contains(out, "--rebase-timestamps") {
+		t.Fatalf("multi diff PR output missing expected sections:\n%s", out)
+	}
+}
+
+func TestRenderRulesCheckLintWarningsAllFormats(t *testing.T) {
+	payload := kreport.RulesCheckJSON{
+		RuleCheckReport: replay.RuleCheckReport{
+			Passed:  true,
+			Summary: "2 rule(s): 2 pass",
+			Rules: []replay.RuleCheckResult{
+				{Name: "no_dup_enriched", Kind: "at_most_once_emit", Cases: 3, Status: "holds", MutationStatus: "caught", Passed: true},
+				{Name: "enriched_before_refresh", Kind: "causal_order", Cases: 3, Status: "holds", MutationStatus: "caught", Passed: true},
+			},
+			LintWarnings: []replay.RuleLintWarning{
+				{
+					Code:    replay.LintSinkSemanticsConflict,
+					Rule:    "no_dup_enriched",
+					Sink:    "kafka:events_enriched",
+					Message: "at_most_once_emit with retry_scope=all conflicts with idempotent at_least_once sink",
+				},
+				{
+					Code:    replay.LintSagaEarlyEmitConflict,
+					Rule:    "no_dup_enriched",
+					Sink:    "kafka:events_enriched",
+					Message: "on_error_emit_count: 0 conflicts with causal_order.before preceding retryable redis:zadd",
+				},
+			},
+		},
+		InvariantsPath: ".kavach/invariants.yaml",
+		Capsules:       []string{"capsules/baseline.kavach"},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{kreport.FormatMarkdown, kreport.FormatPR, kreport.FormatIssue} {
+		out, err := kreport.Render(raw, kreport.RenderOptions{Format: format})
+		if err != nil {
+			t.Fatalf("format %s: %v", format, err)
+		}
+		for _, want := range []string{
+			"kavach rules check",
+			"sink_semantics_conflict",
+			"saga_early_emit_conflict",
+			"kafka:events_enriched",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("format %s missing %q:\n%s", format, want, out)
+			}
+		}
+	}
+	jsonOut, err := kreport.Render(raw, kreport.RenderOptions{Format: kreport.FormatJSON})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var norm kreport.NormalizedReport
+	if err := json.Unmarshal([]byte(jsonOut), &norm); err != nil {
+		t.Fatal(err)
+	}
+	if norm.Kind != kreport.KindRulesCheck || len(norm.LintWarnings) != 2 {
+		t.Fatalf("unexpected normalized rules_check report: %+v", norm)
+	}
+}
+
+func TestRenderExploreV05InformationalBatchAndNonIdempotent(t *testing.T) {
+	payload := kreport.ExploreJSON{
+		ExploreReport: replay.ExploreReport{
+			Seed:                 7,
+			Budget:               32,
+			SchedulesRun:         24,
+			CapsulesScanned:      1,
+			UniqueFindings:       2,
+			NewFindings:          2,
+			TotalFailures:        3,
+			SuppressedDuplicates: 4,
+			Passed:               false,
+			Summary:              "24 schedule(s): 2 unique finding(s), 4 suppressed idempotent duplicate(s)",
+			Findings: []replay.ExploreFinding{
+				{
+					ID:            "finding-01",
+					Signature:     "invariant_violated(no_skipped_uncommitted_offset)",
+					Status:        replay.FindingStatusNew,
+					Fixture:       "capsules/lago_commit_baseline.kavach",
+					Mutation:      "partial_batch_fail_then_next_batch (redis:zadd fault -> next batch)",
+					Kind:          replay.KindBatchCommitAdvance,
+					RetryDomain:   replay.RetryDomainInProcess,
+					Verdict:       "invariant_violated(no_skipped_uncommitted_offset)@2",
+					Detail:        "kafka:commit advanced partition 0 committed_offset to 3 past unresolved failed offset 1",
+					HitCount:      2,
+					OriginalSteps: 5,
+					ShrunkSteps:   2,
+					Shrunk:        true,
+					SavedFile:     ".kavach/findings/finding-01.kavach",
+				},
+				{
+					ID:          "finding-02",
+					Signature:   "non_idempotent_duplicate: kafka:events_enriched key=tx-42",
+					Status:      replay.FindingStatusNew,
+					Fixture:     "capsules/lago_commit_baseline.kavach",
+					Mutation:    "partial_batch_fail_then_rebalance",
+					Kind:        replay.KindNonIdempotentDuplicate,
+					RetryDomain: replay.RetryDomainRebalance,
+					Verdict:     "non_idempotent_duplicate@3",
+					Detail:      "duplicate emit on dedup_key $.transaction_id changed canonical payload",
+					HitCount:    1,
+				},
+			},
+			Informational: []replay.InformationalFinding{
+				{
+					Code:        replay.InformationalSuppressedDuplicate,
+					Sink:        "kafka:events_enriched",
+					Rule:        "no_dup_in_process",
+					RetryDomain: replay.RetryDomainRebalance,
+					DedupKey:    "$.transaction_id",
+					Count:       4,
+					Fixture:     "capsules/lago_commit_baseline.kavach",
+					Message:     "identical-payload duplicate suppressed on idempotent sink",
+				},
+			},
+			Warnings: []replay.Warning{
+				{
+					Code:    replay.WarningClockRot,
+					Step:    1,
+					Message: "possible wall-clock expiry rot on step 1",
+				},
+			},
+		},
+		Bin: "./bin/lago-host",
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{kreport.FormatMarkdown, kreport.FormatPR, kreport.FormatIssue} {
+		out, err := kreport.Render(raw, kreport.RenderOptions{Format: format})
+		if err != nil {
+			t.Fatalf("format %s: %v", format, err)
+		}
+		for _, want := range []string{
+			"batch_commit_advance",
+			"non_idempotent_duplicate",
+			"in_process_retry",
+			"rebalance_redelivery",
+			"Suppressed Idempotent Duplicates",
+			"suppressed_idempotent_duplicate",
+			"kafka:events_enriched",
+			"$.transaction_id",
+			"clock_rot_warning",
+			"--rebase-timestamps",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("format %s missing %q:\n%s", format, want, out)
+			}
+		}
+	}
+	jsonOut, err := kreport.Render(raw, kreport.RenderOptions{Format: kreport.FormatJSON})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var norm kreport.NormalizedReport
+	if err := json.Unmarshal([]byte(jsonOut), &norm); err != nil {
+		t.Fatal(err)
+	}
+	if norm.SuppressedDuplicates != 4 || len(norm.Informational) != 1 || len(norm.Warnings) != 1 {
+		t.Fatalf("unexpected normalized v0.5 explore JSON: %+v", norm)
+	}
+}

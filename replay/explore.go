@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,6 +26,15 @@ const (
 	FindingStatusFixed       = "fixed"
 )
 
+// KindNonIdempotentDuplicate identifies a hard finding where an idempotent: true
+// sink emitted two divergent canonical JSON payloads for the same dedup_key.
+const KindNonIdempotentDuplicate = "non_idempotent_duplicate"
+
+// InformationalSuppressedDuplicate is the InformationalFinding.Code used when
+// an identical-payload duplicate emit on an idempotent: true sink under
+// rebalance_redelivery or broker_duplicate is downgraded from a hard finding.
+const InformationalSuppressedDuplicate = "suppressed_idempotent_duplicate"
+
 // ExploreOptions configures single-build proactive exploration in ExploreWith.
 type ExploreOptions struct {
 	// Budget bounds the total number of perturbed schedules evaluated across all
@@ -33,14 +43,18 @@ type ExploreOptions struct {
 	// Seed seeds deterministic schedule selection and compound fault generation
 	// (0 defaults to 1).
 	Seed int64
-	// ExcludeKinds lists mutation kinds (gateway_fault, clock, field, pair,
-	// move, drop, duplicate) to omit during exploration.
+	// ExcludeKinds lists mutation kinds (batch_commit_advance, gateway_fault,
+	// clock, field, pair, move, drop, duplicate) to omit during exploration.
 	ExcludeKinds []string
-	// InvariantsPath optionally loads declarative invariants from YAML.
+	// InvariantsPath optionally loads declarative invariants and sinks metadata
+	// from YAML.
 	InvariantsPath string
 	// Invariants are inline declarative invariant rules evaluated alongside
 	// InvariantsPath rules and handler-declared invariants.
 	Invariants []kconfig.InvariantRule
+	// Sinks optionally supplies sink delivery/idempotency metadata (matching
+	// InvariantsFile.Sinks) alongside or instead of InvariantsPath.
+	Sinks map[string]kconfig.SinkSpec
 	// KnownFindingsPath optionally loads .kavach/known-findings.yaml to
 	// classify findings as new, pre-existing, or fixed.
 	KnownFindingsPath string
@@ -55,6 +69,13 @@ type ExploreOptions struct {
 	// FixtureNames optionally gives display/path names corresponding 1:1 with
 	// the journals slice for reporting and known-findings fixture matching.
 	FixtureNames []string
+	// RebaseTimestamps shifts recorded ISO-8601/RFC3339 and Unix timestamp
+	// fields in-memory by (now - journal.RecordedAt) before exploring without
+	// modifying capsules on disk.
+	RebaseTimestamps bool
+	// Now overrides wall-clock time.Now for deterministic RebaseTimestamps and
+	// clock-rot detection during exploration. When nil, time.Now is used.
+	Now func() time.Time
 }
 
 // ExploreFinding describes one deduplicated failure discovered (or a known
@@ -67,6 +88,7 @@ type ExploreFinding struct {
 	Fixture       string           `json:"fixture,omitempty"`
 	Mutation      string           `json:"mutation,omitempty"`
 	Kind          string           `json:"kind,omitempty"`
+	RetryDomain   string           `json:"retry_domain,omitempty"`
 	Failure       string           `json:"failure,omitempty"`
 	Verdict       string           `json:"verdict,omitempty"`
 	Detail        string           `json:"detail,omitempty"`
@@ -81,23 +103,41 @@ type ExploreFinding struct {
 	Result        *Result          `json:"-"`
 }
 
+// InformationalFinding records a benign event observed during exploration that
+// was downgraded from a hard finding (for example, identical-payload duplicate
+// emits on an idempotent: true sink during rebalance_redelivery or
+// broker_duplicate).
+type InformationalFinding struct {
+	Code        string `json:"code"`
+	Sink        string `json:"sink"`
+	Rule        string `json:"rule,omitempty"`
+	RetryDomain string `json:"retry_domain,omitempty"`
+	DedupKey    string `json:"dedup_key,omitempty"`
+	Count       int    `json:"count"`
+	Fixture     string `json:"fixture,omitempty"`
+	Message     string `json:"message"`
+}
+
 // ExploreReport summarizes an ExploreWith run across one or more capsules.
 type ExploreReport struct {
-	Seed            int64            `json:"seed"`
-	Budget          int              `json:"budget"`
-	SchedulesRun    int              `json:"schedules_run"`
-	CapsulesScanned int              `json:"capsules_scanned"`
-	UniqueFindings  int              `json:"unique_findings"`
-	NewFindings     int              `json:"new_findings"`
-	PreExisting     int              `json:"pre_existing_findings"`
-	FixedFindings   int              `json:"fixed_findings"`
-	TotalFailures   int              `json:"total_failures"`
-	Passed          bool             `json:"passed"`
-	Findings        []ExploreFinding `json:"findings"`
-	Fixed           []ExploreFinding `json:"fixed,omitempty"`
-	InvariantStats  []InvariantStat  `json:"invariant_stats,omitempty"`
-	ExcludeKinds    []string         `json:"exclude_kinds,omitempty"`
-	Summary         string           `json:"summary"`
+	Seed                 int64                  `json:"seed"`
+	Budget               int                    `json:"budget"`
+	SchedulesRun         int                    `json:"schedules_run"`
+	CapsulesScanned      int                    `json:"capsules_scanned"`
+	UniqueFindings       int                    `json:"unique_findings"`
+	NewFindings          int                    `json:"new_findings"`
+	PreExisting          int                    `json:"pre_existing_findings"`
+	FixedFindings        int                    `json:"fixed_findings"`
+	TotalFailures        int                    `json:"total_failures"`
+	SuppressedDuplicates int                    `json:"suppressed_duplicates,omitempty"`
+	Passed               bool                   `json:"passed"`
+	Findings             []ExploreFinding       `json:"findings"`
+	Fixed                []ExploreFinding       `json:"fixed,omitempty"`
+	Informational        []InformationalFinding `json:"informational,omitempty"`
+	Warnings             []Warning              `json:"warnings,omitempty"`
+	InvariantStats       []InvariantStat        `json:"invariant_stats,omitempty"`
+	ExcludeKinds         []string               `json:"exclude_kinds,omitempty"`
+	Summary              string                 `json:"summary"`
 }
 
 var (
@@ -194,6 +234,7 @@ type exploreCandidate struct {
 	fixture        string
 	journal        *journal.Journal
 	kind           string
+	retryDomain    string
 	mutation       string
 	stepsCount     int
 	evalBaseline   map[string]int
@@ -202,15 +243,18 @@ type exploreCandidate struct {
 
 // Explore runs single-build proactive exploration in process using newHandler.
 func Explore(journals []*journal.Journal, newHandler func() kavach.Handler, opts ExploreOptions) (*ExploreReport, error) {
-	ropts := Options{InvariantsPath: opts.InvariantsPath, Invariants: opts.Invariants}
+	// Declarative invariants and sink idempotency are evaluated post-replay by
+	// ExploreWith with full schedule RetryDomain context (matching cmdExplore).
+	ropts := Options{Now: opts.Now}
 	return ExploreWith(journals, func(j *journal.Journal) (*Result, error) {
 		return RunWith(j, newHandler, ropts)
 	}, opts)
 }
 
-// ExploreWith probes a single build across seeded fault, clock, ordering, and
-// boundary field schedules derived from journals, deduplicating failures by
-// normalized FailureSignature, classifying them against known-findings.yaml,
+// ExploreWith probes a single build across seeded fault, clock, ordering,
+// batch-commit, and boundary field schedules derived from journals,
+// deduplicating failures by normalized FailureSignature, applying domain-scoped
+// sink idempotency semantics, classifying findings against known-findings.yaml,
 // and ddmin-shrinking unique findings unless opts.NoShrink is true.
 func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreOptions) (*ExploreReport, error) {
 	if replayFn == nil {
@@ -225,10 +269,11 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		}
 	}
 
-	declRules, err := resolveInvariantRules(opts.InvariantsPath, opts.Invariants)
+	declRules, sinks, err := resolveExploreInvariants(opts.InvariantsPath, opts.Invariants, opts.Sinks)
 	if err != nil {
 		return nil, err
 	}
+	ignoreFieldsBySink := collectSinkIgnoreFields(declRules)
 
 	knownFile := opts.KnownFindings
 	if knownFile == nil && opts.KnownFindingsPath != "" {
@@ -237,6 +282,19 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 			return nil, fmt.Errorf("kavach: loading known findings %s: %w", opts.KnownFindingsPath, err)
 		}
 		knownFile = kf
+	}
+
+	exploreNow := time.Now().UTC()
+	if opts.Now != nil {
+		exploreNow = opts.Now().UTC()
+	}
+	workJournals := make([]*journal.Journal, len(journals))
+	for i, j := range journals {
+		if opts.RebaseTimestamps {
+			workJournals[i], _ = RebaseJournalTimestamps(j, exploreNow)
+		} else {
+			workJournals[i] = j
+		}
 	}
 
 	budget := opts.Budget
@@ -252,7 +310,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 	report := &ExploreReport{
 		Seed:            seed,
 		Budget:          budget,
-		CapsulesScanned: len(journals),
+		CapsulesScanned: len(workJournals),
 		Passed:          true,
 		Findings:        []ExploreFinding{},
 		ExcludeKinds:    append([]string(nil), opts.ExcludeKinds...),
@@ -262,14 +320,15 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		if i < len(opts.FixtureNames) && opts.FixtureNames[i] != "" {
 			return opts.FixtureNames[i]
 		}
-		if journals[i].Header.Meta.Service != "" {
-			return journals[i].Header.Meta.Service
+		if workJournals[i].Header.Meta.Service != "" {
+			return workJournals[i].Header.Meta.Service
 		}
 		return fmt.Sprintf("capsule-%d", i+1)
 	}
 
 	// Track aggregated InvariantStats across baseline & explored runs.
 	aggStats := newInvariantStatAggregator(declRules)
+	infoAgg := newInformationalAggregator()
 
 	// Deduplication index by normalized FailureSignature.
 	seenSigs := map[string]int{}
@@ -308,9 +367,26 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		shrinkEvals := 0
 
 		if !opts.NoShrink && origSteps > 0 {
-			sr, sErr := ShrinkWith(cand.journal, replayFn, ShrinkOptions{
-				InvariantsPath:  opts.InvariantsPath,
-				Invariants:      opts.Invariants,
+			shrinkReplayFn := replayFn
+			shrinkRules := opts.Invariants
+			shrinkInvPath := opts.InvariantsPath
+			if (cand.retryDomain != "" || len(sinks) > 0) && !isAntiLobotomyFailure(failureOf(res), declRules) {
+				// Wrap replayFn so ddmin evaluates candidates with the exact same
+				// retry-domain and sink-idempotency semantics as ExploreWith.
+				shrinkInvPath = ""
+				shrinkRules = nil
+				shrinkReplayFn = func(cj *journal.Journal) (*Result, error) {
+					r, rErr := replayFn(cj)
+					if rErr != nil || r == nil {
+						return r, rErr
+					}
+					_ = evaluateExploreResult(r, cj, cand.retryDomain, declRules, sinks, ignoreFieldsBySink, cand.shrinkBaseline, cand.fixture)
+					return r, nil
+				}
+			}
+			sr, sErr := ShrinkWith(cand.journal, shrinkReplayFn, ShrinkOptions{
+				InvariantsPath:  shrinkInvPath,
+				Invariants:      shrinkRules,
 				ShrinkFields:    opts.ShrinkFields,
 				BaselineOutputs: cand.shrinkBaseline,
 				TargetFailure:   failureOf(res),
@@ -321,7 +397,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 				origSteps = sr.OriginalSteps
 				shrunkSteps = sr.ShrunkSteps
 				shrinkEvals = sr.Evaluations
-				wasShrunk = sr.MinimizedSteps || sr.MinimizedFaults || sr.MinimizedClocks || sr.MinimizedFields
+				wasShrunk = sr.MinimizedSteps || sr.MinimizedBatchRecords || sr.MinimizedFaults || sr.MinimizedClocks || sr.MinimizedFields
 			}
 		}
 
@@ -345,6 +421,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 			Fixture:       cand.fixture,
 			Mutation:      cand.mutation,
 			Kind:          cand.kind,
+			RetryDomain:   cand.retryDomain,
 			Failure:       failureOf(findingRes),
 			Verdict:       findingRes.String(),
 			Detail:        findingRes.Detail,
@@ -366,7 +443,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 	rng := rand.New(rand.NewSource(seed))
 	var streams [][]exploreCandidate
 
-	for ji, j := range journals {
+	for ji, j := range workJournals {
 		fxName := fixtureNameFor(ji)
 		baseBaseline := baselineForJournal(j)
 		baseRes, err := replayFn(j)
@@ -376,7 +453,11 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		if baseRes == nil {
 			return nil, fmt.Errorf("kavach: baseline replay (%s) returned nil result", fxName)
 		}
-		applyDeclarativeInvariants(baseRes, declRules, baseBaseline)
+		report.Warnings = appendUniqueWarnings(report.Warnings, baseRes.Warnings...)
+		if opts.Now != nil {
+			report.Warnings = appendUniqueWarnings(report.Warnings, detectResultClockRot(j, baseRes, exploreNow)...)
+		}
+		_ = evaluateExploreResult(baseRes, j, "", declRules, sinks, ignoreFieldsBySink, baseBaseline, fxName)
 		aggStats.observe(baseRes.InvariantStats)
 
 		_, _, origSteps, err := variantSource(j)
@@ -407,7 +488,13 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 	report.SchedulesRun = len(schedule)
 
 	if len(schedule) > 0 {
+		for i := range schedule {
+			if schedule[i].retryDomain == "" {
+				schedule[i].retryDomain = inferScheduleRetryDomain(schedule[i].kind, schedule[i].mutation, schedule[i].journal)
+			}
+		}
 		results := make([]*Result, len(schedule))
+		suppressedPerRun := make([][]InformationalFinding, len(schedule))
 		if err := parallel(len(schedule), opts.Parallel, func(i int) error {
 			c := schedule[i]
 			res, err := replayFn(c.journal)
@@ -417,7 +504,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 			if res == nil {
 				return fmt.Errorf("kavach: explore replay (%s, %s) returned nil result", c.fixture, c.mutation)
 			}
-			applyDeclarativeInvariants(res, declRules, c.evalBaseline)
+			suppressedPerRun[i] = evaluateExploreResult(res, c.journal, c.retryDomain, declRules, sinks, ignoreFieldsBySink, c.evalBaseline, c.fixture)
 			results[i] = res
 			return nil
 		}); err != nil {
@@ -426,7 +513,14 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 
 		for i, c := range schedule {
 			res := results[i]
+			report.Warnings = appendUniqueWarnings(report.Warnings, res.Warnings...)
+			if opts.Now != nil {
+				report.Warnings = appendUniqueWarnings(report.Warnings, detectResultClockRot(c.journal, res, exploreNow)...)
+			}
 			aggStats.observe(res.InvariantStats)
+			for _, inf := range suppressedPerRun[i] {
+				infoAgg.add(inf)
+			}
 			if !res.Passed() {
 				if err := recordFailure(c, res); err != nil {
 					return nil, err
@@ -438,7 +532,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 	// Step 3: Identify any known findings that were not observed (fixed).
 	if knownFile != nil {
 		scannedSet := map[string]bool{}
-		for i := range journals {
+		for i := range workJournals {
 			n := fixtureNameFor(i)
 			scannedSet[n] = true
 			scannedSet[filepath.Base(n)] = true
@@ -460,11 +554,15 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		}
 	}
 
+	report.Informational, report.SuppressedDuplicates = infoAgg.finalize()
 	report.UniqueFindings = len(report.Findings)
 	report.FixedFindings = len(report.Fixed)
 	report.InvariantStats = aggStats.finalize()
 	report.Summary = fmt.Sprintf("%d schedule(s) across %d capsule(s): %d unique finding(s) (%d new, %d pre-existing, %d fixed)",
 		report.SchedulesRun, report.CapsulesScanned, report.UniqueFindings, report.NewFindings, report.PreExisting, report.FixedFindings)
+	if report.SuppressedDuplicates > 0 {
+		report.Summary += fmt.Sprintf(", %d suppressed idempotent duplicate(s)", report.SuppressedDuplicates)
+	}
 	return report, nil
 }
 
@@ -502,11 +600,13 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 				if k == KindGatewayFault || k == KindClock || k == KindDuplicate {
 					base = computeStepBaseline(origSteps, 0, len(origSteps), -1)
 				}
+				mut := vj.Header.Meta.Variant.Mutation
 				incStream = append(incStream, exploreCandidate{
 					fixture:        fxName,
 					journal:        vj,
 					kind:           k,
-					mutation:       vj.Header.Meta.Variant.Mutation,
+					retryDomain:    inferScheduleRetryDomain(k, mut, vj),
+					mutation:       mut,
 					stepsCount:     len(vsteps),
 					evalBaseline:   base,
 					shrinkBaseline: base,
@@ -514,6 +614,33 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 			}
 			if len(incStream) > 0 {
 				streams = append(streams, incStream)
+			}
+		}
+	}
+
+	// Transport-aware consumer-loop batch_commit_advance stream (Variants A, B, C).
+	// Enabled by default; opt-out via --without batch_commit_advance.
+	if !excluded[KindBatchCommitAdvance] {
+		if bcaBundles, err := batchCommitAdvanceBundlesWithOptions(j, max(budget, MaxCandidates), FaultVariantOptions{
+			ExcludeKinds: excludedKeysSlice(excluded),
+		}); err == nil && len(bcaBundles) > 0 {
+			var bcaStream []exploreCandidate
+			for _, b := range bcaBundles {
+				_, _, vsteps, _ := variantSource(b.journal)
+				mut := b.journal.Header.Meta.Variant.Mutation
+				bcaStream = append(bcaStream, exploreCandidate{
+					fixture:        fxName,
+					journal:        b.journal,
+					kind:           KindBatchCommitAdvance,
+					retryDomain:    b.retryDomain,
+					mutation:       mut,
+					stepsCount:     len(vsteps),
+					evalBaseline:   b.baseline,
+					shrinkBaseline: b.baseline,
+				})
+			}
+			if len(bcaStream) > 0 {
+				streams = append(streams, bcaStream)
 			}
 		}
 	}
@@ -536,6 +663,7 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 					fixture:        fxName,
 					journal:        b.journal,
 					kind:           KindGatewayFault,
+					retryDomain:    RetryDomainInProcess,
 					mutation:       mut,
 					stepsCount:     len(vsteps),
 					evalBaseline:   b.baseline,
@@ -598,6 +726,7 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 					fixture:        fxName,
 					journal:        vj,
 					kind:           kind,
+					retryDomain:    inferScheduleRetryDomain(kind, c.mutation, vj),
 					mutation:       c.mutation,
 					stepsCount:     len(c.steps),
 					evalBaseline:   evalBase,
@@ -664,6 +793,7 @@ func buildSeededCompoundCandidates(
 
 		// 2. Optional field perturbation on step k (or drop/dup on earlier step).
 		appliedSecond := false
+		appliedDuplicate := false
 		if !excluded[KindField] && rng.Intn(2) == 0 {
 			var filtered []candidate
 			for _, fm := range fieldMutationsWith(base[:k+1], k, mutationOpts{signPreserving: false}) {
@@ -686,6 +816,7 @@ func buildSeededCompoundCandidates(
 				base = append(cloneSteps(pick.steps), tail...)
 				parts = append(parts, pick.mutation)
 				appliedSecond = true
+				appliedDuplicate = true
 			}
 		}
 		if !appliedSecond && !excluded[KindDrop] && k > 0 {
@@ -695,12 +826,15 @@ func buildSeededCompoundCandidates(
 			appliedSecond = true
 		}
 
-		// 3. Optional gateway fault on a step with gateway calls.
-		if !excluded[KindGatewayFault] {
+		// 3. Optional gateway fault on a step with gateway calls. Skip when a
+		// broker duplicate was already injected so broker_duplicate and
+		// in_process_retry domains stay cleanly separated.
+		appliedGatewayFault := false
+		if !excluded[KindGatewayFault] && !appliedDuplicate {
 			var gwStepIdxs []int
 			for si, st := range base {
 				for _, r := range st.reads {
-					if r.Type == journal.TypeGateway && r.Error == "" {
+					if r.Type == journal.TypeGateway && r.Error == "" && !sameGatewayName(r.Gateway, kafkaCommitGateway) {
 						gwStepIdxs = append(gwStepIdxs, si)
 						break
 					}
@@ -710,7 +844,7 @@ func buildSeededCompoundCandidates(
 				si := gwStepIdxs[rng.Intn(len(gwStepIdxs))]
 				var gwReadIdxs []int
 				for ri, r := range base[si].reads {
-					if r.Type == journal.TypeGateway && r.Error == "" {
+					if r.Type == journal.TypeGateway && r.Error == "" && !sameGatewayName(r.Gateway, kafkaCommitGateway) {
 						gwReadIdxs = append(gwReadIdxs, ri)
 					}
 				}
@@ -734,6 +868,7 @@ func buildSeededCompoundCandidates(
 					nextBase = append(nextBase, base[si+1:]...)
 					base = nextBase
 					parts = append(parts, fmt.Sprintf("%s on %s: %s + redelivery", gatewayFaultMutationPrefix, gw, errMsg))
+					appliedGatewayFault = true
 				}
 			}
 		}
@@ -742,7 +877,7 @@ func buildSeededCompoundCandidates(
 			continue
 		}
 		kind := "compound"
-		if !excluded[KindGatewayFault] && hasAnyGatewayFault(base) {
+		if appliedGatewayFault {
 			kind = KindGatewayFault
 		}
 		desc := "seeded compound: " + strings.Join(parts, " + ")
@@ -753,11 +888,12 @@ func buildSeededCompoundCandidates(
 		}
 		vj := buildVariant(j.Header.Meta, snap, env, base, info)
 		out = append(out, exploreCandidate{
-			fixture:    fxName,
-			journal:    vj,
-			kind:       kind,
-			mutation:   desc,
-			stepsCount: len(base),
+			fixture:     fxName,
+			journal:     vj,
+			kind:        kind,
+			retryDomain: inferScheduleRetryDomain(kind, desc, vj),
+			mutation:    desc,
+			stepsCount:  len(base),
 		})
 	}
 	return out
@@ -907,4 +1043,310 @@ func (a *invariantStatAggregator) finalize() []InvariantStat {
 		out = append(out, st)
 	}
 	return out
+}
+
+// --- Domain-scoped invariant evaluation & sink idempotency suppression ---
+
+func resolveExploreInvariants(path string, inline []kconfig.InvariantRule, inlineSinks map[string]kconfig.SinkSpec) ([]kconfig.InvariantRule, map[string]kconfig.SinkSpec, error) {
+	var rules []kconfig.InvariantRule
+	var sinks map[string]kconfig.SinkSpec
+	if path != "" {
+		f, err := kconfig.LoadInvariants(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("kavach: loading invariants %s: %w", path, err)
+		}
+		rules = append(rules, f.Invariants...)
+		if len(f.Sinks) > 0 {
+			sinks = make(map[string]kconfig.SinkSpec, len(f.Sinks))
+			for k, v := range f.Sinks {
+				sinks[k] = v
+			}
+		}
+	}
+	for i, r := range inline {
+		if err := r.Validate(); err != nil {
+			return nil, nil, fmt.Errorf("kavach: inline invariant[%d]: %w", i, err)
+		}
+		rules = append(rules, r)
+	}
+	if len(inlineSinks) > 0 {
+		if sinks == nil {
+			sinks = make(map[string]kconfig.SinkSpec, len(inlineSinks))
+		}
+		for k, v := range inlineSinks {
+			if err := v.Validate(); err != nil {
+				return nil, nil, fmt.Errorf("kavach: inline sink %q: %w", k, err)
+			}
+			sinks[k] = v
+		}
+	}
+	return rules, sinks, nil
+}
+
+func collectSinkIgnoreFields(rules []kconfig.InvariantRule) map[string][]string {
+	return CollectIgnoreFieldsBySink(rules)
+}
+
+// evaluateExploreResult applies domain-scoped declarative invariants and
+// sink-idempotency semantics (v0.5 Section 5.1) to one explored schedule run:
+//   - In rebalance_redelivery / broker_duplicate, divergent duplicate payloads
+//     on any idempotent: true sink ALWAYS fail hard as non_idempotent_duplicate.
+//   - In rebalance_redelivery / broker_duplicate, identical-payload duplicate
+//     emits on idempotent: true sinks downgrade at_most_once_emit violations to
+//     InformationalFinding entries rather than hard findings.
+//   - In in_process_retry, retry_scope: in_process / all duplicates fail hard.
+func evaluateExploreResult(
+	res *Result,
+	j *journal.Journal,
+	domain string,
+	declRules []kconfig.InvariantRule,
+	sinks map[string]kconfig.SinkSpec,
+	ignoreFieldsBySink map[string][]string,
+	baseline map[string]int,
+	fixture string,
+) []InformationalFinding {
+	if res == nil {
+		return nil
+	}
+
+	isRedeliveryDomain := domain == RetryDomainRebalance || domain == RetryDomainBrokerDuplicate
+	var effectiveSinks map[string]kconfig.SinkSpec
+	if len(sinks) > 0 {
+		effectiveSinks = enrichSinkDedupKeys(sinks, declRules)
+	}
+	if isRedeliveryDomain && len(effectiveSinks) > 0 && res.Status != StatusInvariantViolated && res.Status != StatusNondeterministic {
+		if divs := CheckSinkPayloadConsistency(effectiveSinks, res.Steps, ignoreFieldsBySink); len(divs) > 0 {
+			d := divs[0]
+			res.Invariant = KindNonIdempotentDuplicate
+			res.set(StatusInvariantViolated, d.SecondSeq, d.Detail)
+			return nil
+		}
+	}
+
+	var activeRules []kconfig.InvariantRule
+	var suppressibleRules []kconfig.InvariantRule
+	if isRedeliveryDomain && len(sinks) > 0 {
+		for _, r := range declRules {
+			if r.Kind == kconfig.KindAtMostOnceEmit && r.EffectiveRetryScope() == kconfig.RetryScopeAll {
+				idempSinks, nonIdempSinks := splitRuleSinksByIdempotency(r, sinks)
+				if len(idempSinks) > 0 {
+					sr := r
+					sr.Sink = ""
+					sr.Sinks = idempSinks
+					suppressibleRules = append(suppressibleRules, sr)
+					if len(nonIdempSinks) > 0 {
+						ar := r
+						ar.Sink = ""
+						ar.Sinks = nonIdempSinks
+						activeRules = append(activeRules, ar)
+					}
+					continue
+				}
+			}
+			activeRules = append(activeRules, r)
+		}
+	} else {
+		activeRules = declRules
+	}
+
+	applyDeclarativeInvariantsWithDomain(res, activeRules, baseline, j, domain)
+
+	// Spec §5.1: divergent duplicate payloads on an idempotent: true sink
+	// ALWAYS fail hard as non_idempotent_duplicate across all retry domains
+	// (including in_process_retry and clean baseline runs where only sinks:
+	// metadata is declared).
+	if !isRedeliveryDomain && len(effectiveSinks) > 0 && res.Passed() {
+		if divs := CheckSinkPayloadConsistency(effectiveSinks, res.Steps, ignoreFieldsBySink); len(divs) > 0 {
+			d := divs[0]
+			res.Invariant = KindNonIdempotentDuplicate
+			res.set(StatusInvariantViolated, d.SecondSeq, d.Detail)
+			return nil
+		}
+	}
+
+	if !isRedeliveryDomain || len(sinks) == 0 {
+		return nil
+	}
+	return collectSuppressedIdempotentDuplicates(res, domain, suppressibleRules, sinks, ignoreFieldsBySink, fixture)
+}
+
+func enrichSinkDedupKeys(sinks map[string]kconfig.SinkSpec, rules []kconfig.InvariantRule) map[string]kconfig.SinkSpec {
+	out := make(map[string]kconfig.SinkSpec, len(sinks))
+	for k, v := range sinks {
+		out[k] = v
+	}
+	for _, r := range rules {
+		if r.Key == "" {
+			continue
+		}
+		if r.Kind != kconfig.KindAtMostOnceEmit && r.Kind != kconfig.KindAtLeastOnceEmit {
+			continue
+		}
+		for _, target := range r.TargetSinks() {
+			if name, spec, ok := lookupSinkSpec(out, target); ok && spec.Idempotent && spec.DedupKey == "" {
+				spec.DedupKey = r.Key
+				out[name] = spec
+			}
+		}
+	}
+	return out
+}
+
+func splitRuleSinksByIdempotency(r kconfig.InvariantRule, sinks map[string]kconfig.SinkSpec) (idempotent, nonIdempotent []string) {
+	for _, target := range r.TargetSinks() {
+		if _, spec, ok := lookupSinkSpec(sinks, target); ok && spec.Idempotent {
+			idempotent = append(idempotent, target)
+		} else {
+			nonIdempotent = append(nonIdempotent, target)
+		}
+	}
+	return idempotent, nonIdempotent
+}
+
+func collectSuppressedIdempotentDuplicates(
+	res *Result,
+	domain string,
+	suppressibleRules []kconfig.InvariantRule,
+	sinks map[string]kconfig.SinkSpec,
+	ignoreFieldsBySink map[string][]string,
+	fixture string,
+) []InformationalFinding {
+	if res == nil || len(res.Steps) == 0 {
+		return nil
+	}
+	effectiveSinks := enrichSinkDedupKeys(sinks, suppressibleRules)
+	ruleBySink := map[string]string{}
+	for _, r := range suppressibleRules {
+		for _, target := range r.TargetSinks() {
+			if _, exists := ruleBySink[target]; !exists {
+				ruleBySink[target] = r.Name
+			}
+		}
+	}
+
+	type dupTrack struct {
+		canonical string
+		dups      int
+		dedupKey  string
+	}
+	seen := map[string]*dupTrack{}
+	dupCountsBySink := map[string]int{}
+	dedupKeyBySink := map[string]string{}
+
+	for _, sr := range res.Steps {
+		for _, o := range sr.Outputs {
+			sinkName, spec, ok := lookupSinkSpec(effectiveSinks, o.Sink)
+			if !ok || !spec.Idempotent {
+				continue
+			}
+			keyVal, keyLabel, hasKey := extractOutputDedupKey(o.Data, spec.DedupKey)
+			if !hasKey {
+				continue
+			}
+			ignore := ignoreFieldsBySink[o.Sink]
+			if len(ignore) == 0 && sinkName != o.Sink {
+				ignore = ignoreFieldsBySink[sinkName]
+			}
+			canon := canonicalizeJSONIgnoring(o.Data, ignore)
+			ck := o.Sink + "\x00" + keyVal
+			if prev, exists := seen[ck]; exists {
+				if prev.canonical == canon {
+					prev.dups++
+					dupCountsBySink[o.Sink]++
+					if dedupKeyBySink[o.Sink] == "" {
+						dk := spec.DedupKey
+						if dk == "" {
+							dk = keyLabel
+						}
+						dedupKeyBySink[o.Sink] = dk
+					}
+				}
+			} else {
+				dk := spec.DedupKey
+				if dk == "" {
+					dk = keyLabel
+				}
+				seen[ck] = &dupTrack{canonical: canon, dedupKey: dk}
+			}
+		}
+	}
+
+	if len(dupCountsBySink) == 0 {
+		return nil
+	}
+	sinkNames := make([]string, 0, len(dupCountsBySink))
+	for s := range dupCountsBySink {
+		sinkNames = append(sinkNames, s)
+	}
+	sort.Strings(sinkNames)
+
+	out := make([]InformationalFinding, 0, len(sinkNames))
+	for _, sink := range sinkNames {
+		cnt := dupCountsBySink[sink]
+		ruleName := ruleBySink[sink]
+		if ruleName == "" {
+			for rSink, rName := range ruleBySink {
+				if sinkMatchesTarget(sink, rSink) || sinkMatchesTarget(rSink, sink) {
+					ruleName = rName
+					break
+				}
+			}
+		}
+		dk := dedupKeyBySink[sink]
+		msg := fmt.Sprintf("suppressed %d identical-payload duplicate emit(s) on idempotent sink %q in %s domain", cnt, sink, domain)
+		if dk != "" {
+			msg += fmt.Sprintf(" (dedup_key %s)", dk)
+		}
+		out = append(out, InformationalFinding{
+			Code:        InformationalSuppressedDuplicate,
+			Sink:        sink,
+			Rule:        ruleName,
+			RetryDomain: domain,
+			DedupKey:    dk,
+			Count:       cnt,
+			Fixture:     fixture,
+			Message:     msg,
+		})
+	}
+	return out
+}
+
+type informationalAggregator struct {
+	order []string
+	byKey map[string]*InformationalFinding
+	total int
+}
+
+func newInformationalAggregator() *informationalAggregator {
+	return &informationalAggregator{byKey: map[string]*InformationalFinding{}}
+}
+
+func (a *informationalAggregator) add(inf InformationalFinding) {
+	if inf.Count <= 0 {
+		inf.Count = 1
+	}
+	a.total += inf.Count
+	k := inf.Code + "\x00" + inf.Sink + "\x00" + inf.Rule + "\x00" + inf.RetryDomain + "\x00" + inf.Fixture
+	if existing, ok := a.byKey[k]; ok {
+		existing.Count += inf.Count
+		existing.Message = fmt.Sprintf("suppressed %d identical-payload duplicate emit(s) on idempotent sink %q in %s domain", existing.Count, existing.Sink, existing.RetryDomain)
+		if existing.DedupKey != "" {
+			existing.Message += fmt.Sprintf(" (dedup_key %s)", existing.DedupKey)
+		}
+		return
+	}
+	cp := inf
+	a.order = append(a.order, k)
+	a.byKey[k] = &cp
+}
+
+func (a *informationalAggregator) finalize() ([]InformationalFinding, int) {
+	if len(a.order) == 0 {
+		return nil, 0
+	}
+	out := make([]InformationalFinding, 0, len(a.order))
+	for _, k := range a.order {
+		out = append(out, *a.byKey[k])
+	}
+	return out, a.total
 }

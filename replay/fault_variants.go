@@ -2,17 +2,33 @@ package replay
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kavachlabs/kavach/journal"
 )
 
+// KindBatchCommitAdvance is the transport-aware perturbation class testing
+// partial-batch failures, cursor advancement, rebalance redelivery, and broker
+// commit faults (v0.5 Section 6.1).
+const KindBatchCommitAdvance = "batch_commit_advance"
+
 const (
 	gatewayFaultMutationPrefix = "gateway fault"
 	staleReadMutationTag       = "stale read"
+	batchCommitAdvancePrefix   = "batch_commit_advance"
+	batchVariantPartialNext    = "partial_batch_fail_then_next_batch"
+	batchVariantPartialRebal   = "partial_batch_fail_then_rebalance"
+	batchVariantCommitRebal    = "commit_fault_then_rebalance"
+
+	kafkaSourcePrefix      = "kafka:"
+	kafkaBatchSourcePrefix = "kafka-batch:"
+	kafkaControlSource     = "kafka:control"
+	kafkaCommitGateway     = "kafka:commit"
 )
 
 // FaultVariantOptions configure gateway fault-injection variant generation.
@@ -115,7 +131,25 @@ func isFaultInjectionVariant(j *journal.Journal) bool {
 		return false
 	}
 	v := j.Header.Meta.Variant
-	return v.Kind == KindGatewayFault || strings.HasPrefix(v.Mutation, gatewayFaultMutationPrefix)
+	return v.Kind == KindGatewayFault ||
+		v.Kind == KindBatchCommitAdvance ||
+		strings.HasPrefix(v.Mutation, gatewayFaultMutationPrefix) ||
+		strings.Contains(v.Mutation, batchCommitAdvancePrefix)
+}
+
+func isBatchCommitAdvanceVariant(j *journal.Journal) bool {
+	if j == nil || j.Header.Meta.Variant == nil {
+		return false
+	}
+	v := j.Header.Meta.Variant
+	return v.Kind == KindBatchCommitAdvance || strings.Contains(v.Mutation, batchCommitAdvancePrefix)
+}
+
+func isKafkaInputSource(source string) bool {
+	if source == kafkaControlSource {
+		return false
+	}
+	return strings.HasPrefix(source, kafkaBatchSourcePrefix) || strings.HasPrefix(source, kafkaSourcePrefix)
 }
 
 func isStaleReadVariant(j *journal.Journal) bool {
@@ -126,21 +160,30 @@ func isStaleReadVariant(j *journal.Journal) bool {
 }
 
 // isRetryableFaultAttempt reports whether step idx inside a fault-injection
-// variant journal is an error-injected attempt that is immediately followed by
-// a redelivery of the identical input.
+// variant journal is an error-injected attempt that is followed by a redelivery
+// or transport follow-up step (such as next-batch delivery or a kafka:control
+// rebalance in batch_commit_advance schedules).
 func isRetryableFaultAttempt(j *journal.Journal, steps []*step, idx int) bool {
 	if !isFaultInjectionVariant(j) || idx < 0 || idx+1 >= len(steps) {
 		return false
 	}
 	cur := steps[idx]
 	next := steps[idx+1]
-	if cur.input.Source != next.input.Source || !bytes.Equal(cur.input.Data, next.input.Data) {
-		return false
-	}
+	hasFault := false
 	for _, r := range cur.reads {
 		if r.Type == journal.TypeGateway && r.Error != "" {
-			return true
+			hasFault = true
+			break
 		}
+	}
+	if !hasFault {
+		return false
+	}
+	if cur.input.Source == next.input.Source && bytes.Equal(cur.input.Data, next.input.Data) {
+		return true
+	}
+	if isBatchCommitAdvanceVariant(j) && isKafkaInputSource(cur.input.Source) {
+		return true
 	}
 	return false
 }
@@ -173,8 +216,9 @@ type faultCandidate struct {
 }
 
 type variantBundle struct {
-	journal  *journal.Journal
-	baseline map[string]int
+	journal     *journal.Journal
+	baseline    map[string]int
+	retryDomain string
 }
 
 func cloneReadsWithFault(reads []journal.Record, readIdx int, errMsg string) []journal.Record {
@@ -324,7 +368,10 @@ func faultCandidatesForStep(base []vstep, origSteps []*step, sIdx int, keepTail 
 	for i, r := range st.reads {
 		if r.Type == journal.TypeGateway {
 			gwNum++
-			if r.Error == "" {
+			// Skip kafka:commit in generic gateway_fault slots: Kafka offset commit
+			// faults require a broker rebalance (batch_commit_advance Variant C)
+			// rather than an impossible non-rebalance same-offset redelivery.
+			if r.Error == "" && !sameGatewayName(r.Gateway, kafkaCommitGateway) {
 				ob := 0
 				for _, oseq := range outSeqs {
 					if oseq < r.Seq {
@@ -896,4 +943,579 @@ func collectEarlierReads(base []vstep, sIdx, readIdx int, cur journal.Record, op
 		add(er)
 	}
 	return out
+}
+
+// --- Pillar 4: batch_commit_advance transport-aware perturbation schedules ---
+
+const (
+	retryDomainInProcess       = "in_process_retry"
+	retryDomainRebalance       = "rebalance_redelivery"
+	retryDomainBrokerDuplicate = "broker_duplicate"
+)
+
+var kafkaCommitFaultErrors = []string{
+	"UNKNOWN_MEMBER_ID: coordinator rejected offset commit",
+	"NOT_COORDINATOR: group coordinator moved",
+}
+
+type kafkaBatchRecord struct {
+	Offset      int64             `json:"offset"`
+	Partition   *int32            `json:"partition,omitempty"`
+	KeyB64      string            `json:"key_b64,omitempty"`
+	ValueB64    string            `json:"value_b64,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	TimestampMS int64             `json:"timestamp_ms,omitempty"`
+}
+
+type kafkaControlPayload struct {
+	Op        string `json:"op"`
+	Topic     string `json:"topic,omitempty"`
+	Partition *int32 `json:"partition,omitempty"`
+}
+
+type parsedKafkaStep struct {
+	stepIdx    int
+	topic      string
+	partition  int32
+	records    []kafkaBatchRecord
+	reads      []journal.Record
+	fromSingle bool
+}
+
+type batchCandidate struct {
+	cand        candidate
+	baseline    map[string]int
+	retryDomain string
+}
+
+// BatchCommitAdvanceVariants generates transport-aware Kafka consumer-loop
+// fault schedules (Section 6.1 Variants A, B, and C) from j.
+func BatchCommitAdvanceVariants(j *journal.Journal, limit int) ([]*journal.Journal, error) {
+	return BatchCommitAdvanceVariantsWithOptions(j, limit, FaultVariantOptions{})
+}
+
+// BatchCommitAdvanceVariantsWithOptions is BatchCommitAdvanceVariants configured by opts.
+func BatchCommitAdvanceVariantsWithOptions(j *journal.Journal, limit int, opts FaultVariantOptions) ([]*journal.Journal, error) {
+	bundles, err := batchCommitAdvanceBundlesWithOptions(j, limit, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*journal.Journal, len(bundles))
+	for i, b := range bundles {
+		out[i] = b.journal
+	}
+	return out, nil
+}
+
+func batchCommitAdvanceBundlesWithOptions(j *journal.Journal, limit int, opts FaultVariantOptions) ([]variantBundle, error) {
+	if excludedKindSet(opts.ExcludeKinds)[KindBatchCommitAdvance] {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = MaxCandidates
+	}
+	snap, env, steps, err := variantSource(j)
+	if err != nil {
+		return nil, err
+	}
+	if len(steps) == 0 {
+		return nil, nil
+	}
+
+	base := make([]vstep, len(steps))
+	for i, st := range steps {
+		base[i] = vstep{input: st.input, reads: st.reads}
+	}
+
+	var ksteps []parsedKafkaStep
+	for i, st := range steps {
+		if ks, ok := parseKafkaStep(i, st); ok && len(ks.records) > 0 {
+			ksteps = append(ksteps, ks)
+		}
+	}
+	if len(ksteps) == 0 {
+		return nil, nil
+	}
+
+	var groupA, groupB, groupC []batchCandidate
+
+	for ki := 0; ki < len(ksteps); ki++ {
+		cur := ksteps[ki]
+
+		// Determine the multi-record batch [r_1..r_m] (m >= 2) either from an
+		// existing multi-record kafka-batch step or by grouping two consecutive
+		// same-(topic, partition) single-record steps.
+		var (
+			prefix       []vstep
+			batchRecs    []kafkaBatchRecord
+			batchReads   []journal.Record
+			rLast        kafkaBatchRecord
+			rLastReads   []journal.Record
+			retryReads   []journal.Record
+			faultSlots   []int // indices into batchReads belonging to r_last (or trailing record)
+			nextStartIdx int
+			hasMulti     bool
+		)
+
+		prefix = cloneSteps(base[:cur.stepIdx])
+
+		if len(cur.records) >= 2 {
+			hasMulti = true
+			batchRecs = cloneKafkaBatchRecords(cur.records)
+			batchReads = stripKafkaCommitGateways(cur.reads)
+			rLast = batchRecs[len(batchRecs)-1]
+			rLastReads = cloneRecordsSlice(batchReads)
+			retryReads = cloneRecordsSlice(batchReads)
+			// Only the trailing non-commit gateway call is guaranteed to belong
+			// to rLast when a multi-record batch was recorded as one step.
+			faultSlots = trailingGatewaySlots(batchReads, 0)
+			if len(faultSlots) > 1 {
+				faultSlots = faultSlots[:1]
+			}
+			nextStartIdx = cur.stepIdx + 1
+		} else if ki+1 < len(ksteps) &&
+			ksteps[ki+1].topic == cur.topic &&
+			ksteps[ki+1].partition == cur.partition &&
+			ksteps[ki+1].stepIdx == cur.stepIdx+1 {
+			nextKS := ksteps[ki+1]
+			hasMulti = true
+			r1 := cur.records[0]
+			r2 := nextKS.records[0]
+			if r2.Offset <= r1.Offset {
+				r2.Offset = r1.Offset + 1
+			}
+			batchRecs = []kafkaBatchRecord{r1, r2}
+			if len(nextKS.records) > 1 {
+				for _, extra := range nextKS.records[1:] {
+					prev := batchRecs[len(batchRecs)-1].Offset
+					if extra.Offset <= prev {
+						extra.Offset = prev + 1
+					}
+					batchRecs = append(batchRecs, extra)
+				}
+			}
+			rLast = batchRecs[len(batchRecs)-1]
+			rPrefixReads := stripKafkaCommitGateways(cur.reads)
+			rLastReads = stripKafkaCommitGateways(nextKS.reads)
+			r1ReadCount := len(rPrefixReads)
+			batchReads = make([]journal.Record, 0, len(rPrefixReads)+len(rLastReads))
+			batchReads = append(batchReads, cloneRecordsSlice(rPrefixReads)...)
+			batchReads = append(batchReads, cloneRecordsSlice(rLastReads)...)
+			// Place rLastReads before rPrefixReads so sequential handlers retrying
+			// only r_last match its reads first, while concurrent batch handlers
+			// that may fail r_1 and redeliver [r_1..r_m] still have all reads.
+			retryReads = make([]journal.Record, 0, len(rLastReads)+len(rPrefixReads))
+			retryReads = append(retryReads, cloneRecordsSlice(rLastReads)...)
+			retryReads = append(retryReads, cloneRecordsSlice(rPrefixReads)...)
+			// Only fault gateway slots belonging to r2 (nextKS.reads) so r1
+			// succeeds cleanly as the committed prefix and r2 is the failing tail.
+			faultSlots = trailingGatewaySlots(batchReads, r1ReadCount)
+			nextStartIdx = nextKS.stepIdx + 1
+		}
+
+		// Variant C (commit_fault_then_rebalance) works for any batch (even 1 record).
+		commitBatchRecs := batchRecs
+		commitBatchReads := batchReads
+		commitEndIdx := nextStartIdx
+		if !hasMulti {
+			commitBatchRecs = cloneKafkaBatchRecords(cur.records)
+			commitBatchReads = stripKafkaCommitGateways(cur.reads)
+			commitEndIdx = cur.stepIdx + 1
+		}
+		commitBaseline := computeStepBaseline(steps, 0, commitEndIdx, -1)
+		commitBatchInput := makeKafkaBatchInputRecord(cur.topic, cur.partition, commitBatchRecs)
+		rebalInput := makeKafkaRebalanceInputRecord(cur.topic, cur.partition)
+		for _, commitErr := range kafkaCommitFaultErrors {
+			faultedReads := cloneRecordsSlice(commitBatchReads)
+			faultedReads = append(faultedReads, journal.Record{
+				Type:    journal.TypeGateway,
+				Flags:   journal.FlagCritical,
+				Gateway: kafkaCommitGateway,
+				Error:   commitErr,
+			})
+			stepsC := make([]vstep, 0, len(prefix)+3)
+			stepsC = append(stepsC, cloneSteps(prefix)...)
+			stepsC = append(stepsC,
+				vstep{input: commitBatchInput.Clone(), reads: faultedReads, incident: false},
+				vstep{input: rebalInput.Clone(), reads: nil, incident: false},
+				vstep{input: commitBatchInput.Clone(), reads: cloneReadsShiftClock(commitBatchReads, 100*time.Millisecond), incident: true},
+			)
+			desc := fmt.Sprintf("%s (%s) on %s [%s]: %s + rebalance + redelivery",
+				batchCommitAdvancePrefix, batchVariantCommitRebal, commitBatchInput.Source, commitBatchInput.Position, commitErr)
+			groupC = append(groupC, batchCandidate{
+				cand:        candidate{mutation: desc, steps: stepsC},
+				baseline:    commitBaseline,
+				retryDomain: retryDomainBrokerDuplicate,
+			})
+		}
+
+		if !hasMulti || len(faultSlots) == 0 {
+			continue
+		}
+
+		// Limit per-batch gateway fault slots to the top 2 deepest non-commit calls
+		// so budgets remain well-balanced across batches and variants A/B/C.
+		if len(faultSlots) > 2 {
+			faultSlots = faultSlots[:2]
+		}
+
+		failBatchInput := makeKafkaBatchInputRecord(cur.topic, cur.partition, batchRecs)
+		maxOff := maxBatchOffset(batchRecs)
+		batchBaseline := computeStepBaseline(steps, 0, nextStartIdx, -1)
+
+		// Find or synthesize clean follow-up batch [r_3] on the same (topic, partition)
+		// for Variant A (partial_batch_fail_then_next_batch).
+		nextRecs, nextReads := findOrSynthFollowupBatch(ksteps, cur.topic, cur.partition, nextStartIdx, maxOff, batchRecs[0], cur.reads)
+		nextReads = stripKafkaCommitGateways(nextReads)
+		nextBatchInput := makeKafkaBatchInputRecord(cur.topic, cur.partition, nextRecs)
+
+		for _, slotIdx := range faultSlots {
+			gw := batchReads[slotIdx].Gateway
+			errMsg := transientFaultForGateway(gw)
+			faultedBatchReads := cloneReadsWithFault(batchReads, slotIdx, errMsg)
+
+			// Variant A: partial_batch_fail_then_next_batch (in_process_retry domain).
+			// Step 2 carries clean reads for any retried record(s) from [r_1..r_m]
+			// plus nextBatch (for Pattern A rewind or Pattern B auto-retry + drain).
+			step2Reads := make([]journal.Record, 0, len(retryReads)+len(nextReads))
+			step2Reads = append(step2Reads, cloneReadsShiftClock(retryReads, 100*time.Millisecond)...)
+			step2Reads = append(step2Reads, cloneReadsShiftClock(nextReads, 200*time.Millisecond)...)
+
+			stepsA := make([]vstep, 0, len(prefix)+2)
+			stepsA = append(stepsA, cloneSteps(prefix)...)
+			stepsA = append(stepsA,
+				vstep{input: failBatchInput.Clone(), reads: faultedBatchReads, incident: false},
+				vstep{input: nextBatchInput.Clone(), reads: step2Reads, incident: true},
+			)
+			descA := fmt.Sprintf("%s (%s) on %s [%s] (%s): %s -> next batch [%s]",
+				batchCommitAdvancePrefix, batchVariantPartialNext, failBatchInput.Source, failBatchInput.Position, gw, errMsg, nextBatchInput.Position)
+			groupA = append(groupA, batchCandidate{
+				cand:        candidate{mutation: descA, steps: stepsA},
+				baseline:    batchBaseline,
+				retryDomain: retryDomainInProcess,
+			})
+
+			// Variant B: partial_batch_fail_then_rebalance (rebalance_redelivery domain).
+			// Step 3 carries clean reads for all records in [r_1..r_m] (rLast first)
+			// so concurrent batch processors that fail an earlier record and rewind
+			// to CommittedOffset on rebalance replay cleanly.
+			redeliverInput := makeKafkaBatchInputRecord(cur.topic, cur.partition, []kafkaBatchRecord{rLast})
+			stepsB := make([]vstep, 0, len(prefix)+3)
+			stepsB = append(stepsB, cloneSteps(prefix)...)
+			stepsB = append(stepsB,
+				vstep{input: failBatchInput.Clone(), reads: cloneRecordsSlice(faultedBatchReads), incident: false},
+				vstep{input: rebalInput.Clone(), reads: nil, incident: false},
+				vstep{input: redeliverInput, reads: cloneReadsShiftClock(retryReads, 100*time.Millisecond), incident: true},
+			)
+			descB := fmt.Sprintf("%s (%s) on %s [%s] (%s): %s -> rebalance -> redeliver [%s]",
+				batchCommitAdvancePrefix, batchVariantPartialRebal, failBatchInput.Source, failBatchInput.Position, gw, errMsg, redeliverInput.Position)
+			groupB = append(groupB, batchCandidate{
+				cand:        candidate{mutation: descB, steps: stepsB},
+				baseline:    batchBaseline,
+				retryDomain: retryDomainRebalance,
+			})
+		}
+	}
+
+	// Interleave Variants A, B, and C round-robin so every schedule class is
+	// exercised early even under small explore budgets.
+	groups := [][]batchCandidate{groupA, groupB, groupC}
+	var out []variantBundle
+	for round := 0; len(out) < limit; round++ {
+		added := false
+		for _, g := range groups {
+			if round < len(g) && len(out) < limit {
+				bc := g[round]
+				info := journal.Variant{
+					ID:       len(out) + 1,
+					Mutation: bc.cand.mutation,
+					Kind:     KindBatchCommitAdvance,
+				}
+				vj := buildVariant(j.Header.Meta, snap, env, bc.cand.steps, info)
+				out = append(out, variantBundle{
+					journal:     vj,
+					baseline:    bc.baseline,
+					retryDomain: bc.retryDomain,
+				})
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	return out, nil
+}
+
+func parseKafkaStep(stepIdx int, st *step) (parsedKafkaStep, bool) {
+	src := st.input.Source
+	if src == kafkaControlSource {
+		return parsedKafkaStep{}, false
+	}
+	if topic, ok := strings.CutPrefix(src, kafkaBatchSourcePrefix); ok && topic != "" {
+		var recs []kafkaBatchRecord
+		if len(bytes.TrimSpace(st.input.Data)) > 0 {
+			if err := json.Unmarshal(st.input.Data, &recs); err != nil {
+				return parsedKafkaStep{}, false
+			}
+		}
+		if len(recs) == 0 {
+			return parsedKafkaStep{}, false
+		}
+		part := parseKafkaPartitionFromPos(st.input.Position, recs)
+		return parsedKafkaStep{
+			stepIdx:   stepIdx,
+			topic:     topic,
+			partition: part,
+			records:   recs,
+			reads:     st.reads,
+		}, true
+	}
+	if topic, ok := strings.CutPrefix(src, kafkaSourcePrefix); ok && topic != "" {
+		part, off := parseKafkaSinglePosition(st.input.Position, int64(stepIdx))
+		rec := kafkaBatchRecord{
+			Offset: off,
+		}
+		if len(st.input.Data) > 0 {
+			rec.ValueB64 = base64.StdEncoding.EncodeToString(st.input.Data)
+		}
+		return parsedKafkaStep{
+			stepIdx:    stepIdx,
+			topic:      topic,
+			partition:  part,
+			records:    []kafkaBatchRecord{rec},
+			reads:      st.reads,
+			fromSingle: true,
+		}, true
+	}
+	return parsedKafkaStep{}, false
+}
+
+func parseKafkaPartitionFromPos(pos string, recs []kafkaBatchRecord) int32 {
+	if pStr, _, ok := strings.Cut(pos, ":"); ok {
+		if p, err := strconv.ParseInt(strings.TrimSpace(pStr), 10, 32); err == nil {
+			return int32(p)
+		}
+	}
+	for _, r := range recs {
+		if r.Partition != nil {
+			return *r.Partition
+		}
+	}
+	return 0
+}
+
+func parseKafkaSinglePosition(pos string, fallbackOffset int64) (int32, int64) {
+	var part int32
+	off := fallbackOffset
+	if pStr, oStr, ok := strings.Cut(pos, ":"); ok {
+		if p, err := strconv.ParseInt(strings.TrimSpace(pStr), 10, 32); err == nil {
+			part = int32(p)
+		}
+		if o, err := strconv.ParseInt(strings.TrimSpace(oStr), 10, 64); err == nil {
+			off = o
+		}
+	}
+	return part, off
+}
+
+func cloneKafkaBatchRecords(in []kafkaBatchRecord) []kafkaBatchRecord {
+	out := make([]kafkaBatchRecord, len(in))
+	for i, r := range in {
+		cp := r
+		if r.Partition != nil {
+			p := *r.Partition
+			cp.Partition = &p
+		}
+		if r.Headers != nil {
+			cp.Headers = make(map[string]string, len(r.Headers))
+			for k, v := range r.Headers {
+				cp.Headers[k] = v
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func makeKafkaBatchInputRecord(topic string, partition int32, recs []kafkaBatchRecord) journal.Record {
+	firstOff, lastOff := int64(0), int64(0)
+	if len(recs) > 0 {
+		firstOff, lastOff = recs[0].Offset, recs[0].Offset
+		for _, r := range recs[1:] {
+			if r.Offset < firstOff {
+				firstOff = r.Offset
+			}
+			if r.Offset > lastOff {
+				lastOff = r.Offset
+			}
+		}
+	}
+	data, _ := json.Marshal(recs)
+	return journal.Record{
+		Type:     journal.TypeInput,
+		Source:   kafkaBatchSourcePrefix + topic,
+		Position: fmt.Sprintf("%d:%d-%d", partition, firstOff, lastOff),
+		Data:     data,
+	}
+}
+
+func makeKafkaRebalanceInputRecord(topic string, partition int32) journal.Record {
+	p := partition
+	data, _ := json.Marshal(kafkaControlPayload{
+		Op:        "rebalance",
+		Topic:     topic,
+		Partition: &p,
+	})
+	return journal.Record{
+		Type:     journal.TypeInput,
+		Source:   kafkaControlSource,
+		Position: fmt.Sprintf("%s:%d", topic, partition),
+		Data:     data,
+	}
+}
+
+func maxBatchOffset(recs []kafkaBatchRecord) int64 {
+	if len(recs) == 0 {
+		return 0
+	}
+	m := recs[0].Offset
+	for _, r := range recs[1:] {
+		if r.Offset > m {
+			m = r.Offset
+		}
+	}
+	return m
+}
+
+// stripKafkaCommitGateways returns a deep copy of reads with all kafka:commit
+// TypeGateway records removed so healthy recorded commits from v0.5 capsules
+// cannot shadow injected commit faults (Variant C) or mismatch synthetic batch
+// commit offsets (Variants A & B).
+func stripKafkaCommitGateways(reads []journal.Record) []journal.Record {
+	if len(reads) == 0 {
+		return nil
+	}
+	out := make([]journal.Record, 0, len(reads))
+	for _, r := range reads {
+		if r.Type == journal.TypeGateway && sameGatewayName(r.Gateway, kafkaCommitGateway) {
+			continue
+		}
+		out = append(out, r.Clone())
+	}
+	return out
+}
+
+// trailingGatewaySlots returns indices into reads[minIdx:] of healthy non-commit
+// TypeGateway records, ordered from LAST to FIRST so the deepest side-effect
+// seam (e.g. redis:zadd on the trailing batch record) is faulted first.
+func trailingGatewaySlots(reads []journal.Record, minIdx int) []int {
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	var slots []int
+	for i := len(reads) - 1; i >= minIdx; i-- {
+		r := reads[i]
+		if r.Type == journal.TypeGateway && r.Error == "" && !sameGatewayName(r.Gateway, kafkaCommitGateway) {
+			slots = append(slots, i)
+		}
+	}
+	return slots
+}
+
+func findOrSynthFollowupBatch(
+	ksteps []parsedKafkaStep,
+	topic string,
+	partition int32,
+	minStepIdx int,
+	prevMaxOffset int64,
+	templateRec kafkaBatchRecord,
+	templateReads []journal.Record,
+) ([]kafkaBatchRecord, []journal.Record) {
+	for _, ks := range ksteps {
+		if ks.stepIdx >= minStepIdx && ks.topic == topic && ks.partition == partition && len(ks.records) > 0 {
+			recs := cloneKafkaBatchRecords(ks.records)
+			nextOff := prevMaxOffset + 1
+			for i := range recs {
+				if recs[i].Offset < nextOff {
+					recs[i].Offset = nextOff
+				}
+				nextOff = recs[i].Offset + 1
+			}
+			return recs, cloneRecordsSlice(ks.reads)
+		}
+	}
+	// No later batch on the same (topic, partition): synthesize a clean [r_3]
+	// at offset prevMaxOffset+1 with a distinct unique ID suffix so it never
+	// creates artificial dedup-key collisions with r_1.
+	synth := cloneKafkaBatchRecords([]kafkaBatchRecord{templateRec})[0]
+	synth.Offset = prevMaxOffset + 1
+	if synth.ValueB64 != "" {
+		if raw, err := base64.StdEncoding.DecodeString(synth.ValueB64); err == nil {
+			if mutated, ok := suffixSyntheticIDs(raw, "-next"); ok {
+				synth.ValueB64 = base64.StdEncoding.EncodeToString(mutated)
+			}
+		}
+	}
+	return []kafkaBatchRecord{synth}, cloneRecordsSlice(templateReads)
+}
+
+func suffixSyntheticIDs(data []byte, suffix string) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return data, false
+	}
+	var m map[string]any
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil {
+		return data, false
+	}
+	changed := false
+	for k, v := range m {
+		s, ok := v.(string)
+		if !ok || s == "" {
+			continue
+		}
+		lk := strings.ToLower(k)
+		if lk == "id" || lk == "transaction_id" || lk == "event_id" || lk == "message_id" || lk == "dedup_key" || lk == "idempotency_key" {
+			m[k] = s + suffix
+			changed = true
+		}
+	}
+	if !changed {
+		return data, false
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return data, false
+	}
+	return out, true
+}
+
+func inferScheduleRetryDomain(kind, mutation string, j *journal.Journal) string {
+	switch {
+	case strings.Contains(mutation, batchVariantPartialRebal):
+		return retryDomainRebalance
+	case strings.Contains(mutation, batchVariantCommitRebal):
+		return retryDomainBrokerDuplicate
+	case strings.Contains(mutation, batchVariantPartialNext):
+		return retryDomainInProcess
+	}
+	if j != nil {
+		for _, r := range j.Records {
+			if r.Type == journal.TypeInput && r.Source == kafkaControlSource && strings.Contains(strings.ToLower(string(r.Data)), `"rebalance"`) {
+				return retryDomainRebalance
+			}
+		}
+	}
+	lowerMut := strings.ToLower(mutation)
+	switch {
+	case kind == KindDuplicate || strings.Contains(lowerMut, "delivered twice") || strings.Contains(lowerMut, "duplicated"):
+		return retryDomainBrokerDuplicate
+	case kind == KindGatewayFault || strings.Contains(mutation, gatewayFaultMutationPrefix):
+		return retryDomainInProcess
+	default:
+		return ""
+	}
 }

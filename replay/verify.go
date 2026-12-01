@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/journal"
@@ -24,6 +25,11 @@ const (
 	// StatusUnverified: the fix passes the recorded incident, but too few
 	// variants reproduce the incident on the old build to check it further.
 	StatusUnverified Status = "unverified"
+	// VerdictReorderedEffects is the verdict/status string when strict effect
+	// ordering upgrades a detected mutating-effect reorder to a hard failure.
+	VerdictReorderedEffects = "reordered_effects"
+	// StatusReorderedEffects is the typed Status equivalent of VerdictReorderedEffects.
+	StatusReorderedEffects Status = VerdictReorderedEffects
 )
 
 // DefaultMinVariants is the number of variants a fix must pass.
@@ -55,6 +61,10 @@ type VerifyOptions struct {
 	// Invariants are inline declarative invariant rules evaluated alongside
 	// any InvariantsPath rules and handler-declared invariants.
 	Invariants []kconfig.InvariantRule
+	// Sinks optionally supplies downstream sink delivery/idempotency metadata
+	// (merged over any sinks: loaded from InvariantsPath) so VerifyWith can
+	// enforce CheckSinkPayloadConsistency on duplicate/rebalance variants.
+	Sinks map[string]kconfig.SinkSpec
 	// ExcludeKinds lists mutation kinds (gateway_fault, clock, field, pair,
 	// move, drop, duplicate) to omit during verification.
 	ExcludeKinds []string
@@ -64,6 +74,21 @@ type VerifyOptions struct {
 	// IncludeStaleReads enables stale/reordered read injection variants when
 	// multiple reads share (gateway, normalized_op).
 	IncludeStaleReads bool
+	// StrictEffectOrder upgrades any detected ReorderedEffects between --old
+	// and --new from a warning to a hard failure (reordered_effects@N).
+	StrictEffectOrder bool
+	// RebaseTimestamps shifts recorded ISO-8601/RFC3339 and Unix timestamp
+	// fields in JSON inputs and environment in-memory by
+	// (replayNow - journal.RecordedAt) before replay without modifying the
+	// journal on disk.
+	RebaseTimestamps bool
+	// Now overrides wall-clock time.Now for deterministic clock_rot_warning
+	// detection and RebaseTimestamps. When nil, time.Now is used.
+	Now func() time.Time
+	// CausalOrderRules optionally supplies causal_order constraints to match
+	// against ReorderedEffects (in addition to any declarative rules wired
+	// from kconfig.InvariantRule once KindCausalOrder lands).
+	CausalOrderRules []CausalOrderRule
 }
 
 // ReplayFunc replays a journal against one build of a handler.
@@ -131,6 +156,12 @@ type Verification struct {
 	RegressionCounted    int               `json:"regression_counted"`
 	RegressionPassing    int               `json:"regression_passing"`
 	Regressions          []RegressionCheck `json:"regressions"`
+	// ReorderedEffects lists steps where the new build inverted the relative
+	// execution order of two or more mutating effects compared to the old build.
+	ReorderedEffects []ReorderedEffect `json:"reordered_effects,omitempty"`
+	// Warnings collects non-fatal diagnostic advisories (e.g. clock_rot_warning
+	// and reordered_effects).
+	Warnings []Warning `json:"warnings,omitempty"`
 }
 
 // String returns the verdict, e.g. "fixed", "still_failing@31" or
@@ -142,7 +173,12 @@ func (v *Verification) Passed() bool { return v.Status == StatusFixed || v.Statu
 
 // Verify checks a candidate fix in process. See VerifyWith.
 func Verify(j *journal.Journal, oldHandler, newHandler func() kavach.Handler, opts VerifyOptions) (*Verification, error) {
-	ropts := Options{InvariantsPath: opts.InvariantsPath, Invariants: opts.Invariants}
+	// Declarative invariants (and retry-domain-aware sink checks) are evaluated
+	// inside VerifyWith with full journal and retry-domain context so Verify
+	// matches HostPool-backed VerifyWith identically.
+	ropts := Options{
+		Now: opts.Now,
+	}
 	return VerifyWith(j,
 		func(j *journal.Journal) (*Result, error) { return RunWith(j, oldHandler, ropts) },
 		func(j *journal.Journal) (*Result, error) { return RunWith(j, newHandler, ropts) },
@@ -171,17 +207,26 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 	if min == 0 {
 		min = DefaultMinVariants
 	}
-	declRules, err := resolveInvariantRules(opts.InvariantsPath, opts.Invariants)
+	replayNow := time.Now().UTC()
+	if opts.Now != nil {
+		replayNow = opts.Now().UTC()
+	}
+	if opts.RebaseTimestamps {
+		j, _ = RebaseJournalTimestamps(j, replayNow)
+	}
+	declRules, declSinks, err := resolveVerifyInvariantsAndSinks(opts.InvariantsPath, opts.Invariants, opts.Sinks)
 	if err != nil {
 		return nil, err
 	}
+	ignoreBySink := CollectIgnoreFieldsBySink(declRules)
 	recBaseline := baselineForJournal(j)
 	runWithDecl := func(fn ReplayFunc, vj *journal.Journal, base map[string]int) (*Result, error) {
 		res, err := fn(vj)
 		if err != nil {
 			return nil, err
 		}
-		applyDeclarativeInvariants(res, declRules, base)
+		domain := inferVerifyRetryDomain(vj, "")
+		evalVerifyInvariants(res, vj, base, domain, declRules, declSinks, ignoreBySink)
 		return res, nil
 	}
 
@@ -194,7 +239,51 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 		return nil, fmt.Errorf("new build: %w", err)
 	}
 	v := &Verification{Old: oldRes, New: newRes, MinVariants: max(min, 0), Variants: []VariantCheck{}, Regressions: []RegressionCheck{}}
-	if !newRes.Passed() || min < 0 {
+	v.Warnings = appendUniqueWarnings(v.Warnings, oldRes.Warnings...)
+	v.Warnings = appendUniqueWarnings(v.Warnings, newRes.Warnings...)
+	if opts.Now != nil {
+		// Ensure clock_rot_warning honors opts.Now even when ReplayFunc did not
+		// pass opts.Now through replay.Options (e.g. HostPool.Run).
+		v.Warnings = appendUniqueWarnings(v.Warnings, detectResultClockRot(j, oldRes, replayNow)...)
+		v.Warnings = appendUniqueWarnings(v.Warnings, detectResultClockRot(j, newRes, replayNow)...)
+	}
+	v.ReorderedEffects = DetectReorderedEffects(oldRes.Steps, newRes.Steps)
+	for _, re := range v.ReorderedEffects {
+		v.Warnings = appendUniqueWarnings(v.Warnings, Warning{
+			Code:    WarningReorderedEffects,
+			Step:    re.Step,
+			Seq:     re.effectiveSeq(),
+			Message: formatReorderedEffectMessage(re),
+			Detail:  formatReorderedEffectDetail(re),
+		})
+	}
+	if !newRes.Passed() {
+		v.Status, v.Verdict, v.Seq, v.Detail = newRes.Status, newRes.String(), newRes.Seq, newRes.Detail
+		return v, nil
+	}
+	if len(v.ReorderedEffects) > 0 {
+		causalRules := append([]CausalOrderRule(nil), opts.CausalOrderRules...)
+		causalRules = append(causalRules, extractCausalOrderRules(declRules)...)
+		if rule, re, sp := MatchCausalOrderReorders(causalRules, v.ReorderedEffects); rule != nil {
+			seq := re.effectiveSeq()
+			v.Status = StatusInvariantViolated
+			v.Seq = &seq
+			v.Verdict = fmt.Sprintf("%s(%s)@%d", StatusInvariantViolated, rule.Name, seq)
+			v.Detail = fmt.Sprintf("causal_order %q violated on step %d: %q moved ahead of %q (%s)",
+				rule.Name, re.Step, sp.After, sp.Before, formatReorderedEffectDetail(*re))
+			return v, nil
+		}
+		if opts.StrictEffectOrder {
+			first := v.ReorderedEffects[0]
+			seq := first.effectiveSeq()
+			v.Status = StatusReorderedEffects
+			v.Seq = &seq
+			v.Verdict = fmt.Sprintf("%s@%d", VerdictReorderedEffects, seq)
+			v.Detail = formatReorderedEffectDetail(first)
+			return v, nil
+		}
+	}
+	if min < 0 {
 		v.Status, v.Verdict, v.Seq, v.Detail = newRes.Status, newRes.String(), newRes.Seq, newRes.Detail
 		return v, nil
 	}
@@ -203,7 +292,7 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 			v.Status, v.Verdict, v.Seq, v.Detail = newRes.Status, newRes.String(), newRes.Seq, newRes.Detail
 			return v, nil
 		}
-		return verifyHealthyBaselineFaults(j, v, replayOld, replayNew, opts, min, declRules)
+		return verifyHealthyBaselineFaults(j, v, replayOld, replayNew, opts, min, declRules, declSinks, ignoreBySink)
 	}
 
 	variants, err := VariantsWithOptions(j, VariantOptions{
@@ -325,19 +414,27 @@ func verifyHealthyBaselineFaults(
 	opts VerifyOptions,
 	min int,
 	declRules []kconfig.InvariantRule,
+	declSinks map[string]kconfig.SinkSpec,
+	ignoreBySink map[string][]string,
 ) (*Verification, error) {
 	limit := MaxCandidates
 	if min*3 > limit {
 		limit = min * 3
 	}
-	bundles, err := baselineFaultBundlesWithOptions(j, limit, FaultVariantOptions{
+	fopts := FaultVariantOptions{
 		ExcludeKinds:           opts.ExcludeKinds,
 		IncludeAmbiguousCommit: opts.IncludeAmbiguousCommit,
 		IncludeStaleReads:      opts.IncludeStaleReads,
-	})
+	}
+	gwBundles, err := baselineFaultBundlesWithOptions(j, limit, fopts)
 	if err != nil {
 		return nil, err
 	}
+	batchBundles, err := batchCommitAdvanceBundlesWithOptions(j, limit, fopts)
+	if err != nil {
+		return nil, err
+	}
+	bundles := interleaveVariantBundles(gwBundles, batchBundles, limit)
 	if len(bundles) == 0 {
 		v.Status, v.Verdict, v.Seq, v.Detail = v.New.Status, v.New.String(), v.New.Seq, v.New.Detail
 		return v, nil
@@ -348,12 +445,13 @@ func verifyHealthyBaselineFaults(
 	if err := parallel(len(bundles), opts.Parallel, func(i int) error {
 		b := bundles[i]
 		info := b.journal.Header.Meta.Variant
+		domain := inferVerifyRetryDomain(b.journal, b.retryDomain)
 		c := VariantCheck{ID: info.ID, Mutation: info.Mutation, Kind: info.Kind, Incident: info.Incident, Journal: b.journal}
 		o, err := replayOld(b.journal)
 		if err != nil {
 			return fmt.Errorf("old build, variant %d: %w", info.ID, err)
 		}
-		applyDeclarativeInvariants(o, declRules, b.baseline)
+		evalVerifyInvariants(o, b.journal, b.baseline, domain, declRules, declSinks, ignoreBySink)
 		c.Old = o.String()
 		if !o.Passed() {
 			// Ignore variants where the old build failed or dropped outputs
@@ -370,7 +468,7 @@ func verifyHealthyBaselineFaults(
 			if err != nil {
 				return fmt.Errorf("new build, variant %d: %w", info.ID, err)
 			}
-			applyDeclarativeInvariants(n, declRules, b.baseline)
+			evalVerifyInvariants(n, b.journal, b.baseline, domain, declRules, declSinks, ignoreBySink)
 			c.New = n.String()
 			judgeVariant(&c, b.journal, o, n)
 			checks[i] = c
@@ -387,7 +485,7 @@ func verifyHealthyBaselineFaults(
 		if err != nil {
 			return fmt.Errorf("new build, fault regression variant %d: %w", info.ID, err)
 		}
-		applyDeclarativeInvariants(n, declRules, b.baseline)
+		evalVerifyInvariants(n, b.journal, b.baseline, domain, declRules, declSinks, ignoreBySink)
 		rc.New = n.String()
 		if !n.Passed() {
 			rc.Seq, rc.Detail = n.Seq, n.String()
@@ -482,6 +580,129 @@ func verifyHealthyBaselineFaults(
 		v.Status, v.Verdict = StatusOK, string(StatusOK)
 	}
 	return v, nil
+}
+
+func interleaveVariantBundles(a, b []variantBundle, limit int) []variantBundle {
+	if limit <= 0 {
+		limit = len(a) + len(b)
+	}
+	out := make([]variantBundle, 0, min(len(a)+len(b), limit))
+	ia, ib := 0, 0
+	for len(out) < limit && (ia < len(a) || ib < len(b)) {
+		if ia < len(a) {
+			out = append(out, a[ia])
+			ia++
+		}
+		if len(out) < limit && ib < len(b) {
+			out = append(out, b[ib])
+			ib++
+		}
+	}
+	for i := range out {
+		if out[i].journal != nil && out[i].journal.Header.Meta.Variant != nil {
+			vc := *out[i].journal.Header.Meta.Variant
+			vc.ID = i + 1
+			out[i].journal.Header.Meta.Variant = &vc
+		}
+	}
+	return out
+}
+
+func resolveVerifyInvariantsAndSinks(
+	path string,
+	inlineRules []kconfig.InvariantRule,
+	inlineSinks map[string]kconfig.SinkSpec,
+) ([]kconfig.InvariantRule, map[string]kconfig.SinkSpec, error) {
+	var rules []kconfig.InvariantRule
+	var sinks map[string]kconfig.SinkSpec
+	if path != "" {
+		f, err := kconfig.LoadInvariants(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("kavach: loading invariants %s: %w", path, err)
+		}
+		rules = append(rules, f.Invariants...)
+		if len(f.Sinks) > 0 {
+			sinks = make(map[string]kconfig.SinkSpec, len(f.Sinks)+len(inlineSinks))
+			for k, v := range f.Sinks {
+				sinks[k] = v
+			}
+		}
+	}
+	for i, r := range inlineRules {
+		if err := r.Validate(); err != nil {
+			return nil, nil, fmt.Errorf("kavach: inline invariant[%d]: %w", i, err)
+		}
+		rules = append(rules, r)
+	}
+	if len(inlineSinks) > 0 {
+		if sinks == nil {
+			sinks = make(map[string]kconfig.SinkSpec, len(inlineSinks))
+		}
+		for name, spec := range inlineSinks {
+			if strings.TrimSpace(name) == "" {
+				return nil, nil, fmt.Errorf("kavach: inline sink name must not be empty")
+			}
+			if err := spec.Validate(); err != nil {
+				return nil, nil, fmt.Errorf("kavach: inline sink %q: %w", name, err)
+			}
+			sinks[name] = spec
+		}
+	}
+	return rules, sinks, nil
+}
+
+func inferVerifyRetryDomain(vj *journal.Journal, explicitDomain string) string {
+	if explicitDomain != "" {
+		return explicitDomain
+	}
+	if vj != nil && vj.Header.Meta.Variant != nil {
+		v := vj.Header.Meta.Variant
+		switch v.Kind {
+		case KindDuplicate:
+			return RetryDomainBrokerDuplicate
+		case KindBatchCommitAdvance:
+			if strings.Contains(v.Mutation, batchVariantCommitRebal) {
+				return RetryDomainBrokerDuplicate
+			}
+			if strings.Contains(v.Mutation, batchVariantPartialRebal) {
+				return RetryDomainRebalance
+			}
+			return RetryDomainInProcess
+		case KindRegression:
+			if strings.Contains(v.Mutation, "delivered twice") || strings.Contains(v.Mutation, "redelivered") {
+				return RetryDomainBrokerDuplicate
+			}
+		}
+	}
+	if journalHasRebalanceControl(vj) {
+		return RetryDomainRebalance
+	}
+	return RetryDomainInProcess
+}
+
+func evalVerifyInvariants(
+	res *Result,
+	vj *journal.Journal,
+	baseline map[string]int,
+	domain string,
+	rules []kconfig.InvariantRule,
+	sinks map[string]kconfig.SinkSpec,
+	ignoreBySink map[string][]string,
+) {
+	if res == nil {
+		return
+	}
+	if len(rules) > 0 {
+		applyDeclarativeInvariantsWithDomain(res, rules, baseline, vj, domain)
+	}
+	if !res.Passed() || len(sinks) == 0 {
+		return
+	}
+	if divs := CheckSinkPayloadConsistency(sinks, res.Steps, ignoreBySink); len(divs) > 0 {
+		first := divs[0]
+		res.Invariant = "non_idempotent_duplicate"
+		res.set(StatusInvariantViolated, first.SecondSeq, first.Detail)
+	}
 }
 
 func checkVariant(vj *journal.Journal, replayOld, replayNew ReplayFunc, requireIncidentOutput bool) (VariantCheck, error) {

@@ -1,6 +1,7 @@
 package kconfig_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -392,5 +393,503 @@ findings:
 	}
 	if _, err := kconfig.LoadKnownFindings(filepath.Join(t.TempDir(), "missing.yaml")); !os.IsNotExist(err) {
 		t.Errorf("expected not-exist error, got %v", err)
+	}
+}
+
+func TestParseAndMarshalV05LagoContractRoundTrip(t *testing.T) {
+	// Full Lago v0.5 contract combining sinks:, causal_order, offset_safety,
+	// at_least_once_emit, and at_most_once_emit with retry_scope.
+	raw := `
+# Lago events-processor v0.5 distributed contract
+service: events-processor
+sinks:
+  # ClickHouse ReplacingMergeTree deduplicates on transaction_id
+  kafka:events_enriched:
+    delivery: at_least_once
+    idempotent: true
+    dedup_key: $.transaction_id
+    downstream: clickhouse ReplacingMergeTree
+  kafka:events_charged_in_advance:
+    delivery: at_least_once
+    idempotent: true
+    dedup_key: $.transaction_id
+    downstream: lago-api fee table (unique pay_in_advance_event_transaction_id)
+  kafka:events_dead_letter:
+    delivery: at_least_once
+    idempotent: false
+    downstream: dead-letter topic
+  "kafka:audit:v2":
+    delivery: exactly_once
+    idempotent: true
+    dedup_key: $.event_id
+invariants:
+  - name: enriched_before_api_triggers
+    kind: causal_order
+    before: kafka:events_enriched
+    after:
+      - kafka:events_charged_in_advance
+      - redis:zadd
+    key: $.transaction_id
+    scope: step
+    require_before_present: true
+
+  - name: outbox_before_webhook
+    kind: causal_order
+    before: pg:insert
+    after: [http:POST, kafka:webhooks]
+    key: $.order_id
+    scope: trace
+    require_before_present: false
+
+  - name: no_skipped_uncommitted_offset
+    kind: offset_safety
+    source: kafka:events
+    commit_sink: kafka:commit
+    seek_sink: kafka:seek
+    dlq_sink: kafka:events_dead_letter
+    forbid_commit_past_failed: true
+    retry_containment: rewind_or_pause
+
+  - name: enriched_delivered_or_dlq
+    kind: at_least_once_emit
+    sink: kafka:events_enriched
+    dlq_sink: kafka:events_dead_letter
+    key: $.transaction_id
+    consistent_payload_on_retry: true
+    ignore_fields: [$.ingested_at, $.traced_at]
+
+  - name: no_in_process_duplicate_emit
+    kind: at_most_once_emit
+    sink: kafka:events_charged_in_advance
+    key: $.transaction_id
+    retry_scope: in_process
+`
+	inv, err := kconfig.ParseInvariants([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseInvariants failed: %v", err)
+	}
+
+	want := &kconfig.InvariantsFile{
+		Service: "events-processor",
+		Sinks: map[string]kconfig.SinkSpec{
+			"kafka:events_enriched": {
+				Delivery:   kconfig.DeliveryAtLeastOnce,
+				Idempotent: true,
+				DedupKey:   "$.transaction_id",
+				Downstream: "clickhouse ReplacingMergeTree",
+			},
+			"kafka:events_charged_in_advance": {
+				Delivery:   kconfig.DeliveryAtLeastOnce,
+				Idempotent: true,
+				DedupKey:   "$.transaction_id",
+				Downstream: "lago-api fee table (unique pay_in_advance_event_transaction_id)",
+			},
+			"kafka:events_dead_letter": {
+				Delivery:   kconfig.DeliveryAtLeastOnce,
+				Idempotent: false,
+				Downstream: "dead-letter topic",
+			},
+			"kafka:audit:v2": {
+				Delivery:   kconfig.DeliveryExactlyOnce,
+				Idempotent: true,
+				DedupKey:   "$.event_id",
+			},
+		},
+		Invariants: []kconfig.InvariantRule{
+			{
+				Name:                 "enriched_before_api_triggers",
+				Kind:                 kconfig.KindCausalOrder,
+				Before:               "kafka:events_enriched",
+				After:                []string{"kafka:events_charged_in_advance", "redis:zadd"},
+				Key:                  "$.transaction_id",
+				Scope:                kconfig.ScopeStep,
+				RequireBeforePresent: kconfig.BoolPtr(true),
+			},
+			{
+				Name:                 "outbox_before_webhook",
+				Kind:                 kconfig.KindCausalOrder,
+				Before:               "pg:insert",
+				After:                []string{"http:POST", "kafka:webhooks"},
+				Key:                  "$.order_id",
+				Scope:                kconfig.ScopeTrace,
+				RequireBeforePresent: kconfig.BoolPtr(false),
+			},
+			{
+				Name:                   "no_skipped_uncommitted_offset",
+				Kind:                   kconfig.KindOffsetSafety,
+				Source:                 "kafka:events",
+				CommitSink:             "kafka:commit",
+				SeekSink:               "kafka:seek",
+				DLQSink:                "kafka:events_dead_letter",
+				ForbidCommitPastFailed: kconfig.BoolPtr(true),
+				RetryContainment:       kconfig.RetryContainmentRewindOrPause,
+			},
+			{
+				Name:                     "enriched_delivered_or_dlq",
+				Kind:                     kconfig.KindAtLeastOnceEmit,
+				Sink:                     "kafka:events_enriched",
+				DLQSink:                  "kafka:events_dead_letter",
+				Key:                      "$.transaction_id",
+				ConsistentPayloadOnRetry: true,
+				IgnoreFields:             []string{"$.ingested_at", "$.traced_at"},
+			},
+			{
+				Name:       "no_in_process_duplicate_emit",
+				Kind:       kconfig.KindAtMostOnceEmit,
+				Sink:       "kafka:events_charged_in_advance",
+				Key:        "$.transaction_id",
+				RetryScope: kconfig.RetryScopeInProcess,
+			},
+		},
+	}
+
+	if !reflect.DeepEqual(inv, want) {
+		t.Fatalf("parsed mismatch:\ngot  %+v\nwant %+v", inv, want)
+	}
+
+	// Verify explicit pointer bools are preserved distinctly (true vs false).
+	if inv.Invariants[0].RequireBeforePresent == nil || !*inv.Invariants[0].RequireBeforePresent {
+		t.Fatalf("expected RequireBeforePresent=true on rule 0, got %v", inv.Invariants[0].RequireBeforePresent)
+	}
+	if inv.Invariants[1].RequireBeforePresent == nil || *inv.Invariants[1].RequireBeforePresent {
+		t.Fatalf("expected RequireBeforePresent=false on rule 1, got %v", inv.Invariants[1].RequireBeforePresent)
+	}
+	if inv.Invariants[1].EffectiveRequireBeforePresent() {
+		t.Fatalf("expected EffectiveRequireBeforePresent()=false when explicitly set to false")
+	}
+
+	// Verify deterministic YAML marshaling and file round-trip.
+	out1, err := kconfig.MarshalInvariants(inv)
+	if err != nil {
+		t.Fatalf("MarshalInvariants failed: %v", err)
+	}
+	out2, err := kconfig.MarshalInvariants(inv)
+	if err != nil {
+		t.Fatalf("second MarshalInvariants failed: %v", err)
+	}
+	if string(out1) != string(out2) {
+		t.Fatalf("MarshalInvariants is not deterministic:\n--- out1 ---\n%s\n--- out2 ---\n%s", out1, out2)
+	}
+	if !strings.Contains(string(out1), "require_before_present: false\n") {
+		t.Errorf("expected explicit require_before_present: false in marshaled YAML:\n%s", out1)
+	}
+	if !strings.Contains(string(out1), "kafka:events_enriched:\n") {
+		t.Errorf("expected unquoted colon sink key in marshaled YAML:\n%s", out1)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, kconfig.DefaultInvariantsFile)
+	if err := kconfig.WriteInvariants(path, inv); err != nil {
+		t.Fatalf("WriteInvariants failed: %v", err)
+	}
+	back, err := kconfig.LoadInvariants(path)
+	if err != nil {
+		t.Fatalf("LoadInvariants failed: %v", err)
+	}
+	if !reflect.DeepEqual(back, want) {
+		t.Fatalf("YAML round-trip mismatch:\ngot  %+v\nwant %+v\nyaml:\n%s", back, want, out1)
+	}
+
+	// Verify JSON round-trip matches all schema tags.
+	jb, err := json.Marshal(inv)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var fromJSON kconfig.InvariantsFile
+	if err := json.Unmarshal(jb, &fromJSON); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if !reflect.DeepEqual(&fromJSON, want) {
+		t.Fatalf("JSON round-trip mismatch:\ngot  %+v\nwant %+v\njson: %s", &fromJSON, want, jb)
+	}
+}
+
+func TestV05FlowMappingsBlockListsAndSpecialKeys(t *testing.T) {
+	raw := `
+service: billing-worker
+sinks:
+  kafka:events_enriched: {delivery: at_least_once, idempotent: true, dedup_key: $.transaction_id}
+  "kafka:trailing:": {delivery: at_most_once, downstream: "ClickHouse: table"}
+  'http://hook.local:8080/v1': {"delivery":"at_least_once","idempotent":true,"dedup_key":"$.id"}
+invariants:
+  - name: block_ignore_fields
+    kind: at_least_once_emit
+    sink: kafka:events_enriched
+    consistent_payload_on_retry: true
+    ignore_fields:
+      - $.ingested_at
+      - $.traced_at
+
+  - {name: flow_causal, kind: causal_order, before: kafka:a, after: [kafka:b, redis:zadd]}
+
+  - name: explicit_forbid_false
+    kind: offset_safety
+    source: kafka:events
+    commit_sink: kafka:commit
+    forbid_commit_past_failed: false
+    retry_containment: pause
+`
+	inv, err := kconfig.ParseInvariants([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseInvariants failed: %v", err)
+	}
+	if len(inv.Sinks) != 3 {
+		t.Fatalf("expected 3 sinks, got %d: %+v", len(inv.Sinks), inv.Sinks)
+	}
+	if got := inv.Sinks["kafka:events_enriched"]; got.Delivery != kconfig.DeliveryAtLeastOnce || !got.Idempotent || got.DedupKey != "$.transaction_id" {
+		t.Fatalf("unexpected inline flow sink: %+v", got)
+	}
+	if got := inv.Sinks["kafka:trailing:"]; got.Delivery != kconfig.DeliveryAtMostOnce || got.Downstream != "ClickHouse: table" {
+		t.Fatalf("unexpected trailing-colon sink: %+v", got)
+	}
+	if got := inv.Sinks["http://hook.local:8080/v1"]; got.Delivery != kconfig.DeliveryAtLeastOnce || !got.Idempotent || got.DedupKey != "$.id" {
+		t.Fatalf("unexpected URL sink: %+v", got)
+	}
+
+	if !reflect.DeepEqual(inv.Invariants[0].IgnoreFields, []string{"$.ingested_at", "$.traced_at"}) {
+		t.Fatalf("unexpected block ignore_fields: %+v", inv.Invariants[0].IgnoreFields)
+	}
+	if inv.Invariants[1].Before != "kafka:a" || !reflect.DeepEqual(inv.Invariants[1].After, []string{"kafka:b", "redis:zadd"}) {
+		t.Fatalf("unexpected flow_causal rule: %+v", inv.Invariants[1])
+	}
+	if inv.Invariants[2].ForbidCommitPastFailed == nil || *inv.Invariants[2].ForbidCommitPastFailed {
+		t.Fatalf("expected explicit ForbidCommitPastFailed=false, got %v", inv.Invariants[2].ForbidCommitPastFailed)
+	}
+	if inv.Invariants[2].EffectiveForbidCommitPastFailed() {
+		t.Fatalf("expected EffectiveForbidCommitPastFailed()=false")
+	}
+
+	// Marshal and re-parse to verify special keys (including trailing colon) round-trip cleanly.
+	b, err := kconfig.MarshalInvariants(inv)
+	if err != nil {
+		t.Fatalf("MarshalInvariants failed: %v", err)
+	}
+	back, err := kconfig.ParseInvariants(b)
+	if err != nil {
+		t.Fatalf("re-parse failed: %v\n%s", err, b)
+	}
+	if !reflect.DeepEqual(back, inv) {
+		t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v\nyaml:\n%s", back, inv, b)
+	}
+
+	// Empty flow sinks map and sinks-only file (zero invariants).
+	emptySinks, err := kconfig.ParseInvariants([]byte("service: demo\nsinks: {}\ninvariants: []\n"))
+	if err != nil || len(emptySinks.Sinks) != 0 || len(emptySinks.Invariants) != 0 {
+		t.Fatalf("empty sinks map failed: %+v, %v", emptySinks, err)
+	}
+	sinksOnly := &kconfig.InvariantsFile{
+		Service: "sinks-only",
+		Sinks: map[string]kconfig.SinkSpec{
+			"kafka:events": {Delivery: kconfig.DeliveryAtLeastOnce, Idempotent: true},
+		},
+	}
+	sb, err := kconfig.MarshalInvariants(sinksOnly)
+	if err != nil {
+		t.Fatalf("MarshalInvariants(sinksOnly) failed: %v", err)
+	}
+	sinksOnlyBack, err := kconfig.ParseInvariants(sb)
+	if err != nil {
+		t.Fatalf("ParseInvariants(sinksOnly) failed: %v\n%s", err, sb)
+	}
+	if !reflect.DeepEqual(sinksOnlyBack, sinksOnly) {
+		t.Fatalf("sinksOnly round-trip mismatch:\ngot  %+v\nwant %+v", sinksOnlyBack, sinksOnly)
+	}
+}
+
+func TestV05HelpersAndDefaults(t *testing.T) {
+	raw := `
+service: defaults-demo
+sinks:
+  kafka:events:
+    delivery: at_least_once
+    idempotent: true
+    dedup_key: $.id
+  kafka:raw:
+    delivery: at_most_once
+invariants:
+  - name: default_causal
+    kind: causal_order
+    before: kafka:a
+    after: [kafka:b]
+    require_before_present: null
+
+  - name: default_offset
+    kind: offset_safety
+    source: kafka:events
+    commit_sink: kafka:commit
+    forbid_commit_past_failed: ~
+
+  - name: default_at_most_once
+    kind: at_most_once_emit
+    sink: kafka:raw
+`
+	inv, err := kconfig.ParseInvariants([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseInvariants failed: %v", err)
+	}
+
+	// InvariantsFile sink helpers.
+	if spec, ok := inv.SinkSpecFor("kafka:events"); !ok || spec.DedupKey != "$.id" {
+		t.Fatalf("SinkSpecFor(kafka:events) = (%+v, %v)", spec, ok)
+	}
+	if _, ok := inv.SinkSpecFor("kafka:unknown"); ok {
+		t.Fatalf("expected SinkSpecFor(kafka:unknown) == false")
+	}
+	if !inv.IsIdempotentSink("kafka:events") {
+		t.Fatalf("expected IsIdempotentSink(kafka:events) == true")
+	}
+	if inv.IsIdempotentSink("kafka:raw") || inv.IsIdempotentSink("kafka:unknown") {
+		t.Fatalf("expected non-idempotent/unknown sinks to return false")
+	}
+	var nilInv *kconfig.InvariantsFile
+	if nilInv.IsIdempotentSink("kafka:events") {
+		t.Fatalf("expected nil InvariantsFile IsIdempotentSink == false")
+	}
+
+	// causal_order defaults.
+	cRule := inv.Invariants[0]
+	if cRule.Scope != "" || cRule.EffectiveScope() != kconfig.ScopeStep {
+		t.Fatalf("EffectiveScope = %q (raw %q), want %q", cRule.EffectiveScope(), cRule.Scope, kconfig.ScopeStep)
+	}
+	if cRule.RequireBeforePresent != nil || !cRule.EffectiveRequireBeforePresent() {
+		t.Fatalf("EffectiveRequireBeforePresent = %v (raw %v), want true", cRule.EffectiveRequireBeforePresent(), cRule.RequireBeforePresent)
+	}
+
+	// offset_safety defaults & source matching.
+	oRule := inv.Invariants[1]
+	if oRule.SeekSink != "" || oRule.EffectiveSeekSink() != kconfig.DefaultSeekSink {
+		t.Fatalf("EffectiveSeekSink = %q, want %q", oRule.EffectiveSeekSink(), kconfig.DefaultSeekSink)
+	}
+	if oRule.ForbidCommitPastFailed != nil || !oRule.EffectiveForbidCommitPastFailed() {
+		t.Fatalf("EffectiveForbidCommitPastFailed = %v, want true", oRule.EffectiveForbidCommitPastFailed())
+	}
+	if oRule.RetryContainment != "" || oRule.EffectiveRetryContainment() != kconfig.RetryContainmentRewindOrPause {
+		t.Fatalf("EffectiveRetryContainment = %q, want %q", oRule.EffectiveRetryContainment(), kconfig.RetryContainmentRewindOrPause)
+	}
+	if !oRule.MatchesOffsetSource("kafka:events") || !oRule.MatchesOffsetSource("kafka-batch:events") {
+		t.Fatalf("expected kafka:events source to match both kafka:events and kafka-batch:events")
+	}
+	if oRule.MatchesOffsetSource("kafka:other") || oRule.MatchesOffsetSource("kafka:control") || oRule.MatchesOffsetSource("") {
+		t.Fatalf("unexpected MatchesOffsetSource positive")
+	}
+	batchRule := kconfig.InvariantRule{Source: "kafka-batch:orders"}
+	if !batchRule.MatchesOffsetSource("kafka:orders") || !batchRule.MatchesOffsetSource("kafka-batch:orders") || batchRule.MatchesOffsetSource("kafka:events") {
+		t.Fatalf("unexpected MatchesOffsetSource behavior for kafka-batch source")
+	}
+	natsRule := kconfig.InvariantRule{Source: "nats:jobs"}
+	if !natsRule.MatchesOffsetSource("nats:jobs") || natsRule.MatchesOffsetSource("nats:other") {
+		t.Fatalf("unexpected MatchesOffsetSource behavior for nats source")
+	}
+	anyKafka := kconfig.InvariantRule{}
+	if !anyKafka.MatchesOffsetSource("kafka:any") || !anyKafka.MatchesOffsetSource("kafka-batch:any") || anyKafka.MatchesOffsetSource("http:req") {
+		t.Fatalf("unexpected MatchesOffsetSource behavior for empty source")
+	}
+
+	// at_most_once_emit defaults.
+	amoRule := inv.Invariants[2]
+	if amoRule.RetryScope != "" || amoRule.EffectiveRetryScope() != kconfig.RetryScopeAll {
+		t.Fatalf("EffectiveRetryScope = %q, want %q", amoRule.EffectiveRetryScope(), kconfig.RetryScopeAll)
+	}
+
+	// Verify explicit non-default values override defaults.
+	override := kconfig.InvariantRule{
+		Scope:                  kconfig.ScopeTrace,
+		RequireBeforePresent:   kconfig.BoolPtr(false),
+		SeekSink:               "nats:seek",
+		ForbidCommitPastFailed: kconfig.BoolPtr(false),
+		RetryContainment:       kconfig.RetryContainmentRewind,
+		RetryScope:             kconfig.RetryScopeRebalance,
+	}
+	if override.EffectiveScope() != kconfig.ScopeTrace ||
+		override.EffectiveRequireBeforePresent() ||
+		override.EffectiveSeekSink() != "nats:seek" ||
+		override.EffectiveForbidCommitPastFailed() ||
+		override.EffectiveRetryContainment() != kconfig.RetryContainmentRewind ||
+		override.EffectiveRetryScope() != kconfig.RetryScopeRebalance {
+		t.Fatalf("explicit overrides not respected: %+v", override)
+	}
+}
+
+func TestV05ValidationErrors(t *testing.T) {
+	badCases := []struct {
+		name string
+		yaml string
+	}{
+		{"sinks_not_map", "sinks:\n  - kafka:events\n"},
+		{"sink_entry_not_map", "sinks:\n  kafka:events: at_least_once\n"},
+		{"sink_entry_empty", "sinks:\n  kafka:events:\ninvariants: []\n"},
+		{"sink_missing_delivery", "sinks:\n  kafka:events:\n    idempotent: true\n"},
+		{"sink_invalid_delivery", "sinks:\n  kafka:events:\n    delivery: best_effort\n"},
+		{"sink_invalid_idempotent", "sinks:\n  kafka:events:\n    delivery: at_least_once\n    idempotent: maybe\n"},
+		{"sink_empty_name", "sinks:\n  \"\":\n    delivery: at_least_once\n"},
+		{"sink_unterminated_flow", "sinks:\n  kafka:events: {delivery: at_least_once\n"},
+		{"sink_bad_flow_entry", "sinks:\n  kafka:events: {not_a_pair}\n"},
+
+		{"causal_missing_before", "invariants:\n  - name: c\n    kind: causal_order\n    after: [redis:zadd]\n"},
+		{"causal_missing_after", "invariants:\n  - name: c\n    kind: causal_order\n    before: kafka:a\n"},
+		{"causal_empty_after_list", "invariants:\n  - name: c\n    kind: causal_order\n    before: kafka:a\n    after: []\n"},
+		{"causal_empty_after_item", "invariants:\n  - name: c\n    kind: causal_order\n    before: kafka:a\n    after: [\"\"]\n"},
+		{"causal_invalid_scope", "invariants:\n  - name: c\n    kind: causal_order\n    before: kafka:a\n    after: [kafka:b]\n    scope: global\n"},
+		{"causal_invalid_require_before", "invariants:\n  - name: c\n    kind: causal_order\n    before: kafka:a\n    after: [kafka:b]\n    require_before_present: maybe\n"},
+
+		{"offset_missing_source", "invariants:\n  - name: o\n    kind: offset_safety\n    commit_sink: kafka:commit\n"},
+		{"offset_missing_commit_sink", "invariants:\n  - name: o\n    kind: offset_safety\n    source: kafka:events\n"},
+		{"offset_invalid_containment", "invariants:\n  - name: o\n    kind: offset_safety\n    source: kafka:events\n    commit_sink: kafka:commit\n    retry_containment: drop\n"},
+		{"offset_invalid_forbid_bool", "invariants:\n  - name: o\n    kind: offset_safety\n    source: kafka:events\n    commit_sink: kafka:commit\n    forbid_commit_past_failed: nah\n"},
+
+		{"at_least_once_missing_sink", "invariants:\n  - name: a\n    kind: at_least_once_emit\n    key: $.id\n"},
+		{"at_least_once_whitespace_sink", "invariants:\n  - name: a\n    kind: at_least_once_emit\n    sink: \"   \"\n"},
+		{"at_least_once_empty_ignore", "invariants:\n  - name: a\n    kind: at_least_once_emit\n    sink: kafka:events\n    ignore_fields: [$.ts, \"\"]\n"},
+		{"at_least_once_bad_consistent_bool", "invariants:\n  - name: a\n    kind: at_least_once_emit\n    sink: kafka:events\n    consistent_payload_on_retry: nope\n"},
+
+		{"at_most_once_invalid_retry_scope", "invariants:\n  - name: m\n    kind: at_most_once_emit\n    sink: kafka:events\n    retry_scope: global\n"},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := kconfig.ParseInvariants([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected error for %s, got nil\nyaml:\n%s", tc.name, tc.yaml)
+			}
+		})
+	}
+}
+
+func TestV04BackwardsCompatibility(t *testing.T) {
+	// Existing v0.4 file without sinks: or v0.5 fields must parse and marshal cleanly
+	// without emitting any spurious v0.5 fields.
+	v04 := &kconfig.InvariantsFile{
+		Service: "events-processor",
+		Invariants: []kconfig.InvariantRule{
+			{
+				Name:             "atomic_single_emit_on_retry",
+				Kind:             kconfig.KindAtMostOnceEmit,
+				Sink:             "kafka:events_charged_in_advance",
+				Key:              "$.transaction_id",
+				OnErrorEmitCount: kconfig.IntPtr(0),
+			},
+			{
+				Name:               "no_silent_billing_drop",
+				Kind:               kconfig.KindAntiLobotomy,
+				Sinks:              []string{"kafka:events_enriched", "kafka:events_charged_in_advance"},
+				MinRatioVsBaseline: 1.0,
+			},
+		},
+	}
+	b, err := kconfig.MarshalInvariants(v04)
+	if err != nil {
+		t.Fatalf("MarshalInvariants failed: %v", err)
+	}
+	s := string(b)
+	for _, unexpected := range []string{"sinks:\n", "retry_scope:", "retry_containment:", "require_before_present:", "forbid_commit_past_failed:", "consistent_payload_on_retry:"} {
+		if strings.Contains(s, unexpected) {
+			t.Errorf("unexpected v0.5 key %q emitted for v0.4 invariants:\n%s", unexpected, s)
+		}
+	}
+	back, err := kconfig.ParseInvariants(b)
+	if err != nil {
+		t.Fatalf("ParseInvariants failed: %v\n%s", err, b)
+	}
+	if !reflect.DeepEqual(back, v04) {
+		t.Fatalf("v0.4 round-trip mismatch:\ngot  %+v\nwant %+v", back, v04)
 	}
 }
