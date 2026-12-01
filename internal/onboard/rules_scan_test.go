@@ -716,3 +716,1017 @@ pub fn sql_check() -> &'static str {
 		t.Errorf("expected real embedded SQL NOW() comparison in auth.rs to still be flagged, got %+v", rep.Findings)
 	}
 }
+
+func hasRuleFinding(rep *RulesScanReport, kind, ruleID, fileSubstr string) *RuleFinding {
+	for i := range rep.Findings {
+		f := &rep.Findings[i]
+		if kind != "" && f.Kind != kind {
+			continue
+		}
+		if ruleID != "" && f.RuleID != ruleID {
+			continue
+		}
+		if fileSubstr != "" && !strings.Contains(f.File, fileSubstr) {
+			continue
+		}
+		return f
+	}
+	return nil
+}
+
+func TestScanRulesTransportDefaultEnabledAndFilter(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "consumer.go", `package kafka
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+func process(ctx context.Context, cl *kgo.Client, records []*kgo.Record) {
+	var ok []*kgo.Record
+	for _, r := range records {
+		if r == nil {
+			continue
+		}
+		if err := handle(r); err != nil {
+			continue
+		}
+		ok = append(ok, r)
+	}
+	if len(ok) != len(records) && len(ok) == 0 {
+		return
+	}
+	_ = cl.CommitRecords(ctx, ok...)
+}
+func handle(*kgo.Record) error { return nil }
+`)
+
+	// Default (nil kinds) MUST include transport.
+	rep, err := ScanRules(dir, nil)
+	if err != nil {
+		t.Fatalf("ScanRules default: %v", err)
+	}
+	assertValidFindings(t, rep)
+	foundTransportKind := false
+	for _, k := range rep.Kinds {
+		if k == RuleKindTransport {
+			foundTransportKind = true
+		}
+	}
+	if !foundTransportKind {
+		t.Fatalf("expected default ScanRules kinds to include %q, got %v", RuleKindTransport, rep.Kinds)
+	}
+	if hasRuleFinding(rep, RuleKindTransport, RuleIDCommitWithoutCursorRewind, "consumer.go") == nil {
+		t.Fatalf("expected default scan to report %s, got %+v", RuleIDCommitWithoutCursorRewind, rep.Findings)
+	}
+
+	// Filtering to transport only MUST return only transport findings.
+	repOnly, err := ScanRules(dir, []string{RuleKindTransport})
+	if err != nil {
+		t.Fatalf("ScanRules transport only: %v", err)
+	}
+	if len(repOnly.Kinds) != 1 || repOnly.Kinds[0] != RuleKindTransport {
+		t.Fatalf("unexpected Kinds: %v", repOnly.Kinds)
+	}
+	for _, f := range repOnly.Findings {
+		if f.Kind != RuleKindTransport {
+			t.Errorf("unexpected kind %q when filtering to transport", f.Kind)
+		}
+	}
+}
+
+func TestScanRulesCommitWithoutCursorRewindGoLagoAndLibraries(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Lago pre-#894 pattern: findMaxCommitableRecord + CommitRecords without SetOffsets or PauseFetchPartitions -> MUST FLAG.
+	writeFixtureFile(t, dir, "lago_pre894/consumer.go", `package kafka
+
+import (
+	"context"
+	"log/slog"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type PartitionConsumer struct {
+	client         *kgo.Client
+	logger         *slog.Logger
+	topic          string
+	partition      int32
+	records        chan []*kgo.Record
+	quit           chan struct{}
+	processRecords func(context.Context, []*kgo.Record) []*kgo.Record
+}
+
+func (pc *PartitionConsumer) consume(ctx context.Context) {
+	for {
+		select {
+		case <-pc.quit:
+			return
+		case <-ctx.Done():
+			return
+		case records := <-pc.records:
+			pc.processRecordsAndCommit(records)
+		}
+	}
+}
+
+func (pc *PartitionConsumer) processRecordsAndCommit(records []*kgo.Record) {
+	ctx := context.Background()
+	processedRecords := pc.processRecords(ctx, records)
+	commitableRecords := records
+
+	if len(processedRecords) != len(records) {
+		record, ok := findMaxCommitableRecord(processedRecords, records)
+		if !ok {
+			pc.logger.Warn("no commitable record, skipping commit")
+			return
+		}
+		commitableRecords = []*kgo.Record{record}
+	}
+
+	if err := pc.client.CommitRecords(ctx, commitableRecords...); err != nil {
+		pc.logger.Error("commit error", "err", err)
+	}
+}
+
+func findMaxCommitableRecord(processed []*kgo.Record, all []*kgo.Record) (*kgo.Record, bool) {
+	return nil, false
+}
+`)
+
+	// 2. Lago #894 pattern: PauseFetchPartitions + ResumeFetchPartitions + in-place retry loop -> MUST CLEANLY CLEAR.
+	writeFixtureFile(t, dir, "lago_pr894/consumer.go", `package kafka
+
+import (
+	"context"
+	"time"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type PartitionConsumer struct {
+	client         *kgo.Client
+	topic          string
+	partition      int32
+	quit           chan struct{}
+	processRecords func(context.Context, []*kgo.Record) []*kgo.Record
+}
+
+func (pc *PartitionConsumer) processRecordsAndCommit(ctx context.Context, records []*kgo.Record) {
+	paused := false
+	defer func() {
+		if paused {
+			pc.client.ResumeFetchPartitions(map[string][]int32{pc.topic: {pc.partition}})
+		}
+	}()
+
+	pending := records
+	backoff := 100 * time.Millisecond
+	for len(pending) > 0 {
+		processed := pc.processRecords(ctx, pending)
+		if len(processed) != len(pending) {
+			if rec, ok := lastRecordBefore(processed, pending); ok {
+				_ = pc.client.CommitRecords(ctx, rec)
+			}
+			if !paused {
+				pc.client.PauseFetchPartitions(map[string][]int32{pc.topic: {pc.partition}})
+				paused = true
+			}
+			select {
+			case <-pc.quit:
+				return
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			continue
+		}
+		_ = pc.client.CommitRecords(ctx, pending...)
+		return
+	}
+}
+
+func lastRecordBefore(processed, all []*kgo.Record) (*kgo.Record, bool) { return nil, false }
+`)
+
+	// 3. Explicit SetOffsets cursor rewind in sibling package file -> MUST CLEANLY CLEAR.
+	writeFixtureFile(t, dir, "franz_rewind/consumer.go", `package kafka
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+func handleBatch(ctx context.Context, cl *kgo.Client, records []*kgo.Record) {
+	var ok []*kgo.Record
+	for _, r := range records {
+		if err := process(r); err != nil {
+			rewind(cl, r)
+			break
+		}
+		ok = append(ok, r)
+	}
+	if len(ok) > 0 {
+		_ = cl.CommitRecords(ctx, ok...)
+	}
+}
+func process(*kgo.Record) error { return nil }
+`)
+	writeFixtureFile(t, dir, "franz_rewind/rewind.go", `package kafka
+import "github.com/twmb/franz-go/pkg/kgo"
+func rewind(cl *kgo.Client, r *kgo.Record) {
+	cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{r.Topic: {r.Partition: {Offset: r.Offset}}})
+}
+`)
+
+	// 4. PauseFetchPartitions used ONLY for backpressure (no retry loop) -> MUST STILL FLAG.
+	writeFixtureFile(t, dir, "pause_no_retry/consumer.go", `package kafka
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+func poll(cl *kgo.Client, ch chan []*kgo.Record) {
+	if len(ch) > 100 {
+		cl.PauseFetchPartitions(map[string][]int32{"events": {0}})
+	}
+}
+func processBatch(ctx context.Context, cl *kgo.Client, records []*kgo.Record) {
+	var ok []*kgo.Record
+	for _, r := range records {
+		if err := doWork(r); err != nil {
+			continue
+		}
+		ok = append(ok, r)
+	}
+	if len(ok) != len(records) && len(ok) == 0 {
+		return
+	}
+	_ = cl.CommitRecords(ctx, ok...)
+}
+func doWork(*kgo.Record) error { return nil }
+`)
+
+	// 5. Go sarama vulnerable vs safe.
+	writeFixtureFile(t, dir, "sarama_bad/consumer.go", `package saramabad
+import "github.com/IBM/sarama"
+func consume(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for msg := range claim.Messages() {
+		if err := handle(msg); err != nil {
+			continue
+		}
+		sess.MarkMessage(msg, "")
+	}
+	return nil
+}
+func handle(*sarama.ConsumerMessage) error { return nil }
+`)
+	writeFixtureFile(t, dir, "sarama_ok/consumer.go", `package saramaok
+import "github.com/IBM/sarama"
+func consume(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for msg := range claim.Messages() {
+		if err := handle(msg); err != nil {
+			sess.ResetOffset(msg.Topic, msg.Partition, msg.Offset, "")
+			break
+		}
+		sess.MarkMessage(msg, "")
+	}
+	return nil
+}
+func handle(*sarama.ConsumerMessage) error { return nil }
+`)
+
+	// 6. Go kafka-go vulnerable vs safe.
+	writeFixtureFile(t, dir, "kafkago_bad/consumer.go", `package kafkagobad
+import (
+	"context"
+	"github.com/segmentio/kafka-go"
+)
+func consume(ctx context.Context, r *kafka.Reader, msgs []kafka.Message) {
+	var ok []kafka.Message
+	for _, m := range msgs {
+		if err := handle(m); err != nil {
+			continue
+		}
+		ok = append(ok, m)
+	}
+	if len(ok) > 0 {
+		_ = r.CommitMessages(ctx, ok...)
+	}
+}
+func handle(kafka.Message) error { return nil }
+`)
+	writeFixtureFile(t, dir, "kafkago_ok/consumer.go", `package kafkagook
+import (
+	"context"
+	"github.com/segmentio/kafka-go"
+)
+func consume(ctx context.Context, r *kafka.Reader, msgs []kafka.Message) {
+	var ok []kafka.Message
+	for _, m := range msgs {
+		if err := handle(m); err != nil {
+			_ = r.SetOffset(m.Offset)
+			break
+		}
+		ok = append(ok, m)
+	}
+	if len(ok) > 0 {
+		_ = r.CommitMessages(ctx, ok...)
+	}
+}
+func handle(kafka.Message) error { return nil }
+`)
+
+	// 7. Go nats.go vulnerable vs safe (NakWithDelay).
+	writeFixtureFile(t, dir, "nats_bad/consumer.go", `package natsbad
+import "github.com/nats-io/nats.go"
+func consume(msgs []*nats.Msg) {
+	for _, m := range msgs {
+		if err := handle(m); err != nil {
+			continue
+		}
+		_ = m.AckSync()
+	}
+}
+func handle(*nats.Msg) error { return nil }
+`)
+	writeFixtureFile(t, dir, "nats_ok/consumer.go", `package natsok
+import (
+	"time"
+	"github.com/nats-io/nats.go"
+)
+func consume(msgs []*nats.Msg) {
+	for _, m := range msgs {
+		if err := handle(m); err != nil {
+			_ = m.NakWithDelay(time.Second)
+			continue
+		}
+		_ = m.AckSync()
+	}
+}
+func handle(*nats.Msg) error { return nil }
+`)
+
+	// 8. Negative guard: SQL tx.Commit() and DLQ-all-committed consumer MUST NOT flag.
+	writeFixtureFile(t, dir, "sql_tx/repo.go", `package sqltx
+import "database/sql"
+func saveAll(tx *sql.Tx, items []string) error {
+	for _, it := range items {
+		if _, err := tx.Exec("INSERT INTO items VALUES ($1)", it); err != nil {
+			continue
+		}
+	}
+	return tx.Commit()
+}
+`)
+	writeFixtureFile(t, dir, "dlq_all/consumer.go", `package dlqall
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+func consumeAllWithDLQ(ctx context.Context, cl *kgo.Client, records []*kgo.Record) error {
+	for _, r := range records {
+		if err := handle(r); err != nil {
+			sendDLQ(r)
+		}
+	}
+	return cl.CommitRecords(ctx, records...)
+}
+func handle(*kgo.Record) error { return nil }
+func sendDLQ(*kgo.Record)      {}
+`)
+
+	rep, err := ScanRules(dir, []string{RuleKindTransport})
+	if err != nil {
+		t.Fatalf("ScanRules: %v", err)
+	}
+	assertValidFindings(t, rep)
+
+	// Must flag:
+	for _, wantFile := range []string{
+		"lago_pre894/consumer.go",
+		"pause_no_retry/consumer.go",
+		"sarama_bad/consumer.go",
+		"kafkago_bad/consumer.go",
+		"nats_bad/consumer.go",
+	} {
+		f := hasRuleFinding(rep, RuleKindTransport, RuleIDCommitWithoutCursorRewind, wantFile)
+		if f == nil {
+			t.Errorf("expected %s finding in %s; got findings: %+v", RuleIDCommitWithoutCursorRewind, wantFile, rep.Findings)
+			continue
+		}
+		if !strings.Contains(f.SuggestedRule, "offset_safety") ||
+			!strings.Contains(f.SuggestedRule, "retry_containment: rewind_or_pause") ||
+			!strings.Contains(f.SuggestedRule, "WrapCommitLoop") {
+			t.Errorf("expected SuggestedRule to mention offset_safety, retry_containment: rewind_or_pause, and WrapCommitLoop; got %q", f.SuggestedRule)
+		}
+	}
+
+	// Must cleanly clear:
+	for _, cleanFile := range []string{
+		"lago_pr894/consumer.go",
+		"franz_rewind/consumer.go",
+		"sarama_ok/consumer.go",
+		"kafkago_ok/consumer.go",
+		"nats_ok/consumer.go",
+		"sql_tx/repo.go",
+		"dlq_all/consumer.go",
+	} {
+		if f := hasRuleFinding(rep, RuleKindTransport, RuleIDCommitWithoutCursorRewind, cleanFile); f != nil {
+			t.Errorf("expected NO %s finding in %s, but got: %+v", RuleIDCommitWithoutCursorRewind, cleanFile, f)
+		}
+	}
+}
+
+func TestScanRulesCommitWithoutCursorRewindRustTSPython(t *testing.T) {
+	dir := t.TempDir()
+
+	// Rust rdkafka: bad vs rewind vs pause+retry
+	writeFixtureFile(t, dir, "rust/rdkafka_bad.rs", `use rdkafka::consumer::{Consumer, StreamConsumer, CommitMode};
+
+async fn consume_batch(consumer: &StreamConsumer, batch: Vec<BorrowedMessage<'_>>) {
+    for msg in batch {
+        if let Err(_) = handle(&msg).await {
+            continue;
+        }
+        let _ = consumer.commit_message(&msg, CommitMode::Async);
+    }
+}
+`)
+	writeFixtureFile(t, dir, "rust/rdkafka_seek.rs", `use rdkafka::consumer::{Consumer, StreamConsumer, CommitMode};
+
+async fn consume_batch(consumer: &StreamConsumer, batch: Vec<BorrowedMessage<'_>>) {
+    for msg in batch {
+        if let Err(_) = handle(&msg).await {
+            let _ = consumer.seek(msg.topic(), msg.partition(), Offset::Offset(msg.offset()), Duration::from_secs(5));
+            break;
+        }
+        let _ = consumer.commit_message(&msg, CommitMode::Async);
+    }
+}
+`)
+	writeFixtureFile(t, dir, "rust/rdkafka_pause_retry.rs", `use rdkafka::consumer::{Consumer, StreamConsumer, CommitMode};
+
+async fn consume_batch(consumer: &StreamConsumer, mut pending: Vec<BorrowedMessage<'_>>) {
+    consumer.pause(&tpl).unwrap();
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = consumer.commit_consumer_state(CommitMode::Async);
+    }
+}
+`)
+	// Rust async-nats: bad vs nak
+	writeFixtureFile(t, dir, "rust/nats_bad.rs", `use async_nats::jetstream;
+
+async fn consume_nats(msgs: Vec<jetstream::Message>) {
+    for msg in msgs {
+        if let Err(_) = process(&msg).await {
+            continue;
+        }
+        let _ = msg.ack().await;
+    }
+}
+`)
+	writeFixtureFile(t, dir, "rust/nats_ok.rs", `use async_nats::jetstream;
+
+async fn consume_nats(msgs: Vec<jetstream::Message>) {
+    for msg in msgs {
+        if let Err(_) = process(&msg).await {
+            let _ = msg.ack_with(jetstream::AckKind::Nak(None)).await;
+            continue;
+        }
+        let _ = msg.ack().await;
+    }
+}
+`)
+
+	// TypeScript kafkajs: bad vs seek vs pause+retry
+	writeFixtureFile(t, dir, "ts/kafkajs_bad.ts", `import { Kafka } from "kafkajs";
+
+export async function startConsumer(consumer: any) {
+  await consumer.run({
+    eachBatch: async ({ batch, resolveOffset, commitOffsetsIfNecessary }) => {
+      for (const msg of batch.messages) {
+        try {
+          await processMessage(msg);
+        } catch (err) {
+          continue;
+        }
+        resolveOffset(msg.offset);
+      }
+      await commitOffsetsIfNecessary();
+    },
+  });
+}
+`)
+	writeFixtureFile(t, dir, "ts/kafkajs_seek.ts", `import { Kafka } from "kafkajs";
+
+export async function startConsumer(consumer: any) {
+  await consumer.run({
+    eachBatch: async ({ batch, resolveOffset }) => {
+      for (const msg of batch.messages) {
+        try {
+          await processMessage(msg);
+        } catch (err) {
+          consumer.seek({ topic: batch.topic, partition: batch.partition, offset: msg.offset });
+          break;
+        }
+        resolveOffset(msg.offset);
+      }
+    },
+  });
+}
+`)
+	writeFixtureFile(t, dir, "ts/kafkajs_pause.ts", `import { Kafka } from "kafkajs";
+
+export async function startConsumer(consumer: any) {
+  await consumer.run({
+    eachBatch: async ({ batch, resolveOffset }) => {
+      let pending = [...batch.messages];
+      consumer.pause([{ topic: batch.topic, partitions: [batch.partition] }]);
+      while (pending.length > 0) {
+        await sleep(100);
+        pending = await retryPending(pending);
+        resolveOffset(batch.lastOffset());
+      }
+    },
+  });
+}
+`)
+
+	// Python confluent-kafka & aiokafka: bad vs seek vs pause+retry vs SQLAlchemy session.commit
+	writeFixtureFile(t, dir, "py/confluent_bad.py", `from confluent_kafka import Consumer
+
+def consume_batch(consumer: Consumer, batch):
+    processed = []
+    for msg in batch:
+        try:
+            handle(msg)
+        except Exception:
+            continue
+        processed.append(msg)
+    if len(processed) != len(batch) and not processed:
+        return
+    consumer.commit(message=processed[-1])
+`)
+	writeFixtureFile(t, dir, "py/aiokafka_bad.py", `from aiokafka import AIOKafkaConsumer
+
+async def consume_batch(consumer: AIOKafkaConsumer, msgs):
+    for msg in msgs:
+        try:
+            await handle(msg)
+        except RuntimeError:
+            continue
+        await consumer.commit()
+`)
+	writeFixtureFile(t, dir, "py/confluent_seek.py", `from confluent_kafka import Consumer, TopicPartition
+
+def consume_batch(consumer: Consumer, batch):
+    for msg in batch:
+        try:
+            handle(msg)
+        except Exception:
+            consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+            break
+        consumer.commit(message=msg)
+`)
+	writeFixtureFile(t, dir, "py/aiokafka_pause.py", `from aiokafka import AIOKafkaConsumer
+import asyncio
+
+async def consume_batch(consumer: AIOKafkaConsumer, pending):
+    consumer.pause(*consumer.assignment())
+    while pending:
+        await asyncio.sleep(0.1)
+        pending = await retry_pending(pending)
+        await consumer.commit()
+`)
+	writeFixtureFile(t, dir, "py/sqlalchemy_ok.py", `def save_items(session, items):
+    for item in items:
+        try:
+            session.add(item)
+        except ValueError:
+            continue
+    session.commit()
+`)
+
+	rep, err := ScanRules(dir, []string{RuleKindTransport})
+	if err != nil {
+		t.Fatalf("ScanRules: %v", err)
+	}
+	assertValidFindings(t, rep)
+
+	for _, wantFile := range []string{
+		"rust/rdkafka_bad.rs",
+		"rust/nats_bad.rs",
+		"ts/kafkajs_bad.ts",
+		"py/confluent_bad.py",
+		"py/aiokafka_bad.py",
+	} {
+		if f := hasRuleFinding(rep, RuleKindTransport, RuleIDCommitWithoutCursorRewind, wantFile); f == nil {
+			t.Errorf("expected %s in %s; got findings: %+v", RuleIDCommitWithoutCursorRewind, wantFile, rep.Findings)
+		}
+	}
+
+	for _, cleanFile := range []string{
+		"rust/rdkafka_seek.rs",
+		"rust/rdkafka_pause_retry.rs",
+		"rust/nats_ok.rs",
+		"ts/kafkajs_seek.ts",
+		"ts/kafkajs_pause.ts",
+		"py/confluent_seek.py",
+		"py/aiokafka_pause.py",
+		"py/sqlalchemy_ok.py",
+	} {
+		if f := hasRuleFinding(rep, RuleKindTransport, RuleIDCommitWithoutCursorRewind, cleanFile); f != nil {
+			t.Errorf("expected NO %s in %s, got: %+v", RuleIDCommitWithoutCursorRewind, cleanFile, f)
+		}
+	}
+}
+
+func TestScanRulesAsyncEmitBeforeFallibleCall(t *testing.T) {
+	dir := t.TempDir()
+
+	// Go positive: Lago errgroup.Go + fire-and-forget go producer/nats/http before fallible calls.
+	writeFixtureFile(t, dir, "go_bad/processor.go", `package processor
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type Result interface {
+	Failure() bool
+}
+
+type Producer interface {
+	ProduceEnrichedEvent(context.Context, string)
+	Publish(context.Context, string) error
+}
+
+type RefreshSvc interface {
+	FlagSubscriptionRefresh(context.Context, string) Result
+}
+
+func processEvent(ctx context.Context, prod Producer, refresh RefreshSvc, ev string) Result {
+	g := errgroup.Group{}
+	defer g.Wait()
+
+	g.Go(func() error {
+		prod.ProduceEnrichedEvent(ctx, ev)
+		return nil
+	})
+
+	flagRes := refresh.FlagSubscriptionRefresh(ctx, ev)
+	if flagRes.Failure() {
+		return flagRes
+	}
+	return nil
+}
+
+func handleWebhook(ctx context.Context, db *sql.DB, natsProducer Producer, ev string) error {
+	go natsProducer.Publish(ctx, ev)
+	if _, err := db.ExecContext(ctx, "INSERT INTO events VALUES ($1)", ev); err != nil {
+		return err
+	}
+	return nil
+}
+
+func notifyHTTP(ctx context.Context, db *sql.DB, httpClient *http.Client, req *http.Request) error {
+	go httpClient.Do(req)
+	if _, err := db.ExecContext(ctx, "UPDATE orders SET notified = true"); err != nil {
+		return err
+	}
+	return nil
+}
+`)
+
+	// Go negative: emit after fallible calls, logging goroutine, mutually exclusive if/else, shutdown errgroup.
+	writeFixtureFile(t, dir, "go_ok/processor.go", `package processorok
+
+import (
+	"context"
+	"database/sql"
+	"log/slog"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type Producer interface {
+	ProduceEnrichedEvent(context.Context, string)
+}
+
+func safeAfterDB(ctx context.Context, db *sql.DB, prod Producer, ev string) error {
+	if _, err := db.ExecContext(ctx, "INSERT INTO events VALUES ($1)", ev); err != nil {
+		return err
+	}
+	go prod.ProduceEnrichedEvent(ctx, ev)
+	return nil
+}
+
+func safeLogGoroutine(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
+	go logger.Info("starting write")
+	if _, err := db.ExecContext(ctx, "INSERT INTO audit VALUES (1)"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func safeMutuallyExclusive(ctx context.Context, db *sql.DB, prod Producer, dryRun bool, ev string) error {
+	if dryRun {
+		go prod.ProduceEnrichedEvent(ctx, ev)
+	} else {
+		if _, err := db.ExecContext(ctx, "INSERT INTO events VALUES ($1)", ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func safeShutdown(done chan struct{}) {
+	g := errgroup.Group{}
+	g.Go(func() error {
+		<-done
+		return nil
+	})
+	_ = g.Wait()
+}
+`)
+
+	// Rust positive vs negative
+	writeFixtureFile(t, dir, "rust/bad_async_emit.rs", `pub async fn process_event(producer: Producer, pool: PgPool, ev: Event) -> Result<(), Error> {
+    tokio::spawn(async move {
+        let _ = producer.send(&ev).await;
+    });
+    sqlx::query("INSERT INTO events (id) VALUES ($1)")
+        .bind(&ev.id)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+`)
+	writeFixtureFile(t, dir, "rust/ok_async_emit.rs", `pub async fn process_event(producer: Producer, pool: PgPool, ev: Event) -> Result<(), Error> {
+    sqlx::query("INSERT INTO events (id) VALUES ($1)")
+        .bind(&ev.id)
+        .execute(&pool)
+        .await?;
+    tokio::spawn(async move {
+        let _ = producer.send(&ev).await;
+    });
+    Ok(())
+}
+`)
+
+	// TypeScript positive vs negative
+	writeFixtureFile(t, dir, "ts/bad_async_emit.ts", `export async function handleEvent(producer: any, redis: any, event: any) {
+  void producer.send({ topic: "events_enriched", messages: [{ value: event.id }] });
+  await redis.zadd("subscription_refresh", Date.now(), event.id);
+}
+`)
+	writeFixtureFile(t, dir, "ts/ok_async_emit.ts", `export async function handleEventAfter(producer: any, redis: any, event: any) {
+  await redis.zadd("subscription_refresh", Date.now(), event.id);
+  void producer.send({ topic: "events_enriched", messages: [{ value: event.id }] });
+}
+
+export async function handleEventAwaited(producer: any, db: any, event: any) {
+  await producer.send({ topic: "events_enriched", messages: [{ value: event.id }] });
+  await db.query("INSERT INTO events VALUES ($1)", [event.id]);
+}
+`)
+
+	rep, err := ScanRules(dir, []string{RuleKindTransport})
+	if err != nil {
+		t.Fatalf("ScanRules: %v", err)
+	}
+	assertValidFindings(t, rep)
+
+	for _, wantFile := range []string{
+		"go_bad/processor.go",
+		"rust/bad_async_emit.rs",
+		"ts/bad_async_emit.ts",
+	} {
+		f := hasRuleFinding(rep, RuleKindTransport, RuleIDAsyncEmitBeforeFallibleCall, wantFile)
+		if f == nil {
+			t.Errorf("expected %s in %s; got findings: %+v", RuleIDAsyncEmitBeforeFallibleCall, wantFile, rep.Findings)
+			continue
+		}
+		if f.Confidence != ConfidenceMedium {
+			t.Errorf("expected medium confidence for architectural ambiguity %s, got %q", wantFile, f.Confidence)
+		}
+		lowerSummary := strings.ToLower(f.Summary)
+		if !strings.Contains(lowerSummary, "architectural ambiguity") {
+			t.Errorf("expected architectural ambiguity framing in summary, got %q", f.Summary)
+		}
+		for _, tok := range []string{"sinks:", "at_least_once", "idempotent", "retry_scope: in_process", "causal_order"} {
+			if !strings.Contains(f.SuggestedRule, tok) {
+				t.Errorf("expected SuggestedRule to contain %q, got %q", tok, f.SuggestedRule)
+			}
+		}
+	}
+
+	// Verify all 3 Go positive functions in go_bad/processor.go were caught.
+	goBadCount := 0
+	for _, f := range rep.Findings {
+		if f.File == "go_bad/processor.go" && f.RuleID == RuleIDAsyncEmitBeforeFallibleCall {
+			goBadCount++
+		}
+	}
+	if goBadCount != 3 {
+		t.Errorf("expected 3 async_emit_before_fallible_call findings in go_bad/processor.go, got %d (%+v)", goBadCount, rep.Findings)
+	}
+
+	for _, cleanFile := range []string{
+		"go_ok/processor.go",
+		"rust/ok_async_emit.rs",
+		"ts/ok_async_emit.ts",
+	} {
+		if f := hasRuleFinding(rep, RuleKindTransport, RuleIDAsyncEmitBeforeFallibleCall, cleanFile); f != nil {
+			t.Errorf("expected NO %s in %s, got: %+v", RuleIDAsyncEmitBeforeFallibleCall, cleanFile, f)
+		}
+	}
+}
+
+func TestScanRulesWallClockExpiryConditionMultiLang(t *testing.T) {
+	dir := t.TempDir()
+
+	// Go: Lago pipeline/records.go payload TTL patterns vs bare telemetry time.Since(start).
+	writeFixtureFile(t, dir, "go/pipeline_records.go", `package pipeline
+
+import (
+	"log/slog"
+	"time"
+)
+
+type Event struct{ CreatedAt time.Time }
+func (e *Event) IngestedTime() time.Time { return e.CreatedAt }
+
+type Batch struct{ maxRetryAge time.Duration }
+type Result struct{ retryable bool }
+func (r Result) IsRetryable() bool { return r.retryable }
+type Metrics interface{ Observe(float64) }
+
+func (b *Batch) shouldRetry(res Result, event *Event) bool {
+	if res.IsRetryable() && time.Since(event.IngestedTime()) < b.maxRetryAge {
+		return true
+	}
+	return false
+}
+
+func isExpired(rec *Event, ttl time.Duration) bool {
+	if time.Since(rec.CreatedAt) > ttl {
+		return true
+	}
+	return false
+}
+
+func retryTwoLine(event *Event, maxAge time.Duration) bool {
+	age := time.Since(event.IngestedTime())
+	if age < maxAge {
+		return true
+	}
+	return false
+}
+
+func retryGeneric[E any, P interface {
+	*E
+	IngestedTime() time.Time
+}](event E) bool {
+	return time.Since(P(&event).IngestedTime()) < 12*time.Hour
+}
+
+func bareTelemetry(logger *slog.Logger, metrics Metrics, event *Event) {
+	start := time.Now()
+	elapsed := time.Since(start)
+	logger.Info("processed", slog.Duration("elapsed", elapsed))
+	metrics.Observe(time.Since(event.IngestedTime()).Seconds())
+	if time.Since(start) > time.Second {
+		logger.Warn("slow handler")
+	}
+}
+`)
+
+	// Rust: wall-clock payload expiry vs Instant::now() bare telemetry.
+	writeFixtureFile(t, dir, "rust/records.rs", `use std::time::{Duration, Instant, SystemTime};
+use chrono::Utc;
+
+pub fn should_retry(event: &Event, max_retry_age: Duration) -> bool {
+    if SystemTime::now().duration_since(event.ingested_at).unwrap_or_default() < max_retry_age {
+        return true;
+    }
+    if Utc::now() - event.created_at < chrono::Duration::hours(12) {
+        return true;
+    }
+    if event.ingested_at.elapsed().unwrap_or_default() > max_retry_age {
+        return false;
+    }
+    false
+}
+
+pub fn telemetry_only() {
+    let start = Instant::now();
+    let elapsed = start.elapsed();
+    tracing::info!(?elapsed, "done");
+}
+`)
+
+	// TypeScript: payload TTL vs bare elapsed telemetry.
+	writeFixtureFile(t, dir, "ts/records.ts", `export function shouldRetry(event: { ingestedAt: number }, maxRetryAgeMs: number): boolean {
+  if (Date.now() - event.ingestedAt < maxRetryAgeMs) {
+    return true;
+  }
+  return false;
+}
+
+export function telemetryOnly(logger: any) {
+  const start = Date.now();
+  const duration = Date.now() - start;
+  logger.info("done", { duration });
+}
+`)
+
+	// Python: payload TTL vs bare elapsed telemetry.
+	writeFixtureFile(t, dir, "py/records.py", `import time
+import logging
+from datetime import datetime, timedelta, timezone
+
+def should_retry(event, max_retry_age):
+    if time.time() - event.ingested_at < max_retry_age:
+        return True
+    if datetime.now(timezone.utc) - event.ingested_at < timedelta(hours=12):
+        return True
+    return False
+
+def telemetry_only():
+    start = time.time()
+    elapsed = time.time() - start
+    logging.info("took %.3fs", elapsed)
+`)
+
+	rep, err := ScanRules(dir, []string{RuleKindClock})
+	if err != nil {
+		t.Fatalf("ScanRules: %v", err)
+	}
+	assertValidFindings(t, rep)
+
+	for _, wantFile := range []string{
+		"go/pipeline_records.go",
+		"rust/records.rs",
+		"ts/records.ts",
+		"py/records.py",
+	} {
+		if f := hasRuleFinding(rep, RuleKindClock, RuleIDWallClockExpiryCondition, wantFile); f == nil {
+			t.Errorf("expected %s in %s; got findings: %+v", RuleIDWallClockExpiryCondition, wantFile, rep.Findings)
+		}
+	}
+
+	// Verify exact counts and that bare telemetry produced zero findings across all 4 languages.
+	goExpiryCount, rustExpiryCount, tsExpiryCount, pyExpiryCount := 0, 0, 0, 0
+	for _, f := range rep.Findings {
+		if f.File == "go/pipeline_records.go" {
+			if strings.Contains(f.Quote, "elapsed := time.Since(start)") ||
+				strings.Contains(f.Quote, "metrics.Observe") ||
+				strings.Contains(f.Quote, "time.Since(start) > time.Second") {
+				t.Errorf("bare telemetry in Go should NOT be flagged: %+v", f)
+			}
+			if f.RuleID == RuleIDWallClockExpiryCondition {
+				goExpiryCount++
+			}
+		}
+		if f.File == "rust/records.rs" {
+			if strings.Contains(f.Quote, "start.elapsed()") {
+				t.Errorf("bare telemetry in Rust should NOT be flagged: %+v", f)
+			}
+			if f.RuleID == RuleIDWallClockExpiryCondition {
+				rustExpiryCount++
+			}
+		}
+		if f.File == "ts/records.ts" {
+			if strings.Contains(f.Quote, "Date.now() - start") {
+				t.Errorf("bare telemetry in TS should NOT be flagged: %+v", f)
+			}
+			if f.RuleID == RuleIDWallClockExpiryCondition {
+				tsExpiryCount++
+			}
+		}
+		if f.File == "py/records.py" {
+			if strings.Contains(f.Quote, "time.time() - start") {
+				t.Errorf("bare telemetry in Python should NOT be flagged: %+v", f)
+			}
+			if f.RuleID == RuleIDWallClockExpiryCondition {
+				pyExpiryCount++
+			}
+		}
+	}
+	if goExpiryCount != 4 {
+		t.Errorf("expected 4 wall_clock_expiry_condition findings in go/pipeline_records.go, got %d (%+v)", goExpiryCount, rep.Findings)
+	}
+	if rustExpiryCount != 3 {
+		t.Errorf("expected 3 wall_clock_expiry_condition findings in rust/records.rs, got %d (%+v)", rustExpiryCount, rep.Findings)
+	}
+	if tsExpiryCount != 1 {
+		t.Errorf("expected 1 wall_clock_expiry_condition finding in ts/records.ts, got %d (%+v)", tsExpiryCount, rep.Findings)
+	}
+	if pyExpiryCount != 2 {
+		t.Errorf("expected 2 wall_clock_expiry_condition findings in py/records.py, got %d (%+v)", pyExpiryCount, rep.Findings)
+	}
+}

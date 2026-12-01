@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kavachlabs/kavach/contract"
+	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/internal/testrecorder"
 	"github.com/kavachlabs/kavach/journal"
 	"github.com/kavachlabs/kavach/replay"
@@ -382,5 +383,242 @@ func TestParseSteps(t *testing.T) {
 	}
 	if _, err := contract.ParseSteps("7-5"); err == nil {
 		t.Error("7-5: want an error")
+	}
+}
+
+type effectOrderHandler struct {
+	swap   bool
+	v2     bool
+	readOK bool
+}
+
+func (h *effectOrderHandler) Handle(env kavach.Env, in kavach.Input) error {
+	var cmd struct{ Op string }
+	if err := json.Unmarshal(in.Data, &cmd); err != nil {
+		return err
+	}
+	if cmd.Op == "PROCESS" {
+		if h.readOK {
+			_, _ = env.Query("pg:select", []byte(`{"sql":"select 1"}`))
+		}
+		ver := "v1"
+		if h.v2 {
+			ver = "v2"
+		}
+		if h.swap {
+			_, _ = env.Query("redis:zadd", []byte(`{"key":"refresh","member":"tx-1"}`))
+			env.Emit("kafka:events_enriched", []byte(`{"tx":"tx-1","ver":"`+ver+`"}`))
+		} else {
+			env.Emit("kafka:events_enriched", []byte(`{"tx":"tx-1","ver":"`+ver+`"}`))
+			_, _ = env.Query("redis:zadd", []byte(`{"key":"refresh","member":"tx-1"}`))
+		}
+		return nil
+	}
+	env.Emit("reply", []byte("OK"))
+	return nil
+}
+
+func TestCheckReorderedEffectsWarnStrictAndCausalOrder(t *testing.T) {
+	work := t.TempDir()
+	trafficPath := filepath.Join(work, "traffic.kavach")
+	recs := []journal.Record{
+		{Seq: 0, Type: journal.TypeEnvironment, Flags: journal.FlagCritical},
+		{Seq: 1, Type: journal.TypeInput, Source: "test", Data: []byte(`{"op":"PING"}`)},
+		{Seq: 2, Type: journal.TypeOutput, Sink: "reply", Data: []byte("OK")},
+		{Seq: 3, Type: journal.TypeInput, Source: "test", Data: []byte(`{"op":"PROCESS"}`)},
+		{Seq: 4, Type: journal.TypeGateway, Flags: journal.FlagCritical, Gateway: "pg:select", Request: []byte(`{"sql":"select 1"}`), Response: []byte(`{"ok":true}`)},
+		{Seq: 5, Type: journal.TypeOutput, Sink: "kafka:events_enriched", Data: []byte(`{"tx":"tx-1","ver":"v1"}`)},
+		{Seq: 6, Type: journal.TypeGateway, Flags: journal.FlagCritical, Gateway: "redis:zadd", Request: []byte(`{"key":"refresh","member":"tx-1"}`), Response: []byte(`1`)},
+	}
+	if err := journal.WriteFile(trafficPath, journal.Meta{
+		Service: "events", Compression: journal.CompressionNone, Start: journal.StartGenesis,
+	}, recs); err != nil {
+		t.Fatal(err)
+	}
+	spec := filepath.Join(work, "SPEC.md")
+	os.WriteFile(spec, []byte("Emit enriched v2 before flagging refresh.\n"), 0o644)
+	d, err := contract.Init(filepath.Join(work, "contract"), contract.InitOptions{
+		Spec: spec, Traffic: trafficPath, FeatureMatch: []string{`$.op=="PROCESS"`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Approve(false, time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	mkBuild := func(swap, v2 bool) contract.ReplayFunc {
+		return func(j *journal.Journal, opts replay.Options) (*replay.Result, error) {
+			return replay.RunWith(j, func() kavach.Handler {
+				return &effectOrderHandler{swap: swap, v2: v2, readOK: true}
+			}, opts)
+		}
+	}
+
+	// 1. Default mode: warns with ReorderedEffects & Warnings, still passes.
+	r, err := d.Check(contract.CheckOptions{
+		Old:        mkBuild(false, false),
+		New:        mkBuild(true, true),
+		NoVariants: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Passed || r.Verdict != "pass" {
+		t.Fatalf("default mode should warn and pass, got verdict=%q detail=%q", r.Verdict, r.Detail)
+	}
+	if len(r.ReorderedEffects) != 1 || len(r.ReorderedEffects[0].SwappedPairs) != 1 {
+		t.Fatalf("expected 1 reordered effect with 1 swapped pair, got %+v", r.ReorderedEffects)
+	}
+	sp := r.ReorderedEffects[0].SwappedPairs[0]
+	if sp.Before != "kafka:events_enriched" || sp.After != "redis:zadd" {
+		t.Fatalf("unexpected swapped pair: %+v", sp)
+	}
+	foundWarn := false
+	for _, w := range r.Warnings {
+		if w.Code == replay.WarningReorderedEffects {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected %s warning in %+v", replay.WarningReorderedEffects, r.Warnings)
+	}
+
+	// 2. Old == nil (reconstructs baseline effects from recorded traffic) + StrictEffectOrder -> fails with reordered_effects@3.
+	rStrict, err := d.Check(contract.CheckOptions{
+		New:               mkBuild(true, true),
+		NoVariants:        true,
+		StrictEffectOrder: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rStrict.Passed || rStrict.Verdict != "reordered_effects@3" {
+		t.Fatalf("strict mode: got verdict=%q passed=%v detail=%q, want reordered_effects@3", rStrict.Verdict, rStrict.Passed, rStrict.Detail)
+	}
+
+	// 3. Matching causal_order invariant -> fails with invariant_violated(enriched_before_refresh)@3 even without StrictEffectOrder.
+	rCausal, err := d.Check(contract.CheckOptions{
+		Old:        mkBuild(false, false),
+		New:        mkBuild(true, true),
+		NoVariants: true,
+		Invariants: []kconfig.InvariantRule{{
+			Name:   "enriched_before_refresh",
+			Kind:   kconfig.KindCausalOrder,
+			Before: "kafka:events_enriched",
+			After:  []string{"redis:zadd"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rCausal.Passed || rCausal.Verdict != "invariant_violated(enriched_before_refresh)@3" {
+		t.Fatalf("causal_order mode: got verdict=%q passed=%v detail=%q", rCausal.Verdict, rCausal.Passed, rCausal.Detail)
+	}
+}
+
+type ttlRotHandler struct {
+	wallNow func() time.Time
+	v2      bool
+}
+
+func (h *ttlRotHandler) Handle(env kavach.Env, in kavach.Input) error {
+	var payload struct {
+		Op         string `json:"op"`
+		IngestedAt string `json:"ingested_at"`
+	}
+	if err := json.Unmarshal(in.Data, &payload); err != nil {
+		return err
+	}
+	ts, err := time.Parse(time.RFC3339, payload.IngestedAt)
+	if err != nil {
+		return err
+	}
+	if h.wallNow().Sub(ts) > 12*time.Hour {
+		env.Emit("kafka:events_dead_letter", []byte(`{"failed_at":"`+h.wallNow().UTC().Format(time.RFC3339)+`"}`))
+		return nil
+	}
+	ver := "v1"
+	if h.v2 {
+		ver = "v2"
+	}
+	env.Emit("kafka:events_enriched", []byte(`{"ver":"`+ver+`"}`))
+	return nil
+}
+
+func TestCheckClockRotWarningAndRebaseTimestamps(t *testing.T) {
+	work := t.TempDir()
+	recordedAt := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	replayNow := recordedAt.Add(6 * 24 * time.Hour)
+
+	trafficPath := filepath.Join(work, "traffic.kavach")
+	recs := []journal.Record{
+		{Seq: 0, Type: journal.TypeEnvironment, Flags: journal.FlagCritical},
+		{Seq: 1, Type: journal.TypeInput, Source: "kafka:events", Data: []byte(`{"op":"EVENT","ingested_at":"2026-11-24T12:00:00Z"}`)},
+		{Seq: 2, Type: journal.TypeOutput, Sink: "kafka:events_enriched", Data: []byte(`{"ver":"v1"}`)},
+	}
+	if err := journal.WriteFile(trafficPath, journal.Meta{
+		Service: "events", Compression: journal.CompressionNone, Start: journal.StartGenesis,
+		RecordedAt: recordedAt.Format(time.RFC3339),
+	}, recs); err != nil {
+		t.Fatal(err)
+	}
+	spec := filepath.Join(work, "SPEC.md")
+	os.WriteFile(spec, []byte("Emit enriched v2.\n"), 0o644)
+	d, err := contract.Init(filepath.Join(work, "contract"), contract.InitOptions{
+		Spec: spec, Traffic: trafficPath, FeatureMatch: []string{`$.op=="EVENT"`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Approve(false, recordedAt); err != nil {
+		t.Fatal(err)
+	}
+
+	newBuild := func(j *journal.Journal, opts replay.Options) (*replay.Result, error) {
+		return replay.RunWith(j, func() kavach.Handler {
+			return &ttlRotHandler{wallNow: func() time.Time { return replayNow }, v2: true}
+		}, opts)
+	}
+
+	// Without RebaseTimestamps: aged capsule routes to DLQ and surfaces clock_rot_warning.
+	rAged, err := d.Check(contract.CheckOptions{
+		New:        newBuild,
+		NoVariants: true,
+		Now:        replayNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasClockRot := false
+	for _, w := range rAged.Warnings {
+		if w.Code == replay.WarningClockRot {
+			hasClockRot = true
+		}
+	}
+	if !hasClockRot {
+		t.Fatalf("expected %s warning without RebaseTimestamps, got warnings=%+v", replay.WarningClockRot, rAged.Warnings)
+	}
+
+	// With RebaseTimestamps: payload ingested_at shifts forward, no DLQ rot, no clock_rot_warning, passes cleanly.
+	rRebased, err := d.Check(contract.CheckOptions{
+		New:              newBuild,
+		NoVariants:       true,
+		Now:              replayNow,
+		RebaseTimestamps: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rRebased.Passed || rRebased.Verdict != "pass" {
+		t.Fatalf("rebased check: got verdict=%q detail=%q", rRebased.Verdict, rRebased.Detail)
+	}
+	for _, w := range rRebased.Warnings {
+		if w.Code == replay.WarningClockRot {
+			t.Fatalf("unexpected clock_rot_warning after RebaseTimestamps: %+v", w)
+		}
+	}
+	if len(rRebased.Changed) != 1 || len(rRebased.Changed[0].Replay) != 1 || rRebased.Changed[0].Replay[0].Sink != "kafka:events_enriched" {
+		t.Fatalf("expected kafka:events_enriched v2 output after rebase, got changed=%+v", rRebased.Changed)
 	}
 }

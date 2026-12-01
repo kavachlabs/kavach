@@ -277,10 +277,29 @@ func (n *yamlNode) addField(k string, v *yamlNode) {
 
 // splitKeyValue splits "key: value" or "key:" into (key, value, true).
 // A colon only separates key from value if it is at the end of the line or
-// followed by whitespace, so values like "kafka:events" remain intact.
+// followed by whitespace (or immediately follows a quoted key), so keys and
+// values containing internal colons like "kafka:events_enriched" remain intact.
 func splitKeyValue(s string) (key, val string, ok bool) {
-	if len(s) == 0 {
+	if len(s) == 0 || s[0] == '{' || s[0] == '[' {
 		return "", "", false
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		end := scanQuotedEnd(s)
+		if end < 0 {
+			return "", "", false
+		}
+		j := end + 1
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j >= len(s) || s[j] != ':' {
+			return "", "", false
+		}
+		k, _, err := parseScalar(s[:end+1])
+		if err != nil {
+			return "", "", false
+		}
+		return k, strings.TrimSpace(s[j+1:]), true
 	}
 	inSingle := false
 	inDouble := false
@@ -331,6 +350,44 @@ func splitKeyValue(s string) (key, val string, ok bool) {
 	return "", "", false
 }
 
+// scanQuotedEnd returns the index of the closing quote matching s[0] ('"' or
+// '\”), or -1 if unterminated.
+func scanQuotedEnd(s string) int {
+	if len(s) < 2 {
+		return -1
+	}
+	if s[0] == '"' {
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if s[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if s[i] == '"' {
+				return i
+			}
+		}
+		return -1
+	}
+	if s[0] == '\'' {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				return i
+			}
+		}
+		return -1
+	}
+	return -1
+}
+
 func parseInlineValue(s string, lineNum int) (*yamlNode, error) {
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "[") {
@@ -354,6 +411,37 @@ func parseInlineValue(s string, lineNum int) (*yamlNode, error) {
 			seq.items = append(seq.items, item)
 		}
 		return seq, nil
+	}
+	if strings.HasPrefix(s, "{") {
+		if !strings.HasSuffix(s, "}") {
+			return nil, fmt.Errorf("line %d: unterminated flow mapping %q", lineNum, s)
+		}
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		m := &yamlNode{kind: yamlMap, line: lineNum, fields: map[string]*yamlNode{}}
+		if inner == "" {
+			return m, nil
+		}
+		parts, err := splitFlowItems(inner, lineNum)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range parts {
+			k, v, ok := splitKeyValue(p)
+			if !ok {
+				return nil, fmt.Errorf("line %d: expected key: value in flow mapping, got %q", lineNum, p)
+			}
+			var valNode *yamlNode
+			if v == "" {
+				valNode = &yamlNode{kind: yamlScalar, line: lineNum}
+			} else {
+				valNode, err = parseInlineValue(v, lineNum)
+				if err != nil {
+					return nil, err
+				}
+			}
+			m.addField(k, valNode)
+		}
+		return m, nil
 	}
 	val, quoted, err := parseScalar(s)
 	if err != nil {
@@ -410,7 +498,7 @@ func splitFlowItems(s string, lineNum int) ([]string, error) {
 		case ']', '}':
 			depth--
 			if depth < 0 {
-				return nil, fmt.Errorf("line %d: unexpected %q in flow sequence", lineNum, c)
+				return nil, fmt.Errorf("line %d: unexpected %q in flow collection", lineNum, c)
 			}
 			cur.WriteByte(c)
 		case ',':
@@ -425,7 +513,7 @@ func splitFlowItems(s string, lineNum int) ([]string, error) {
 		}
 	}
 	if inSingle || inDouble || depth != 0 {
-		return nil, fmt.Errorf("line %d: unterminated string or bracket in flow sequence", lineNum)
+		return nil, fmt.Errorf("line %d: unterminated string or bracket in flow collection", lineNum)
 	}
 	tail := strings.TrimSpace(cur.String())
 	if tail != "" {
@@ -507,6 +595,48 @@ func (n *yamlNode) asInt() (int, error) {
 		return 0, fmt.Errorf("line %d: invalid integer %q", n.line, n.scalar)
 	}
 	return v, nil
+}
+
+func (n *yamlNode) asInt64() (int64, error) {
+	if n == nil || n.isNull() {
+		return 0, nil
+	}
+	if n.kind != yamlScalar {
+		return 0, fmt.Errorf("line %d: expected integer", n.line)
+	}
+	v, err := strconv.ParseInt(n.scalar, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("line %d: invalid integer %q", n.line, n.scalar)
+	}
+	return v, nil
+}
+
+func (n *yamlNode) asBool() (bool, error) {
+	if n == nil || n.isNull() {
+		return false, nil
+	}
+	if n.kind != yamlScalar {
+		return false, fmt.Errorf("line %d: expected boolean", n.line)
+	}
+	switch strings.ToLower(strings.TrimSpace(n.scalar)) {
+	case "true", "yes", "on", "1":
+		return true, nil
+	case "false", "no", "off", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("line %d: invalid boolean %q", n.line, n.scalar)
+	}
+}
+
+func (n *yamlNode) asBoolPtr() (*bool, error) {
+	if n == nil || n.isNull() {
+		return nil, nil
+	}
+	v, err := n.asBool()
+	if err != nil {
+		return nil, err
+	}
+	return BoolPtr(v), nil
 }
 
 func (n *yamlNode) asFloat64() (float64, error) {

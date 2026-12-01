@@ -1,8 +1,11 @@
 package replay
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -33,18 +36,19 @@ type ShrinkOptions struct {
 
 // ShrinkResult summarizes a deterministic ddmin shrink run.
 type ShrinkResult struct {
-	Shrunk          *journal.Journal `json:"-"`
-	Result          *Result          `json:"result"`
-	Failure         string           `json:"failure"`
-	OriginalSteps   int              `json:"original_steps"`
-	ShrunkSteps     int              `json:"shrunk_steps"`
-	OriginalRecords int              `json:"original_records"`
-	ShrunkRecords   int              `json:"shrunk_records"`
-	Evaluations     int              `json:"evaluations"`
-	MinimizedSteps  bool             `json:"minimized_steps"`
-	MinimizedFaults bool             `json:"minimized_faults"`
-	MinimizedClocks bool             `json:"minimized_clocks"`
-	MinimizedFields bool             `json:"minimized_fields"`
+	Shrunk                *journal.Journal `json:"-"`
+	Result                *Result          `json:"result"`
+	Failure               string           `json:"failure"`
+	OriginalSteps         int              `json:"original_steps"`
+	ShrunkSteps           int              `json:"shrunk_steps"`
+	OriginalRecords       int              `json:"original_records"`
+	ShrunkRecords         int              `json:"shrunk_records"`
+	Evaluations           int              `json:"evaluations"`
+	MinimizedSteps        bool             `json:"minimized_steps"`
+	MinimizedBatchRecords bool             `json:"minimized_batch_records,omitempty"`
+	MinimizedFaults       bool             `json:"minimized_faults"`
+	MinimizedClocks       bool             `json:"minimized_clocks"`
+	MinimizedFields       bool             `json:"minimized_fields"`
 }
 
 type shrinkStep struct {
@@ -106,7 +110,7 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 	if initRes == nil {
 		return nil, errors.New("kavach: initial replay returned nil result")
 	}
-	applyDeclarativeInvariants(initRes, declRules, initBaseline)
+	applyDeclarativeInvariantsWithJournal(initRes, declRules, initBaseline, j)
 	if initRes.Passed() {
 		return nil, fmt.Errorf("kavach: journal does not fail on replay (%s)", initRes)
 	}
@@ -243,7 +247,7 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 		if res == nil {
 			return false, nil, nil, errors.New("kavach: replay returned nil result during shrinking")
 		}
-		applyDeclarativeInvariants(res, declRules, baselineFor(cand))
+		applyDeclarativeInvariantsWithJournal(res, declRules, baselineFor(cand), cj)
 		ok := matches(res)
 		cache[key] = cachedEval{matched: ok, res: res, journal: cj}
 		return ok, cj, res, nil
@@ -358,6 +362,50 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 			current = prefix
 			bestJ = cj
 			bestRes = res
+		}
+	}
+
+	// Phase 1b: Minimize unrelated records inside kafka-batch:<topic> JSON
+	// arrays using ddmin while updating Position to "<part>:<first>-<last>".
+	minimizedBatchRecords := false
+	if !budgetExhausted {
+		for si := range current {
+			if budgetExhausted {
+				break
+			}
+			if !strings.HasPrefix(current[si].v.input.Source, kafkaBatchSourcePrefix) {
+				continue
+			}
+			elems, ok := parseBatchRawElements(current[si].v.input.Data)
+			if !ok || len(elems) <= 1 {
+				continue
+			}
+			part := parseKafkaPartitionFromPos(current[si].v.input.Position, batchRecordsFromRaw(elems))
+			_, changed, err := ddminSlice(elems, func(sub []batchRawElem) (bool, error) {
+				if budgetExhausted || len(sub) == 0 {
+					return false, nil
+				}
+				cand := cloneShrinkSteps(current)
+				cand[si].v.input.Data = encodeBatchRawElements(sub)
+				cand[si].v.input.Position = formatBatchRawPosition(part, sub)
+				matched, cj, res, err := testCand(cand, "shrunk")
+				if err != nil {
+					return false, err
+				}
+				if matched {
+					current = cand
+					bestJ = cj
+					bestRes = res
+					return true, nil
+				}
+				return false, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				minimizedBatchRecords = true
+			}
 		}
 	}
 
@@ -498,6 +546,56 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 			if budgetExhausted {
 				break
 			}
+			if strings.HasPrefix(current[si].v.input.Source, kafkaBatchSourcePrefix) {
+				var recs []kafkaBatchRecord
+				if json.Unmarshal(current[si].v.input.Data, &recs) == nil && len(recs) > 0 {
+					for ri := range recs {
+						if budgetExhausted || recs[ri].ValueB64 == "" {
+							continue
+						}
+						rawVal, err := base64.StdEncoding.DecodeString(recs[ri].ValueB64)
+						if err != nil {
+							continue
+						}
+						root, ok := parseJSONNode(rawVal)
+						if !ok || root.kind != nodeObject || len(root.fields) == 0 {
+							continue
+						}
+						shrunkNode, changed, err := shrinkJSONNode(root, func(candNode *jsonNode) (bool, error) {
+							if budgetExhausted {
+								return false, nil
+							}
+							cand := cloneShrinkSteps(current)
+							candRecs := cloneKafkaBatchRecords(recs)
+							candRecs[ri].ValueB64 = base64.StdEncoding.EncodeToString(candNode.encode())
+							enc, mErr := json.Marshal(candRecs)
+							if mErr != nil {
+								return false, nil
+							}
+							cand[si].v.input.Data = enc
+							matched, cj, res, err := testCand(cand, "shrunk")
+							if err != nil {
+								return false, err
+							}
+							if matched {
+								current = cand
+								recs = candRecs
+								bestJ = cj
+								bestRes = res
+								return true, nil
+							}
+							return false, nil
+						})
+						if err != nil {
+							return nil, err
+						}
+						if changed && shrunkNode != nil {
+							minimizedFields = true
+						}
+					}
+				}
+				continue
+			}
 			root, ok := parseJSONNode(current[si].v.input.Data)
 			if !ok || root.kind != nodeObject || len(root.fields) == 0 {
 				continue
@@ -551,19 +649,94 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 	}
 
 	return &ShrinkResult{
-		Shrunk:          bestJ,
-		Result:          bestRes,
-		Failure:         targetFailure,
-		OriginalSteps:   len(origSteps),
-		ShrunkSteps:     len(current),
-		OriginalRecords: len(j.Records),
-		ShrunkRecords:   len(bestJ.Records),
-		Evaluations:     evalCount,
-		MinimizedSteps:  len(current) < len(origSteps),
-		MinimizedFaults: minimizedFaults,
-		MinimizedClocks: minimizedClocks,
-		MinimizedFields: minimizedFields,
+		Shrunk:                bestJ,
+		Result:                bestRes,
+		Failure:               targetFailure,
+		OriginalSteps:         len(origSteps),
+		ShrunkSteps:           len(current),
+		OriginalRecords:       len(j.Records),
+		ShrunkRecords:         len(bestJ.Records),
+		Evaluations:           evalCount,
+		MinimizedSteps:        len(current) < len(origSteps),
+		MinimizedBatchRecords: minimizedBatchRecords,
+		MinimizedFaults:       minimizedFaults,
+		MinimizedClocks:       minimizedClocks,
+		MinimizedFields:       minimizedFields,
 	}, nil
+}
+
+type batchRawElem struct {
+	raw    json.RawMessage
+	offset int64
+	part   *int32
+}
+
+func parseBatchRawElements(data []byte) ([]batchRawElem, bool) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var raws []json.RawMessage
+	if err := json.Unmarshal(trimmed, &raws); err != nil || len(raws) == 0 {
+		return nil, false
+	}
+	elems := make([]batchRawElem, len(raws))
+	for i, r := range raws {
+		var meta struct {
+			Offset    int64  `json:"offset"`
+			Partition *int32 `json:"partition,omitempty"`
+		}
+		if err := json.Unmarshal(r, &meta); err != nil {
+			return nil, false
+		}
+		elems[i] = batchRawElem{
+			raw:    append(json.RawMessage(nil), bytes.TrimSpace(r)...),
+			offset: meta.Offset,
+			part:   meta.Partition,
+		}
+	}
+	return elems, true
+}
+
+func batchRecordsFromRaw(elems []batchRawElem) []kafkaBatchRecord {
+	out := make([]kafkaBatchRecord, len(elems))
+	for i, e := range elems {
+		out[i] = kafkaBatchRecord{Offset: e.offset, Partition: e.part}
+	}
+	return out
+}
+
+func encodeBatchRawElements(elems []batchRawElem) []byte {
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	for i, e := range elems {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(e.raw)
+	}
+	buf.WriteByte(']')
+	return buf.Bytes()
+}
+
+func formatBatchRawPosition(defaultPart int32, elems []batchRawElem) string {
+	if len(elems) == 0 {
+		return fmt.Sprintf("%d:0-0", defaultPart)
+	}
+	part := defaultPart
+	if elems[0].part != nil {
+		part = *elems[0].part
+	}
+	firstOff, lastOff := elems[0].offset, elems[0].offset
+	for _, e := range elems[1:] {
+		if e.offset < firstOff {
+			firstOff = e.offset
+		}
+		if e.offset > lastOff {
+			lastOff = e.offset
+		}
+	}
+	return fmt.Sprintf("%d:%d-%d", part, firstOff, lastOff)
 }
 
 // shrinkJSONNode runs ddmin over object fields and array elements of n.

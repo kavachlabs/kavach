@@ -194,9 +194,12 @@ var mcpTools = []map[string]any{
 			"Use it to reproduce an incident with the current build before changing code: expect still_failing@N, where N is the seq of the failing input. " +
 			"Verdicts: still_failing@N, invariant_violated(X)@N, diverged@N, nondeterministic@N, fixed, ok.",
 		"inputSchema": obj(map[string]any{
-			"fixture":       str("path to the .kavach fixture"),
-			"bin":           str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
-			"include_steps": map[string]any{"type": "boolean", "description": "also return every step's outputs"},
+			"fixture":           str("path to the .kavach fixture"),
+			"bin":               str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
+			"invariants":        str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
+			"rebase_timestamps": map[string]any{"type": "boolean", "description": "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying the fixture"},
+			"repeat":            map[string]any{"type": "integer", "minimum": 1, "description": "replay N times against fresh hosts to detect non-deterministic intra-step effect ordering"},
+			"include_steps":     map[string]any{"type": "boolean", "description": "also return every step's outputs and effect timeline"},
 		}, "fixture"),
 		"annotations": map[string]any{"readOnlyHint": true},
 	},
@@ -228,14 +231,23 @@ var mcpTools = []map[string]any{
 			"regressed(K)@N: the fix changed the outputs for a variant of an earlier input that resembles the failing one and that the old build handled without failing; regressions.checks[].file is the saved variant, to replay on both builds with include_steps and compare the outputs. " +
 			"unverified: too few variants reproduce the incident to check the fix. Any other verdict is the new binary's replay of the fixture itself.",
 		"inputSchema": obj(map[string]any{
-			"fixture": str("path to the .kavach fixture"),
-			"old":     str("host command for the code that failed"),
-			"new":     str("host command for the candidate fix"),
+			"fixture":    str("path to the .kavach fixture"),
+			"old":        str("host command for the code that failed"),
+			"new":        str("host command for the candidate fix"),
+			"invariants": str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
 			"variants": map[string]any{"type": "integer", "minimum": 0,
 				"description": fmt.Sprintf("variants that must reproduce the incident and pass; default %d, 0 checks only the fixture", replay.DefaultMinVariants)},
 			"regressions": map[string]any{"type": "integer", "minimum": 0,
 				"description": fmt.Sprintf("regression variants of earlier inputs that resemble the failing one; default %d, 0 skips them", replay.DefaultRegressions)},
-			"keep": str("directory to save failing variants in; defaults to a new temporary directory"),
+			"without": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "mutation kinds to omit (gateway_fault, batch_commit_advance, clock, field, pair, move, drop, duplicate)",
+			},
+			"strict_effect_order": map[string]any{"type": "boolean", "description": "fail with reordered_effects@N whenever new swaps two mutating effects relative to old"},
+			"rebase_timestamps":   map[string]any{"type": "boolean", "description": "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying the fixture"},
+			"repeat":              map[string]any{"type": "integer", "minimum": 1, "description": "replay the recorded fixture N times per build to detect non-deterministic effect ordering"},
+			"keep":                str("directory to save failing variants in; defaults to a new temporary directory"),
 		}, "fixture", "old", "new"),
 	},
 	{
@@ -253,10 +265,13 @@ var mcpTools = []map[string]any{
 		"description": "Replay the contract's traffic on a build. Steps outside the feature must produce the recorded outputs (else regression@N); feature steps should change (else unreached@N), and every change is listed with the old and new outputs to read against the spec; invariants must hold on the traffic and on variants of the feature steps (else invariant_violated(X)@N or variant_failed(K)@N, saved for kavach_replay). " +
 			"Other verdicts: still_failing@N, nondeterministic@N, missing_invariant(X), baseline_mismatch(V), unapproved, stale_lock. Only \"pass\" passes. streak is how many checks in a row had the same outcome; at 3, stop and report.",
 		"inputSchema": obj(map[string]any{
-			"dir":         str("contract directory; defaults to ./contract"),
-			"old":         str("host command for the base build; optional, checks that the traffic matches it"),
-			"new":         str("host command for the build under test"),
-			"no_variants": map[string]any{"type": "boolean", "description": "skip variants of the feature steps"},
+			"dir":                 str("contract directory; defaults to ./contract"),
+			"old":                 str("host command for the base build; optional, checks that the traffic matches it"),
+			"new":                 str("host command for the build under test"),
+			"no_variants":         map[string]any{"type": "boolean", "description": "skip variants of the feature steps"},
+			"strict_effect_order": map[string]any{"type": "boolean", "description": "fail with reordered_effects@N whenever new swaps two mutating effects relative to the baseline"},
+			"rebase_timestamps":   map[string]any{"type": "boolean", "description": "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying traffic.kavach"},
+			"invariants":          str("path to declarative .kavach/invariants.yaml (optional; \"none\" disables)"),
 		}, "new"),
 	},
 	{
@@ -310,12 +325,13 @@ var mcpTools = []map[string]any{
 			"without": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "mutation kinds to omit (gateway_fault, clock, field, pair, move, drop, duplicate)",
+				"description": "mutation kinds to omit (gateway_fault, batch_commit_advance, clock, field, pair, move, drop, duplicate)",
 			},
-			"known_findings": str("path to .kavach/known-findings.yaml (auto-detected if omitted; \"none\" disables)"),
-			"out":            str("directory to save shrunk finding .kavach files"),
-			"no_shrink":      map[string]any{"type": "boolean", "description": "skip automatic ddmin shrinking"},
-			"shrink_fields":  map[string]any{"type": "boolean", "description": "also minimize JSON payload fields during shrinking"},
+			"rebase_timestamps": map[string]any{"type": "boolean", "description": "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) before exploring"},
+			"known_findings":    str("path to .kavach/known-findings.yaml (auto-detected if omitted; \"none\" disables)"),
+			"out":               str("directory to save shrunk finding .kavach files"),
+			"no_shrink":         map[string]any{"type": "boolean", "description": "skip automatic ddmin shrinking"},
+			"shrink_fields":     map[string]any{"type": "boolean", "description": "also minimize JSON payload fields during shrinking"},
 		}, "fixtures"),
 	},
 	{
@@ -390,9 +406,12 @@ func mcpListIncidents(raw json.RawMessage) (map[string]any, error) {
 
 func mcpReplay(raw json.RawMessage) (map[string]any, error) {
 	var a struct {
-		Fixture      string `json:"fixture"`
-		Bin          string `json:"bin"`
-		IncludeSteps bool   `json:"include_steps"`
+		Fixture          string `json:"fixture"`
+		Bin              string `json:"bin"`
+		Invariants       string `json:"invariants"`
+		RebaseTimestamps bool   `json:"rebase_timestamps"`
+		Repeat           *int   `json:"repeat"`
+		IncludeSteps     bool   `json:"include_steps"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -403,7 +422,19 @@ func mcpReplay(raw json.RawMessage) (map[string]any, error) {
 	if a.Bin == "" {
 		a.Bin = os.Getenv("KAVACH_BIN")
 	}
-	res, wall, err := replayWith(a.Bin, a.Fixture)
+	repeat := 1
+	if a.Repeat != nil {
+		if *a.Repeat < 1 {
+			return nil, errors.New("repeat must be >= 1")
+		}
+		repeat = *a.Repeat
+	}
+	opts := replay.Options{
+		InvariantsPath:   resolveInvariantsPath(a.Invariants, a.Fixture),
+		RebaseTimestamps: a.RebaseTimestamps,
+		Repeat:           repeat,
+	}
+	res, wall, err := replayWithOpts(a.Bin, a.Fixture, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -506,6 +537,15 @@ func replayReport(fixture string, res *replay.Result, wall time.Duration, includ
 	if len(res.EnvChanges) > 0 {
 		out["environment_changes"] = res.EnvChanges
 	}
+	if len(res.Warnings) > 0 {
+		out["warnings"] = res.Warnings
+	}
+	if res.EffectOrderVolatile {
+		out["effect_order_volatile"] = true
+	}
+	if len(res.InvariantStats) > 0 {
+		out["invariant_stats"] = res.InvariantStats
+	}
 	if includeSteps {
 		out["steps"] = res.Steps
 	}
@@ -514,12 +554,17 @@ func replayReport(fixture string, res *replay.Result, wall time.Duration, includ
 
 func mcpDiff(raw json.RawMessage) (map[string]any, error) {
 	var a struct {
-		Fixture     string `json:"fixture"`
-		Old         string `json:"old"`
-		New         string `json:"new"`
-		Variants    *int   `json:"variants"`
-		Regressions *int   `json:"regressions"`
-		Keep        string `json:"keep"`
+		Fixture           string   `json:"fixture"`
+		Old               string   `json:"old"`
+		New               string   `json:"new"`
+		Invariants        string   `json:"invariants"`
+		Variants          *int     `json:"variants"`
+		Regressions       *int     `json:"regressions"`
+		Without           []string `json:"without"`
+		StrictEffectOrder bool     `json:"strict_effect_order"`
+		RebaseTimestamps  bool     `json:"rebase_timestamps"`
+		Repeat            *int     `json:"repeat"`
+		Keep              string   `json:"keep"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -541,7 +586,19 @@ func mcpDiff(raw json.RawMessage) (map[string]any, error) {
 		}
 		regs = *a.Regressions
 	}
-	o, err := verifyFix(a.Fixture, a.Old, a.New, min, regs, a.Keep)
+	repeat := 1
+	if a.Repeat != nil {
+		if *a.Repeat < 1 {
+			return nil, errors.New("repeat must be >= 1")
+		}
+		repeat = *a.Repeat
+	}
+	invPath := resolveInvariantsPath(a.Invariants, a.Fixture)
+	o, err := verifyFixWithFullOptions(a.Fixture, a.Old, a.New, invPath, min, regs, splitCommaFlags(a.Without), diffRunOptions{
+		StrictEffectOrder: a.StrictEffectOrder,
+		RebaseTimestamps:  a.RebaseTimestamps,
+		Repeat:            repeat,
+	}, a.Keep)
 	if err != nil {
 		return nil, err
 	}
@@ -569,10 +626,13 @@ func mcpContractShow(raw json.RawMessage) (map[string]any, error) {
 
 func mcpContractCheck(raw json.RawMessage) (map[string]any, error) {
 	var a struct {
-		Dir        string `json:"dir"`
-		Old        string `json:"old"`
-		New        string `json:"new"`
-		NoVariants bool   `json:"no_variants"`
+		Dir               string `json:"dir"`
+		Old               string `json:"old"`
+		New               string `json:"new"`
+		NoVariants        bool   `json:"no_variants"`
+		StrictEffectOrder bool   `json:"strict_effect_order"`
+		RebaseTimestamps  bool   `json:"rebase_timestamps"`
+		Invariants        string `json:"invariants"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -583,7 +643,11 @@ func mcpContractCheck(raw json.RawMessage) (map[string]any, error) {
 	if a.Dir == "" {
 		a.Dir = contract.DefaultDir
 	}
-	r, wall, err := checkContract(a.Dir, a.Old, a.New, a.NoVariants, "")
+	r, wall, err := checkContractWithOptions(a.Dir, a.Old, a.New, a.NoVariants, "", contractCheckExtra{
+		StrictEffectOrder: a.StrictEffectOrder,
+		RebaseTimestamps:  a.RebaseTimestamps,
+		InvariantsPath:    a.Invariants,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -798,16 +862,17 @@ func mapSummary(m *kmap.Model, specPath, outPath string, htmlBytes int) map[stri
 
 func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 	var a struct {
-		Fixtures      []string `json:"fixtures"`
-		Bin           string   `json:"bin"`
-		Invariants    string   `json:"invariants"`
-		Budget        *int     `json:"budget"`
-		Seed          *int64   `json:"seed"`
-		Without       []string `json:"without"`
-		KnownFindings string   `json:"known_findings"`
-		Out           string   `json:"out"`
-		NoShrink      bool     `json:"no_shrink"`
-		ShrinkFields  bool     `json:"shrink_fields"`
+		Fixtures         []string `json:"fixtures"`
+		Bin              string   `json:"bin"`
+		Invariants       string   `json:"invariants"`
+		Budget           *int     `json:"budget"`
+		Seed             *int64   `json:"seed"`
+		Without          []string `json:"without"`
+		RebaseTimestamps bool     `json:"rebase_timestamps"`
+		KnownFindings    string   `json:"known_findings"`
+		Out              string   `json:"out"`
+		NoShrink         bool     `json:"no_shrink"`
+		ShrinkFields     bool     `json:"shrink_fields"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -848,6 +913,7 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 		Budget:            budget,
 		Seed:              seed,
 		ExcludeKinds:      splitCommaFlags(a.Without),
+		RebaseTimestamps:  a.RebaseTimestamps,
 		OutDir:            a.Out,
 		NoShrink:          a.NoShrink,
 		ShrinkFields:      a.ShrinkFields,
@@ -885,20 +951,21 @@ func mcpShrink(raw json.RawMessage) (map[string]any, error) {
 		return nil, err
 	}
 	return map[string]any{
-		"fixture":          a.Fixture,
-		"out_file":         a.Out,
-		"failure":          sr.Failure,
-		"verdict":          sr.Result.String(),
-		"original_steps":   sr.OriginalSteps,
-		"shrunk_steps":     sr.ShrunkSteps,
-		"original_records": sr.OriginalRecords,
-		"shrunk_records":   sr.ShrunkRecords,
-		"evaluations":      sr.Evaluations,
-		"minimized_steps":  sr.MinimizedSteps,
-		"minimized_faults": sr.MinimizedFaults,
-		"minimized_clocks": sr.MinimizedClocks,
-		"minimized_fields": sr.MinimizedFields,
-		"wall_ms":          ms(time.Since(start)),
+		"fixture":                 a.Fixture,
+		"out_file":                a.Out,
+		"failure":                 sr.Failure,
+		"verdict":                 sr.Result.String(),
+		"original_steps":          sr.OriginalSteps,
+		"shrunk_steps":            sr.ShrunkSteps,
+		"original_records":        sr.OriginalRecords,
+		"shrunk_records":          sr.ShrunkRecords,
+		"evaluations":             sr.Evaluations,
+		"minimized_steps":         sr.MinimizedSteps,
+		"minimized_batch_records": sr.MinimizedBatchRecords,
+		"minimized_faults":        sr.MinimizedFaults,
+		"minimized_clocks":        sr.MinimizedClocks,
+		"minimized_fields":        sr.MinimizedFields,
+		"wall_ms":                 ms(time.Since(start)),
 	}, nil
 }
 
@@ -935,12 +1002,16 @@ func mcpRulesCheck(raw json.RawMessage) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"invariants_path": invPath,
 		"capsules":        capsules,
 		"passed":          rep.Passed,
 		"summary":         rep.Summary,
 		"rules":           rep.Rules,
 		"wall_ms":         ms(time.Since(start)),
-	}, nil
+	}
+	if len(rep.LintWarnings) > 0 {
+		out["lint_warnings"] = rep.LintWarnings
+	}
+	return out, nil
 }

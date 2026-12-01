@@ -101,14 +101,25 @@ func RunHostWith(j *journal.Journal, command string, opts Options) (*Result, err
 	if err != nil {
 		return nil, err
 	}
+	if opts.RebaseTimestamps {
+		j, _ = RebaseJournalTimestamps(j, opts.now())
+		opts.RebaseTimestamps = false
+	}
 	genesis := extractGenesis(j)
 	env := hostEnviron(genesis)
-	return runWithHost(j, opts, genesis,
-		func(service string, snapshot []byte) (*host, error) {
-			return startHostEnv(words, service, snapshot, env)
-		},
-		func(h *host) { h.close() },
-	)
+	return runWithRepeat(opts.Repeat, func(iter int) (*Result, error) {
+		iterOpts := opts
+		if iter > 0 {
+			iterOpts.Probes = nil
+			iterOpts.OnHold = nil
+		}
+		return runWithHost(j, iterOpts, genesis,
+			func(service string, snapshot []byte) (*host, error) {
+				return startHostEnv(words, service, snapshot, env)
+			},
+			func(h *host) { h.close() },
+		)
+	})
 }
 
 // HostPool reuses warm host processes across replay runs that share the same
@@ -146,15 +157,26 @@ func (p *HostPool) RunWith(j *journal.Journal, opts Options) (*Result, error) {
 	if closed {
 		return nil, errors.New("replay: host pool is closed")
 	}
+	if opts.RebaseTimestamps {
+		j, _ = RebaseJournalTimestamps(j, opts.now())
+		opts.RebaseTimestamps = false
+	}
 	genesis := extractGenesis(j)
 	env := hostEnviron(genesis)
 	key := envKey(env)
-	return runWithHost(j, opts, genesis,
-		func(service string, snapshot []byte) (*host, error) {
-			return p.acquire(key, service, snapshot, env)
-		},
-		func(h *host) { p.release(key, h) },
-	)
+	return runWithRepeat(opts.Repeat, func(iter int) (*Result, error) {
+		iterOpts := opts
+		if iter > 0 {
+			iterOpts.Probes = nil
+			iterOpts.OnHold = nil
+		}
+		return runWithHost(j, iterOpts, genesis,
+			func(service string, snapshot []byte) (*host, error) {
+				return p.acquire(key, service, snapshot, env)
+			},
+			func(h *host) { p.release(key, h) },
+		)
+	})
 }
 
 // Close ends and closes every idle host process in the pool.
@@ -594,7 +616,8 @@ func (h *host) Handle(env kavach.Env, in kavach.Input) error {
 }
 
 // serve answers one request from the host. A nondeterminism panic of env is
-// returned instead of propagating.
+// returned instead of propagating. Both "gateway" (env.Query) and "emit"
+// (env.Emit) append EffectEvents onto env.effects in exact wire arrival order.
 func (h *host) serve(env *replayEnv, m wire) (reply map[string]any, nd *nondeterminism) {
 	defer func() {
 		if v := recover(); v != nil {

@@ -18,14 +18,22 @@ import (
 
 // Supported rule-scan finding kinds.
 const (
-	RuleKindSchema = "schema"
-	RuleKindState  = "state"
-	RuleKindAPI    = "api"
-	RuleKindWrites = "writes"
-	RuleKindDocs   = "docs"
-	RuleKindTests  = "tests"
-	RuleKindClock  = "clock"
-	RuleKindAll    = "all"
+	RuleKindSchema    = "schema"
+	RuleKindState     = "state"
+	RuleKindAPI       = "api"
+	RuleKindWrites    = "writes"
+	RuleKindDocs      = "docs"
+	RuleKindTests     = "tests"
+	RuleKindClock     = "clock"
+	RuleKindTransport = "transport"
+	RuleKindAll       = "all"
+)
+
+// Stable rule IDs for targeted static hazard rules.
+const (
+	RuleIDCommitWithoutCursorRewind   = "commit_without_cursor_rewind"
+	RuleIDAsyncEmitBeforeFallibleCall = "async_emit_before_fallible_call"
+	RuleIDWallClockExpiryCondition    = "wall_clock_expiry_condition"
 )
 
 // Finding confidence levels.
@@ -43,12 +51,15 @@ var allRuleKinds = []string{
 	RuleKindDocs,
 	RuleKindTests,
 	RuleKindClock,
+	RuleKindTransport,
 }
 
 // RuleFinding describes a single static promise, schema/state rule, write route,
-// conflict/test signal, or wall-clock hazard discovered in a repository.
+// conflict/test signal, wall-clock hazard, or transport consumer hazard
+// discovered in a repository.
 type RuleFinding struct {
 	Kind          string `json:"kind"`
+	RuleID        string `json:"rule_id,omitempty"`
 	File          string `json:"file"`
 	Line          int    `json:"line"`
 	Confidence    string `json:"confidence"`
@@ -128,6 +139,7 @@ func ScanRules(dir string, kinds []string) (*RulesScanReport, error) {
 	sort.Strings(files)
 
 	col := newRuleCollector(active)
+	transport := newTransportTracker()
 
 	for _, fullPath := range files {
 		rel, err := filepath.Rel(absDir, fullPath)
@@ -148,7 +160,7 @@ func ScanRules(dir string, kinds []string) (*RulesScanReport, error) {
 		switch {
 		case ext == ".go":
 			rep.FilesScanned++
-			if warn := scanGoRules(col, fullPath, rel, src); warn != "" {
+			if warn := scanGoRules(col, transport, fullPath, rel, src); warn != "" {
 				rep.Warnings = append(rep.Warnings, warn)
 			}
 		case isTSRuleFile(lowerName):
@@ -185,6 +197,10 @@ func ScanRules(dir string, kinds []string) (*RulesScanReport, error) {
 		}
 	}
 
+	if col.wants(RuleKindTransport) {
+		transport.finalize(col)
+	}
+
 	rep.Findings = col.sorted()
 	for _, f := range rep.Findings {
 		rep.Counts[f.Kind]++
@@ -218,7 +234,7 @@ func parseRuleKinds(kinds []string) (map[string]bool, []string, error) {
 			continue
 		}
 		if !valid[k] {
-			return nil, nil, fmt.Errorf("unknown rule scan kind %q (valid: schema, state, api, writes, docs, tests, clock, all)", raw)
+			return nil, nil, fmt.Errorf("unknown rule scan kind %q (valid: schema, state, api, writes, docs, tests, clock, transport, all)", raw)
 		}
 		active[k] = true
 	}
@@ -291,6 +307,10 @@ func (c *ruleCollector) wants(kind string) bool {
 }
 
 func (c *ruleCollector) add(kind, file string, line int, conf, summary, quote, suggested string) {
+	c.addRule(kind, "", file, line, conf, summary, quote, suggested)
+}
+
+func (c *ruleCollector) addRule(kind, ruleID, file string, line int, conf, summary, quote, suggested string) {
 	if !c.active[kind] {
 		return
 	}
@@ -301,13 +321,14 @@ func (c *ruleCollector) add(kind, file string, line int, conf, summary, quote, s
 	if quote == "" {
 		quote = summary
 	}
-	key := fmt.Sprintf("%s\x00%s\x00%d\x00%s", kind, file, line, summary)
+	key := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s", kind, ruleID, file, line, summary)
 	if c.seen[key] {
 		return
 	}
 	c.seen[key] = true
 	c.findings = append(c.findings, RuleFinding{
 		Kind:          kind,
+		RuleID:        ruleID,
 		File:          file,
 		Line:          line,
 		Confidence:    conf,
@@ -410,7 +431,7 @@ var goAuditTimeFields = map[string]bool{
 	"insertedat": true, "modifiedat": true, "occurredat": true,
 }
 
-func scanGoRules(col *ruleCollector, fullPath, relPath, src string) string {
+func scanGoRules(col *ruleCollector, transport *transportTracker, fullPath, relPath, src string) string {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, fullPath, src, parser.ParseComments)
 	if err != nil {
@@ -470,6 +491,9 @@ func scanGoRules(col *ruleCollector, fullPath, relPath, src string) string {
 		case *ast.FuncDecl:
 			scanGoFuncDecl(col, fset, d, imports, relPath, lines)
 		}
+	}
+	if col.wants(RuleKindTransport) && transport != nil {
+		scanGoTransportFile(col, transport, fset, file, imports, relPath, lines)
 	}
 	return ""
 }
@@ -616,10 +640,14 @@ func scanGoFuncDecl(col *ruleCollector, fset *token.FileSet, fn *ast.FuncDecl, i
 	if fn.Body == nil {
 		return
 	}
+	var clockCtx *goFuncClockContext
+	if col.wants(RuleKindClock) {
+		clockCtx = collectGoFuncClockContext(fn.Body, imports)
+	}
 	walkGoNodeWithParents(fn.Body, nil, func(n ast.Node, parents []ast.Node) {
 		switch node := n.(type) {
 		case *ast.CallExpr:
-			scanGoCallExpr(col, fset, node, parents, imports, relPath, lines)
+			scanGoCallExpr(col, fset, node, parents, imports, clockCtx, relPath, lines)
 		case *ast.SwitchStmt:
 			if col.wants(RuleKindState) && node.Tag != nil {
 				tagStr := exprText(node.Tag)
@@ -673,7 +701,7 @@ func walkGoNodeWithParents(root ast.Node, parents []ast.Node, fn func(ast.Node, 
 	})
 }
 
-func scanGoCallExpr(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr, parents []ast.Node, imports map[string]string, relPath string, lines []string) {
+func scanGoCallExpr(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr, parents []ast.Node, imports map[string]string, clockCtx *goFuncClockContext, relPath string, lines []string) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return
@@ -684,7 +712,7 @@ func scanGoCallExpr(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr,
 	if pkgIdent, ok := sel.X.(*ast.Ident); ok {
 		pkgPath := imports[pkgIdent.Name]
 		if pkgPath == "time" && col.wants(RuleKindClock) {
-			checkGoTimePkgCall(col, fset, call, method, parents, relPath, lines)
+			checkGoTimePkgCall(col, fset, call, method, parents, imports, clockCtx, relPath, lines)
 		}
 		if pkgPath == "net/http" && col.wants(RuleKindAPI) {
 			checkGoNetHTTPRouteCall(col, fset, call, method, relPath, lines)
@@ -693,7 +721,7 @@ func scanGoCallExpr(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr,
 
 	// Method call on receiver: r.POST("/...", ...), time.Now().Sub(...), etc.
 	if col.wants(RuleKindClock) {
-		checkGoTimeMethodHazard(col, fset, call, sel, parents, imports, relPath, lines)
+		checkGoTimeMethodHazard(col, fset, call, sel, parents, imports, clockCtx, relPath, lines)
 	}
 	if col.wants(RuleKindAPI) {
 		checkGoRouterWriteMethod(col, fset, call, sel, relPath, lines)
@@ -847,29 +875,75 @@ func checkGoWriteCall(col *ruleCollector, fset *token.FileSet, call *ast.CallExp
 	_ = imports
 }
 
-func checkGoTimePkgCall(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr, method string, parents []ast.Node, relPath string, lines []string) {
+func checkGoTimePkgCall(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr, method string, parents []ast.Node, imports map[string]string, clockCtx *goFuncClockContext, relPath string, lines []string) {
 	line := fset.Position(call.Pos()).Line
 
 	switch method {
-	case "Since", "Until":
-		if isInsideGoLogger(parents, nil) {
+	case "Since":
+		if isInsideGoLogger(parents, imports) || isInsideGoTelemetry(parents) {
 			return
 		}
-		// time.Until(deadline) or time.Since(persisted.CreatedAt) or used in comparison/lease logic.
-		inCompare := hasAncestor[*ast.BinaryExpr](parents)
+		inCompare := hasComparisonAncestor(parents)
+		inControlFlow := hasControlFlowAncestor(parents)
+		argIsLocalStart := isGoLocalStartArg(call.Args, clockCtx)
+		argIsPayload := isGoPayloadTimestampExpr(call.Args, clockCtx)
+
+		// Detect wall-clock expiry/TTL checks against payload/model timestamps in control flow
+		// (e.g. if result.IsRetryable() && time.Since(event.IngestedTime()) < b.maxRetryAge),
+		// while keeping bare telemetry (duration := time.Since(start)) ignored.
+		if argIsPayload && (inCompare || inControlFlow || isAssignedVarComparedInFunc(parents, clockCtx)) {
+			col.addRule(RuleKindClock, RuleIDWallClockExpiryCondition, relPath, line, ConfidenceHigh,
+				"[wall_clock_expiry_condition] Wall-clock expiry/TTL condition on payload timestamp via time.Since(...)",
+				lineAt(lines, line),
+				"Use injected env.Now() / kavach/clock (clk.Since(...)) so aged capsules do not rot into DLQ/expiry, or replay with --rebase-timestamps",
+			)
+			return
+		}
+		if argIsLocalStart && !inCompare && !hasClockContextInParents(parents) {
+			return
+		}
+		if argIsLocalStart && isTelemetryOnlyControlFlow(parents, imports) {
+			return
+		}
 		argSel := len(call.Args) > 0 && isSelectorOrCall(call.Args[0])
 		hasLeaseCtx := hasClockContextInParents(parents)
-		if method == "Until" || inCompare || argSel || hasLeaseCtx {
+		if inCompare || argSel || hasLeaseCtx {
 			conf := ConfidenceHigh
 			if !inCompare && !argSel && !hasLeaseCtx {
 				conf = ConfidenceMedium
 			}
 			col.add(RuleKindClock, relPath, line, conf,
-				fmt.Sprintf("Elapsed/deadline check via time.%s(...)", method),
+				"Elapsed/deadline check via time.Since(...)",
 				lineAt(lines, line),
 				"Use env.Now() / deterministic lease timestamps and test under backward NTP clock skew",
 			)
 		}
+	case "Until":
+		if isInsideGoLogger(parents, imports) || isInsideGoTelemetry(parents) {
+			return
+		}
+		inCompare := hasComparisonAncestor(parents)
+		inControlFlow := hasControlFlowAncestor(parents)
+		argIsPayload := isGoPayloadTimestampExpr(call.Args, clockCtx)
+		if argIsPayload && (inCompare || inControlFlow || isAssignedVarComparedInFunc(parents, clockCtx)) {
+			col.addRule(RuleKindClock, RuleIDWallClockExpiryCondition, relPath, line, ConfidenceHigh,
+				"[wall_clock_expiry_condition] Wall-clock expiry/TTL condition on payload timestamp via time.Until(...)",
+				lineAt(lines, line),
+				"Use injected env.Now() / kavach/clock so aged capsules do not rot into expiry, or replay with --rebase-timestamps",
+			)
+			return
+		}
+		argSel := len(call.Args) > 0 && isSelectorOrCall(call.Args[0])
+		hasLeaseCtx := hasClockContextInParents(parents)
+		conf := ConfidenceHigh
+		if !inCompare && !argSel && !hasLeaseCtx {
+			conf = ConfidenceMedium
+		}
+		col.add(RuleKindClock, relPath, line, conf,
+			"Elapsed/deadline check via time.Until(...)",
+			lineAt(lines, line),
+			"Use env.Now() / deterministic lease timestamps and test under backward NTP clock skew",
+		)
 	case "Now":
 		// If time.Now() is the receiver of a chained method call (e.g., .Unix(), .Sub(), .Add()),
 		// let checkGoTimeMethodHazard handle it so we don't emit duplicate findings on the same expression.
@@ -879,7 +953,7 @@ func checkGoTimePkgCall(col *ruleCollector, fset *token.FileSet, call *ast.CallE
 			}
 		}
 		// Handled at the parent chain / method call level to avoid flagging bare logging timestamps.
-		if isInsideGoLogger(parents, nil) || isSimpleAuditFieldAssign(call, parents) {
+		if isInsideGoLogger(parents, imports) || isInsideGoTelemetry(parents) || isSimpleAuditFieldAssign(call, parents) {
 			return
 		}
 		// Check if time.Now() is directly compared or used in arithmetic without a chained method.
@@ -902,7 +976,7 @@ func checkGoTimePkgCall(col *ruleCollector, fset *token.FileSet, call *ast.CallE
 	}
 }
 
-func checkGoTimeMethodHazard(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr, sel *ast.SelectorExpr, parents []ast.Node, imports map[string]string, relPath string, lines []string) {
+func checkGoTimeMethodHazard(col *ruleCollector, fset *token.FileSet, call *ast.CallExpr, sel *ast.SelectorExpr, parents []ast.Node, imports map[string]string, clockCtx *goFuncClockContext, relPath string, lines []string) {
 	line := fset.Position(call.Pos()).Line
 	method := sel.Sel.Name
 	isReceiverNow := isGoTimeNowCall(sel.X, imports)
@@ -911,7 +985,7 @@ func checkGoTimeMethodHazard(col *ruleCollector, fset *token.FileSet, call *ast.
 	if !isReceiverNow && !isArgNow {
 		return
 	}
-	if isInsideGoLogger(parents, imports) {
+	if isInsideGoLogger(parents, imports) || isInsideGoTelemetry(parents) {
 		return
 	}
 
@@ -929,12 +1003,30 @@ func checkGoTimeMethodHazard(col *ruleCollector, fset *token.FileSet, call *ast.
 			)
 		}
 	case "Sub":
+		if isReceiverNow && isGoPayloadTimestampExpr(call.Args, clockCtx) && (hasComparisonAncestor(parents) || hasControlFlowAncestor(parents)) {
+			col.addRule(RuleKindClock, RuleIDWallClockExpiryCondition, relPath, line, ConfidenceHigh,
+				"[wall_clock_expiry_condition] Wall-clock expiry/TTL condition on payload timestamp via time.Now().Sub(...)",
+				lineAt(lines, line),
+				"Use injected env.Now() / kavach/clock so aged capsules do not rot into DLQ/expiry, or replay with --rebase-timestamps",
+			)
+			return
+		}
 		col.add(RuleKindClock, relPath, line, ConfidenceHigh,
 			"Wall-clock duration calculation via Sub(time.Now()) / time.Now().Sub(...)",
 			lineAt(lines, line),
 			"Guard against negative/skewed durations when subtracting wall-clock timestamps across NTP jumps",
 		)
 	case "Before", "After", "Equal", "Compare":
+		payloadCompared := (isReceiverNow && isGoPayloadTimestampExpr(call.Args, clockCtx)) ||
+			(isArgNow && isGoPayloadTimestampExpr([]ast.Expr{sel.X}, clockCtx))
+		if payloadCompared && hasControlFlowAncestor(parents) {
+			col.addRule(RuleKindClock, RuleIDWallClockExpiryCondition, relPath, line, ConfidenceHigh,
+				fmt.Sprintf("[wall_clock_expiry_condition] Wall-clock expiry/TTL condition on payload timestamp via .%s(...)", method),
+				lineAt(lines, line),
+				"Use injected env.Now() / kavach/clock so aged capsules do not rot into DLQ/expiry, or replay with --rebase-timestamps",
+			)
+			return
+		}
 		col.add(RuleKindClock, relPath, line, ConfidenceHigh,
 			fmt.Sprintf("Wall-clock ordering comparison via .%s(...)", method),
 			lineAt(lines, line),
@@ -1768,8 +1860,16 @@ func scanTSRules(col *ruleCollector, relPath, src string) {
 			}
 		}
 
-		if col.wants(RuleKindClock) && !reTSLogLine.MatchString(l) {
-			if reTSDateArith.MatchString(l) || reTSNewDateCmp.MatchString(l) || reTSClockAssign.MatchString(l) {
+		if col.wants(RuleKindClock) && !reTSLogLine.MatchString(l) && !reTSTelemetryLine.MatchString(l) {
+			if isTSWallClockExpiryCondition(l) {
+				col.addRule(RuleKindClock, RuleIDWallClockExpiryCondition, relPath, ln, ConfidenceHigh,
+					"[wall_clock_expiry_condition] Wall-clock expiry/TTL condition on payload timestamp via Date.now()/new Date()",
+					orig,
+					"Use injected deterministic clock (kv.now()) so aged capsules do not rot into DLQ/expiry, or replay with --rebase-timestamps",
+				)
+			} else if isTSBareElapsedTelemetry(l) {
+				// Ignore bare elapsed telemetry (e.g. const duration = Date.now() - start).
+			} else if reTSDateArith.MatchString(l) || reTSNewDateCmp.MatchString(l) || reTSClockAssign.MatchString(l) {
 				col.add(RuleKindClock, relPath, ln, ConfidenceHigh,
 					"Wall-clock Date.now()/new Date() arithmetic, comparison, or lease expiry",
 					orig,
@@ -1783,6 +1883,10 @@ func scanTSRules(col *ruleCollector, relPath, src string) {
 				)
 			}
 		}
+	}
+
+	if col.wants(RuleKindTransport) {
+		scanTSTransportRules(col, relPath, lines, rawLines)
 	}
 }
 
@@ -1825,6 +1929,7 @@ func scanRustRules(col *ruleCollector, relPath, src string) {
 	testFnPending := false
 	testFnDepth := -1
 	braceDepth := 0
+	nonTestMask := make([]bool, len(lines))
 
 	for i, l := range lines {
 		ln := i + 1
@@ -1838,6 +1943,7 @@ func scanRustRules(col *ruleCollector, relPath, src string) {
 		}
 
 		isTestLine := inTestFile || cfgTestDepth >= 0 || testFnDepth >= 0
+		nonTestMask[i] = !isTestLine
 
 		if isTestLine {
 			if col.wants(RuleKindTests) {
@@ -1945,8 +2051,16 @@ func scanRustRules(col *ruleCollector, relPath, src string) {
 				)
 			}
 
-			if col.wants(RuleKindClock) && !reRustLogMacro.MatchString(l) {
-				if reRustSysTimeHazard.MatchString(l) || reRustChronoHazard.MatchString(l) {
+			if col.wants(RuleKindClock) && !reRustLogMacro.MatchString(l) && !reRustTelemetryLine.MatchString(l) {
+				if isRustWallClockExpiryCondition(l) {
+					col.addRule(RuleKindClock, RuleIDWallClockExpiryCondition, relPath, ln, ConfidenceHigh,
+						"[wall_clock_expiry_condition] Wall-clock expiry/TTL condition on payload timestamp via SystemTime::now()/Utc::now()/elapsed()",
+						orig,
+						"Use injected deterministic clock instead of wall-clock payload expiry comparison so aged capsules do not rot, or replay with --rebase-timestamps",
+					)
+				} else if isRustBareElapsedTelemetry(l) {
+					// Ignore bare elapsed telemetry (e.g. let elapsed = start.elapsed()).
+				} else if reRustSysTimeHazard.MatchString(l) || reRustChronoHazard.MatchString(l) {
 					col.add(RuleKindClock, relPath, ln, ConfidenceHigh,
 						"Wall-clock SystemTime::now()/Utc::now() elapsed, expiry, or ordering hazard",
 						orig,
@@ -1976,6 +2090,10 @@ func scanRustRules(col *ruleCollector, relPath, src string) {
 		if testFnDepth >= 0 && braceDepth <= testFnDepth && closes > 0 {
 			testFnDepth = -1
 		}
+	}
+
+	if col.wants(RuleKindTransport) && !inTestFile {
+		scanRustTransportRules(col, relPath, lines, rawLines, nonTestMask)
 	}
 }
 
@@ -2116,8 +2234,16 @@ func scanPythonRules(col *ruleCollector, relPath, src string) {
 			}
 		}
 
-		if col.wants(RuleKindClock) && !rePyLogLine.MatchString(code) {
-			if rePyClockHazard.MatchString(code) {
+		if col.wants(RuleKindClock) && !rePyLogLine.MatchString(code) && !rePyTelemetryLine.MatchString(code) {
+			if isPythonWallClockExpiryCondition(code) {
+				col.addRule(RuleKindClock, RuleIDWallClockExpiryCondition, relPath, ln, ConfidenceHigh,
+					"[wall_clock_expiry_condition] Wall-clock expiry/TTL condition on payload timestamp via time.time()/datetime.now()",
+					orig,
+					"Use injected deterministic clock so aged capsules do not rot into DLQ/expiry, or replay with --rebase-timestamps",
+				)
+			} else if isPythonBareElapsedTelemetry(code) {
+				// Ignore bare elapsed telemetry (e.g. elapsed = time.time() - start).
+			} else if rePyClockHazard.MatchString(code) {
 				col.add(RuleKindClock, relPath, ln, ConfidenceHigh,
 					"Wall-clock time.time()/datetime.now() arithmetic, comparison, or lease expiry",
 					orig,
@@ -2131,6 +2257,10 @@ func scanPythonRules(col *ruleCollector, relPath, src string) {
 				)
 			}
 		}
+	}
+
+	if col.wants(RuleKindTransport) {
+		scanPythonTransportRules(col, relPath, lines)
 	}
 }
 
@@ -2533,4 +2663,1489 @@ func scanCommentDocs(col *ruleCollector, relPath string, lines []string, prefix 
 			)
 		}
 	}
+}
+
+// --- Wall-clock expiry condition helpers (Go / TS / Rust / Python) ---
+
+var (
+	reStopwatchIdent        = regexp.MustCompile(`(?i)^(?:start|start_?time|started|started_?at|t0|t_?start|begin|begun|timer|stopwatch|now|tick)$`)
+	rePayloadTimestampIdent = regexp.MustCompile(`(?i)(?:ingested|created|updated|published|occurred|received|enqueued|queued|sent|issued|recorded|event_?time|event_?ts|msg_?time|payload_?ts|timestamp|expires?_?at|expiry|deadline|valid_?until|origin_?time)`)
+
+	reControlFlowPrefix  = regexp.MustCompile(`\b(?:if|elif|else\s+if|while|match|return)\b`)
+	reComparisonOperator = regexp.MustCompile(`(?:<=|>=|<|>|===?|!==?)`)
+
+	reTSTelemetryLine  = regexp.MustCompile(`\b(?:metrics|prom|histogram|gauge|counter|otel|tracer|span|statsd)\s*\.`)
+	reTSWallClockExpr  = regexp.MustCompile(`\b(?:Date\.now\s*\(\s*\)|new\s+Date\s*\(\s*\)(?:\.getTime\s*\(\s*\))?)`)
+	reTSPayloadTsRef   = regexp.MustCompile(`(?:[A-Za-z_$][\w$]*\.(?:ingested|created|updated|published|occurred|received|enqueued|queued|sent|issued|recorded|timestamp|expires|expiry|deadline|eventTime|ingestedAt|createdAt|expiresAt|validUntil)[\w$]*(\s*\(\s*\))?|[A-Za-z_$][\w$]*\[\s*['"][^'"]*(?:ingested|created|timestamp|time|expir|deadline)[^'"]*['"]\s*\]|\b(?:ingestedAt|ingested_at|createdAt|created_at|expiresAt|expires_at|eventTime|event_time|payloadTimestamp)\b)`)
+	reTSBareElapsedSub = regexp.MustCompile(`^\s*(?:const|let|var)?\s*(?:elapsed\w*|duration\w*|latency\w*|took\w*|ms)\s*=\s*(?:Date\.now\s*\(\s*\)|performance\.now\s*\(\s*\))\s*-\s*([A-Za-z_$][\w$]*)\s*;?\s*$`)
+
+	reRustTelemetryLine  = regexp.MustCompile(`\b(?:metrics::|prometheus|histogram|gauge|counter|tracing::|span\.|otel)`)
+	reRustWallClockExpr  = regexp.MustCompile(`\b(?:SystemTime::now\s*\(\s*\)|(?:chrono::)?(?:Utc|Local)::now\s*\(\s*\)|OffsetDateTime::now_utc\s*\(\s*\))`)
+	reRustPayloadElapsed = regexp.MustCompile(`\b[A-Za-z_][\w]*\.[A-Za-z_][\w]*(?:\(\s*\))?\.elapsed\s*\(\s*\)`)
+	reRustPayloadTsRef   = regexp.MustCompile(`(?:[A-Za-z_][\w]*\.(?:ingested|created|updated|published|occurred|received|enqueued|queued|sent|issued|recorded|timestamp|expires|expiry|deadline|event_time|ingested_at|created_at|expires_at)[\w]*(?:\(\s*\))?|\b(?:ingested_at|created_at|expires_at|event_time|event_ts|payload_ts|timestamp)\b)`)
+	reRustBareElapsed    = regexp.MustCompile(`^\s*let\s+(?:mut\s+)?(?:elapsed\w*|duration\w*|latency\w*|took\w*)\s*=\s*(?:[A-Za-z_][\w]*\.elapsed\s*\(\s*\)|Instant::now\s*\(\s*\)\.duration_since\s*\([^)]*\))`)
+
+	rePyTelemetryLine  = regexp.MustCompile(`\b(?:metrics|prom|histogram|gauge|counter|statsd|span|tracer)\s*\.`)
+	rePyWallClockExpr  = regexp.MustCompile(`\b(?:time\.time\s*\(\s*\)|datetime\.(?:now|utcnow)\s*\([^)]*\))`)
+	rePyPayloadTsRef   = regexp.MustCompile(`(?:[A-Za-z_][\w]*\.(?:ingested|created|updated|published|occurred|received|enqueued|queued|sent|issued|recorded|timestamp|expires|expiry|deadline|event_time|ingested_at|created_at|expires_at)[\w]*(?:\(\s*\))?|[A-Za-z_][\w]*\[\s*['"][^'"]*(?:ingested|created|timestamp|time|expir|deadline)[^'"]*['"]\s*\]|\b(?:ingested_at|created_at|expires_at|event_time|event_ts|payload_ts|timestamp)\b)`)
+	rePyBareElapsedSub = regexp.MustCompile(`^\s*(?:elapsed\w*|duration\w*|latency\w*|took\w*)\s*=\s*(?:time\.time|time\.monotonic|time\.perf_counter)\s*\(\s*\)\s*-\s*([A-Za-z_][\w]*)\s*$`)
+)
+
+type goFuncClockContext struct {
+	localNowVars map[string]bool
+	comparedVars map[string]bool
+}
+
+func collectGoFuncClockContext(body *ast.BlockStmt, imports map[string]string) *goFuncClockContext {
+	ctx := &goFuncClockContext{
+		localNowVars: map[string]bool{},
+		comparedVars: map[string]bool{},
+	}
+	if body == nil {
+		return ctx
+	}
+	walkGoNodeWithParents(body, nil, func(n ast.Node, parents []ast.Node) {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if len(node.Lhs) == len(node.Rhs) {
+				for i, rhs := range node.Rhs {
+					if isGoTimeNowCall(rhs, imports) {
+						if id, ok := node.Lhs[i].(*ast.Ident); ok {
+							ctx.localNowVars[id.Name] = true
+						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(node.Names) == len(node.Values) {
+				for i, val := range node.Values {
+					if isGoTimeNowCall(val, imports) {
+						ctx.localNowVars[node.Names[i].Name] = true
+					}
+				}
+			}
+		case *ast.BinaryExpr:
+			if isGoComparisonOp(node.Op) && hasControlFlowAncestor(parents) {
+				for _, side := range []ast.Expr{node.X, node.Y} {
+					ast.Inspect(side, func(sub ast.Node) bool {
+						if id, ok := sub.(*ast.Ident); ok {
+							ctx.comparedVars[id.Name] = true
+						}
+						return true
+					})
+				}
+			}
+		}
+	})
+	return ctx
+}
+
+func isGoComparisonOp(op token.Token) bool {
+	switch op {
+	case token.LSS, token.LEQ, token.GTR, token.GEQ, token.EQL, token.NEQ:
+		return true
+	}
+	return false
+}
+
+func hasComparisonAncestor(parents []ast.Node) bool {
+	for i := len(parents) - 1; i >= 0; i-- {
+		if bin, ok := parents[i].(*ast.BinaryExpr); ok && isGoComparisonOp(bin.Op) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControlFlowAncestor(parents []ast.Node) bool {
+	for i := len(parents) - 1; i >= 0; i-- {
+		switch parents[i].(type) {
+		case *ast.IfStmt, *ast.SwitchStmt, *ast.CaseClause, *ast.ForStmt, *ast.ReturnStmt:
+			return true
+		}
+	}
+	return false
+}
+
+func isGoLocalStartArg(args []ast.Expr, clockCtx *goFuncClockContext) bool {
+	if len(args) == 0 {
+		return false
+	}
+	arg := unwrapGoExpr(args[0])
+	id, ok := arg.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if clockCtx != nil && clockCtx.localNowVars[id.Name] {
+		return true
+	}
+	return reStopwatchIdent.MatchString(id.Name)
+}
+
+func isGoPayloadTimestampExpr(args []ast.Expr, clockCtx *goFuncClockContext) bool {
+	if len(args) == 0 {
+		return false
+	}
+	arg := unwrapGoExpr(args[0])
+	switch x := arg.(type) {
+	case *ast.SelectorExpr:
+		// Ignore stopwatch fields like timer.start or bench.startTime.
+		recv := strings.ToLower(exprText(x.X))
+		if (strings.Contains(recv, "timer") || strings.Contains(recv, "stopwatch") || strings.Contains(recv, "bench") || strings.Contains(recv, "metric")) &&
+			reStopwatchIdent.MatchString(x.Sel.Name) {
+			return false
+		}
+		return true
+	case *ast.CallExpr:
+		// Exclude bare time.Now().
+		if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Now" {
+			return false
+		}
+		return true
+	case *ast.IndexExpr:
+		return true
+	case *ast.Ident:
+		if clockCtx != nil && clockCtx.localNowVars[x.Name] {
+			return false
+		}
+		if reStopwatchIdent.MatchString(x.Name) {
+			return false
+		}
+		return rePayloadTimestampIdent.MatchString(x.Name)
+	}
+	return false
+}
+
+func isAssignedVarComparedInFunc(parents []ast.Node, clockCtx *goFuncClockContext) bool {
+	if clockCtx == nil || len(clockCtx.comparedVars) == 0 {
+		return false
+	}
+	for i := len(parents) - 1; i >= 0; i-- {
+		switch p := parents[i].(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range p.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && clockCtx.comparedVars[id.Name] {
+					return true
+				}
+			}
+			return false
+		case *ast.ValueSpec:
+			for _, n := range p.Names {
+				if clockCtx.comparedVars[n.Name] {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+func isInsideGoTelemetry(parents []ast.Node) bool {
+	for i := len(parents) - 1; i >= 0; i-- {
+		call, ok := parents[i].(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			continue
+		}
+		recv := strings.ToLower(exprText(sel.X))
+		m := strings.ToLower(sel.Sel.Name)
+		if strings.Contains(recv, "metric") || strings.Contains(recv, "prom") ||
+			strings.Contains(recv, "hist") || strings.Contains(recv, "gauge") ||
+			strings.Contains(recv, "counter") || strings.Contains(recv, "stats") ||
+			strings.Contains(recv, "otel") || strings.Contains(recv, "span") ||
+			strings.Contains(recv, "tracer") || strings.Contains(recv, "telemetry") ||
+			m == "observe" || m == "recordduration" || m == "setattribute" {
+			return true
+		}
+	}
+	return false
+}
+
+func isTelemetryOnlyControlFlow(parents []ast.Node, imports map[string]string) bool {
+	for i := len(parents) - 1; i >= 0; i-- {
+		ifStmt, ok := parents[i].(*ast.IfStmt)
+		if !ok || ifStmt.Body == nil || len(ifStmt.Body.List) == 0 || ifStmt.Else != nil {
+			continue
+		}
+		allTelemetry := true
+		for _, st := range ifStmt.Body.List {
+			es, ok := st.(*ast.ExprStmt)
+			if !ok {
+				allTelemetry = false
+				break
+			}
+			call, ok := es.X.(*ast.CallExpr)
+			if !ok {
+				allTelemetry = false
+				break
+			}
+			if !isInsideGoLogger([]ast.Node{call}, imports) && !isInsideGoTelemetry([]ast.Node{call}) {
+				allTelemetry = false
+				break
+			}
+		}
+		if allTelemetry {
+			return true
+		}
+	}
+	return false
+}
+
+func unwrapGoExpr(e ast.Expr) ast.Expr {
+	for {
+		switch x := e.(type) {
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.StarExpr:
+			e = x.X
+		default:
+			return e
+		}
+	}
+}
+
+func isTSWallClockExpiryCondition(line string) bool {
+	if !reControlFlowPrefix.MatchString(line) || !reComparisonOperator.MatchString(line) {
+		return false
+	}
+	return reTSWallClockExpr.MatchString(line) && reTSPayloadTsRef.MatchString(line)
+}
+
+func isTSBareElapsedTelemetry(line string) bool {
+	if reControlFlowPrefix.MatchString(line) || reComparisonOperator.MatchString(line) {
+		return false
+	}
+	if m := reTSBareElapsedSub.FindStringSubmatch(line); m != nil {
+		return reStopwatchIdent.MatchString(m[1])
+	}
+	return false
+}
+
+func isRustWallClockExpiryCondition(line string) bool {
+	if strings.Contains(line, "Instant::now") {
+		return false
+	}
+	if !reControlFlowPrefix.MatchString(line) || !reComparisonOperator.MatchString(line) {
+		return false
+	}
+	if reRustPayloadElapsed.MatchString(line) && !reStopwatchIdent.MatchString(extractRustElapsedReceiver(line)) {
+		return true
+	}
+	return reRustWallClockExpr.MatchString(line) && reRustPayloadTsRef.MatchString(line)
+}
+
+func extractRustElapsedReceiver(line string) string {
+	idx := strings.Index(line, ".elapsed")
+	if idx <= 0 {
+		return ""
+	}
+	prefix := strings.TrimSpace(line[:idx])
+	for i := len(prefix) - 1; i >= 0; i-- {
+		c := prefix[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+			return prefix[i+1:]
+		}
+	}
+	return prefix
+}
+
+func isRustBareElapsedTelemetry(line string) bool {
+	if reControlFlowPrefix.MatchString(line) || reComparisonOperator.MatchString(line) {
+		return false
+	}
+	return reRustBareElapsed.MatchString(line)
+}
+
+func isPythonWallClockExpiryCondition(line string) bool {
+	if !reControlFlowPrefix.MatchString(line) || !reComparisonOperator.MatchString(line) {
+		return false
+	}
+	return rePyWallClockExpr.MatchString(line) && rePyPayloadTsRef.MatchString(line)
+}
+
+func isPythonBareElapsedTelemetry(line string) bool {
+	if reControlFlowPrefix.MatchString(line) || reComparisonOperator.MatchString(line) {
+		return false
+	}
+	if m := rePyBareElapsedSub.FindStringSubmatch(line); m != nil {
+		return reStopwatchIdent.MatchString(m[1])
+	}
+	return false
+}
+
+// --- Transport hazard scanning (commit_without_cursor_rewind & async_emit_before_fallible_call) ---
+
+const (
+	suggestedOffsetSafetyContract = "Add offset_safety invariant (retry_containment: rewind_or_pause) and wire consumer with kavachkgo.WrapCommitLoop / WrapPollClient (or rewind cursor with SetOffsets/Seek / pause+in-place retry)"
+	suggestedAsyncEmitContract    = "Architectural ambiguity (not an automatic bug): declare sinks: (delivery: at_least_once, idempotent: true, dedup_key), set retry_scope: in_process (avoid blanket on_error_emit_count: 0 for checkpointed sagas), and add causal_order if downstream triggers depend on this emit"
+)
+
+type transportTracker struct {
+	goPkgs     map[string]*transportPkgState
+	candidates []commitHazardCandidate
+}
+
+type transportPkgState struct {
+	hasRewind       bool
+	hasPause        bool
+	hasInPlaceRetry bool
+}
+
+type commitHazardCandidate struct {
+	pkgKey string
+	file   string
+	line   int
+	api    string
+	quote  string
+}
+
+func newTransportTracker() *transportTracker {
+	return &transportTracker{
+		goPkgs: map[string]*transportPkgState{},
+	}
+}
+
+func (t *transportTracker) goPkg(pkgKey string) *transportPkgState {
+	st, ok := t.goPkgs[pkgKey]
+	if !ok {
+		st = &transportPkgState{}
+		t.goPkgs[pkgKey] = st
+	}
+	return st
+}
+
+func (t *transportTracker) finalize(col *ruleCollector) {
+	for _, c := range t.candidates {
+		st := t.goPkgs[c.pkgKey]
+		if st != nil && (st.hasRewind || (st.hasPause && st.hasInPlaceRetry)) {
+			continue
+		}
+		col.addRule(RuleKindTransport, RuleIDCommitWithoutCursorRewind, c.file, c.line, ConfidenceHigh,
+			fmt.Sprintf("[%s] Partial-batch or error-skipping commit via %s without cursor rewind (SetOffsets/Seek) or pause+retry loop", RuleIDCommitWithoutCursorRewind, c.api),
+			c.quote,
+			suggestedOffsetSafetyContract,
+		)
+	}
+}
+
+// --- Go AST transport scanner ---
+
+var (
+	goKafkaCommitMethods = map[string]bool{
+		"CommitRecords":            true,
+		"CommitOffsets":            true,
+		"CommitUncommittedOffsets": true,
+		"MarkCommitRecords":        true,
+		"MarkCommitOffsets":        true,
+		"MarkOffset":               true,
+		"MarkMessage":              true,
+		"CommitMessages":           true,
+	}
+	goRewindMethods = map[string]bool{
+		"SetOffsets":     true,
+		"SetOffset":      true,
+		"SetOffsetAt":    true,
+		"ResetOffset":    true,
+		"Seek":           true,
+		"SeekToOffset":   true,
+		"SeekPartitions": true,
+	}
+	goPauseMethods = map[string]bool{
+		"PauseFetchPartitions": true,
+		"PauseFetchTopics":     true,
+		"PausePartitions":      true,
+		"Pause":                true,
+		"PauseAll":             true,
+	}
+	reGoPartialFilterIdent = regexp.MustCompile(`(?i)(?:commitable|committable|lastrecordbefore|maxcommit|processedrecords|okrecords|succeededrecords|retryable|unprocessed|failedrecords)`)
+	reGoRetryLoopHint      = regexp.MustCompile(`(?i)(?:retry|backoff|pending|remaining|progress|recordbatch|attempt|pausefetch|sleep|newtimer|after)`)
+	reGoEmitMethod         = regexp.MustCompile(`^(?:Produce\w*|Publish\w*|Emit\w*|SendMessage\w*|SendEvent\w*|SendBatch|Send|WriteMessages|Enqueue\w*|Dispatch\w*|Notify\w*|Post|PostForm|PostJSON)$`)
+	reGoEmitReceiver       = regexp.MustCompile(`(?i)(?:producer|publisher|kafka|nats|jetstream|emitter|webhook|eventbus|outbox|broker|queue|bus)`)
+	reGoFallibleMethod     = regexp.MustCompile(`^(?:Exec\w*|Query\w*|Insert\w*|Update\w*|Delete\w*|Save\w*|Create\w*|Upsert\w*|Commit\w*|Tx\w*|Set\w*|Get\w*|ZAdd\w*|ZRem\w*|HSet\w*|HDel\w*|SAdd\w*|Del\w*|Incr\w*|Decr\w*|Eval\w*|Expire\w*|Pipeline|Do|Post|Put|Patch|Fetch\w*|Call\w*|Flag\w*|Refresh\w*|Has\w*|Charge\w*|Debit\w*|Credit\w*|Persist\w*|Store\w*|Write\w*)$`)
+	reGoFallibleReceiver   = regexp.MustCompile(`(?i)(?:db|sql|pg|pgx|pool|tx|gorm|ent|repo|store|redis|rdb|cache|http|client|grpc|rpc|service|svc|refresh|enrich)`)
+	reGoIgnoreFalliblePkg  = regexp.MustCompile(`^(?:json|fmt|strconv|strings|bytes|time|errors|log|slog|os|filepath|math|sort|regexp)$`)
+)
+
+func hasGoTransportImport(imports map[string]string) (hasKafka, hasNATS, hasErrgroup bool) {
+	for _, p := range imports {
+		lower := strings.ToLower(p)
+		if strings.Contains(lower, "franz-go") || strings.Contains(lower, "sarama") ||
+			strings.Contains(lower, "kafka-go") || strings.Contains(lower, "confluent-kafka-go") {
+			hasKafka = true
+		}
+		if strings.Contains(lower, "nats-io/nats.go") || strings.Contains(lower, "jetstream") {
+			hasNATS = true
+		}
+		if strings.Contains(lower, "sync/errgroup") {
+			hasErrgroup = true
+		}
+	}
+	return hasKafka, hasNATS, hasErrgroup
+}
+
+func scanGoTransportFile(col *ruleCollector, tracker *transportTracker, fset *token.FileSet, file *ast.File, imports map[string]string, relPath string, lines []string) {
+	pkgKey := filepath.Dir(relPath) + "\x00" + file.Name.Name
+	pkgState := tracker.goPkg(pkgKey)
+	hasKafkaImp, hasNATSImp, hasErrgroupImp := hasGoTransportImport(imports)
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+
+		// 1. Update package-level containment signals (rewind, pause, in-place retry loop)
+		// and collect commit_without_cursor_rewind candidates.
+		scanGoFuncCommitTransport(tracker, pkgKey, pkgState, fset, fn, hasKafkaImp, hasNATSImp, relPath, lines)
+
+		// 2. Detect async_emit_before_fallible_call inside the function.
+		scanGoFuncAsyncEmit(col, fset, fn, imports, hasErrgroupImp, relPath, lines)
+	}
+}
+
+func scanGoFuncCommitTransport(tracker *transportTracker, pkgKey string, pkgState *transportPkgState, fset *token.FileSet, fn *ast.FuncDecl, hasKafkaImp, hasNATSImp bool, relPath string, lines []string) {
+	type commitCall struct {
+		pos  token.Pos
+		line int
+		api  string
+	}
+	var commits []commitCall
+	funcHasPause := false
+	funcHasInPlaceRetry := false
+	funcHasPartialFilter := false
+	funcHasErrorSkip := false
+
+	// First pass: detect rewind/pause calls, commit calls, and in-place retry loops.
+	walkGoNodeWithParents(fn.Body, nil, func(n ast.Node, parents []ast.Node) {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok {
+				if id, ok := node.Fun.(*ast.Ident); ok && reGoPartialFilterIdent.MatchString(id.Name) {
+					funcHasPartialFilter = true
+				}
+				return
+			}
+			method := sel.Sel.Name
+			recvLower := strings.ToLower(exprText(sel.X))
+
+			if goRewindMethods[method] {
+				pkgState.hasRewind = true
+			}
+			if hasNATSImp && (method == "Nak" || method == "NakWithDelay" || method == "InProgress") {
+				pkgState.hasRewind = true
+			}
+			if goPauseMethods[method] {
+				if method == "Pause" || method == "PauseAll" {
+					if hasKafkaImp || strings.Contains(recvLower, "kafka") || strings.Contains(recvLower, "consumer") || strings.Contains(recvLower, "client") || strings.Contains(recvLower, "group") {
+						pkgState.hasPause = true
+						funcHasPause = true
+					}
+				} else {
+					pkgState.hasPause = true
+					funcHasPause = true
+				}
+			}
+
+			if isGoTransportCommitCall(method, recvLower, hasKafkaImp, hasNATSImp) {
+				commits = append(commits, commitCall{
+					pos:  node.Pos(),
+					line: fset.Position(node.Pos()).Line,
+					api:  method,
+				})
+			}
+
+			if reGoPartialFilterIdent.MatchString(method) {
+				funcHasPartialFilter = true
+			}
+
+		case *ast.Ident:
+			if reGoPartialFilterIdent.MatchString(node.Name) {
+				funcHasPartialFilter = true
+			}
+
+		case *ast.BinaryExpr:
+			// Partial-batch length comparison: len(processed) != len(records) or len(processed) < len(records)
+			if node.Op == token.NEQ || node.Op == token.LSS || node.Op == token.GTR || node.Op == token.LEQ || node.Op == token.GEQ {
+				if isGoLenCall(node.X) && isGoLenCall(node.Y) {
+					funcHasPartialFilter = true
+				}
+			}
+
+		case *ast.ForStmt:
+			if goLoopLooksLikeInPlaceRetry(node.Cond, node.Body) {
+				funcHasInPlaceRetry = true
+			}
+		case *ast.RangeStmt:
+			if goLoopLooksLikeInPlaceRetry(nil, node.Body) {
+				funcHasInPlaceRetry = true
+			}
+		}
+	})
+
+	if funcHasInPlaceRetry || (funcHasPause && hasGoAnyRetryLoop(fn.Body)) {
+		pkgState.hasInPlaceRetry = true
+	}
+
+	if len(commits) == 0 {
+		return
+	}
+
+	// Second pass: check if there is an error-skipping loop or pre-commit error skip feeding commit.
+	firstCommitPos := commits[0].pos
+	lastCommitPos := commits[len(commits)-1].pos
+	walkGoNodeWithParents(fn.Body, nil, func(n ast.Node, parents []ast.Node) {
+		ifStmt, ok := n.(*ast.IfStmt)
+		if !ok {
+			return
+		}
+		if !goCondLooksLikeErrorOrFailure(ifStmt.Cond) {
+			return
+		}
+		inLoop := hasAncestor[*ast.ForStmt](parents) || hasAncestor[*ast.RangeStmt](parents)
+		hasSkipBranch := goBlockHasBranch(ifStmt.Body, token.CONTINUE, token.BREAK) ||
+			(ifStmt.Pos() < lastCommitPos && goBlockHasReturn(ifStmt.Body))
+		if inLoop && hasSkipBranch {
+			funcHasErrorSkip = true
+			return
+		}
+		// Pre-commit early return when partial batch check fails (e.g. if !ok { return }).
+		if !inLoop && ifStmt.Pos() < firstCommitPos && goBlockHasReturn(ifStmt.Body) && funcHasPartialFilter {
+			funcHasErrorSkip = true
+		}
+	})
+
+	// Also detect loop appending successful items to a slice when errors are skipped.
+	if !funcHasPartialFilter && !funcHasErrorSkip {
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			var loopBody *ast.BlockStmt
+			switch lp := n.(type) {
+			case *ast.ForStmt:
+				loopBody = lp.Body
+			case *ast.RangeStmt:
+				loopBody = lp.Body
+			default:
+				return true
+			}
+			if loopBody != nil && goLoopConditionallyAppendsBeforeCommit(loopBody) {
+				funcHasPartialFilter = true
+				return false
+			}
+			return true
+		})
+	}
+
+	if !funcHasPartialFilter && !funcHasErrorSkip {
+		return
+	}
+
+	// Record one candidate per function at the first commit site so output stays clean and actionable.
+	c := commits[0]
+	tracker.candidates = append(tracker.candidates, commitHazardCandidate{
+		pkgKey: pkgKey,
+		file:   relPath,
+		line:   c.line,
+		api:    c.api,
+		quote:  lineAt(lines, c.line),
+	})
+}
+
+func isGoTransportCommitCall(method, recvLower string, hasKafkaImp, hasNATSImp bool) bool {
+	if goKafkaCommitMethods[method] {
+		return true
+	}
+	if method == "Commit" {
+		// Guard against SQL tx.Commit() / db.Commit()!
+		if strings.Contains(recvLower, "tx") || strings.Contains(recvLower, "db") || strings.Contains(recvLower, "sql") || strings.Contains(recvLower, "gorm") {
+			return false
+		}
+		return hasKafkaImp || strings.Contains(recvLower, "kafka") || strings.Contains(recvLower, "consumer") || strings.Contains(recvLower, "sess") || strings.Contains(recvLower, "sarama")
+	}
+	if hasNATSImp && (method == "AckAll" || method == "AckSync" || method == "Ack") {
+		return true
+	}
+	return false
+}
+
+func isGoLenCall(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	return ok && id.Name == "len"
+}
+
+func goLoopLooksLikeInPlaceRetry(cond ast.Expr, body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	hasRetryKeyword := false
+	hasTimerOrBackoff := false
+	hasWorkOrCommit := false
+	hasPauseCall := false
+	isMainConsumeChannelLoop := false
+
+	if cond != nil && reGoRetryLoopHint.MatchString(exprText(cond)) {
+		hasRetryKeyword = true
+	}
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.Ident:
+			if reGoRetryLoopHint.MatchString(node.Name) {
+				hasRetryKeyword = true
+			}
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				m := sel.Sel.Name
+				if goPauseMethods[m] {
+					hasPauseCall = true
+				}
+				if m == "Sleep" || m == "After" || m == "NewTimer" || m == "NewTicker" || strings.Contains(strings.ToLower(m), "backoff") {
+					hasTimerOrBackoff = true
+				}
+				if goKafkaCommitMethods[m] || strings.Contains(strings.ToLower(m), "process") || strings.Contains(strings.ToLower(m), "handle") || strings.Contains(strings.ToLower(m), "retry") {
+					hasWorkOrCommit = true
+				}
+				if reGoRetryLoopHint.MatchString(m) {
+					hasRetryKeyword = true
+				}
+			}
+		case *ast.CommClause:
+			if node.Comm != nil {
+				if as, ok := node.Comm.(*ast.AssignStmt); ok {
+					for _, rhs := range as.Rhs {
+						if un, ok := rhs.(*ast.UnaryExpr); ok && un.Op == token.ARROW {
+							txt := strings.ToLower(exprText(un.X))
+							if strings.Contains(txt, "records") || strings.Contains(txt, "messages") {
+								isMainConsumeChannelLoop = true
+							}
+							if strings.Contains(txt, "timer") || strings.Contains(txt, "ticker") || strings.Contains(txt, "backoff") || strings.Contains(txt, "after") || strings.Contains(txt, ".c") {
+								hasTimerOrBackoff = true
+							}
+						}
+					}
+				} else if es, ok := node.Comm.(*ast.ExprStmt); ok {
+					if un, ok := es.X.(*ast.UnaryExpr); ok && un.Op == token.ARROW {
+						txt := strings.ToLower(exprText(un.X))
+						if strings.Contains(txt, "timer") || strings.Contains(txt, "ticker") || strings.Contains(txt, "backoff") || strings.Contains(txt, "after") || strings.Contains(txt, ".c") {
+							hasTimerOrBackoff = true
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	if isMainConsumeChannelLoop && !hasTimerOrBackoff && !hasPauseCall {
+		return false
+	}
+	return (hasPauseCall && (hasWorkOrCommit || hasTimerOrBackoff || hasRetryKeyword)) ||
+		(hasTimerOrBackoff && (hasWorkOrCommit || hasRetryKeyword)) ||
+		(hasRetryKeyword && hasWorkOrCommit)
+}
+
+func hasGoAnyRetryLoop(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if fs, ok := n.(*ast.ForStmt); ok {
+			if goLoopLooksLikeInPlaceRetry(fs.Cond, fs.Body) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func goCondLooksLikeErrorOrFailure(cond ast.Expr) bool {
+	matched := false
+	ast.Inspect(cond, func(n ast.Node) bool {
+		if matched {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.BinaryExpr:
+			if node.Op == token.NEQ || node.Op == token.EQL {
+				l := strings.ToLower(exprText(node.X))
+				r := strings.ToLower(exprText(node.Y))
+				if (strings.Contains(l, "err") && r == "nil") || (strings.Contains(r, "err") && l == "nil") {
+					matched = true
+				}
+			}
+		case *ast.UnaryExpr:
+			if node.Op == token.NOT {
+				txt := strings.ToLower(exprText(node.X))
+				if txt == "ok" || strings.Contains(txt, "ok") || strings.Contains(txt, "success") || strings.Contains(txt, "valid") {
+					matched = true
+				}
+			}
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				m := strings.ToLower(sel.Sel.Name)
+				if m == "failure" || m == "failed" || m == "iserr" || m == "haserror" || m == "isretryable" {
+					matched = true
+				}
+			}
+		case *ast.Ident:
+			lower := strings.ToLower(node.Name)
+			if lower == "failed" || lower == "retryable" || lower == "haserr" || lower == "haserror" {
+				matched = true
+			}
+		}
+		return true
+	})
+	return matched
+}
+
+func goBlockHasBranch(body *ast.BlockStmt, toks ...token.Token) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if br, ok := n.(*ast.BranchStmt); ok {
+			for _, tok := range toks {
+				if br.Tok == tok {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func goBlockHasReturn(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*ast.ReturnStmt); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func goLoopConditionallyAppendsBeforeCommit(loopBody *ast.BlockStmt) bool {
+	hasAppend := false
+	hasIf := false
+	ast.Inspect(loopBody, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "append" {
+				hasAppend = true
+			}
+		case *ast.IfStmt:
+			if goCondLooksLikeErrorOrFailure(node.Cond) {
+				hasIf = true
+			}
+		}
+		return true
+	})
+	return hasAppend && hasIf
+}
+
+func scanGoFuncAsyncEmit(col *ruleCollector, fset *token.FileSet, fn *ast.FuncDecl, imports map[string]string, hasErrgroupImp bool, relPath string, lines []string) {
+	type asyncEmitSite struct {
+		node    ast.Node
+		parents []ast.Node
+		pos     token.Pos
+		endPos  token.Pos
+		line    int
+		target  string
+	}
+	type fallibleSite struct {
+		node    ast.Node
+		parents []ast.Node
+		pos     token.Pos
+		target  string
+	}
+
+	var emits []asyncEmitSite
+	var fallibles []fallibleSite
+
+	// Walk function body, collecting async emissions and recording their byte spans so
+	// calls *inside* an async goroutine/errgroup closure are not counted as subsequent handler calls.
+	walkGoNodeWithParents(fn.Body, nil, func(n ast.Node, parents []ast.Node) {
+		switch node := n.(type) {
+		case *ast.GoStmt:
+			if target := findGoEmitCallInNode(node.Call, imports); target != "" {
+				emits = append(emits, asyncEmitSite{
+					node:    node,
+					parents: append([]ast.Node(nil), parents...),
+					pos:     node.Pos(),
+					endPos:  node.End(),
+					line:    fset.Position(node.Pos()).Line,
+					target:  target,
+				})
+			}
+		case *ast.CallExpr:
+			if isGoErrgroupGoCall(node, hasErrgroupImp) {
+				if target := findGoEmitCallInNode(node.Args[0], imports); target != "" {
+					emits = append(emits, asyncEmitSite{
+						node:    node,
+						parents: append([]ast.Node(nil), parents...),
+						pos:     node.Pos(),
+						endPos:  node.End(),
+						line:    fset.Position(node.Pos()).Line,
+						target:  target,
+					})
+				}
+			}
+		}
+	})
+
+	if len(emits) == 0 {
+		return
+	}
+
+	isInsideAsyncEmit := func(pos token.Pos) bool {
+		for _, e := range emits {
+			if pos >= e.pos && pos <= e.endPos {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Collect subsequent fallible DB/Redis/HTTP/service calls in the same function.
+	walkGoNodeWithParents(fn.Body, nil, func(n ast.Node, parents []ast.Node) {
+		if isInsideAsyncEmit(n.Pos()) || hasAncestor[*ast.DeferStmt](parents) {
+			return
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
+		if isInsideGoLogger(parents, imports) || isInsideGoTelemetry(parents) {
+			return
+		}
+		target := classifyGoFallibleCall(call, parents, imports)
+		if target == "" {
+			return
+		}
+		fallibles = append(fallibles, fallibleSite{
+			node:    call,
+			parents: append([]ast.Node(nil), parents...),
+			pos:     call.Pos(),
+			target:  target,
+		})
+	})
+
+	if len(fallibles) == 0 {
+		return
+	}
+
+	// Verify whether each async emit is followed by a fallible call in reachable control flow.
+	for _, em := range emits {
+		for _, fb := range fallibles {
+			if fb.pos <= em.endPos {
+				continue
+			}
+			if !goNodesMutuallyExclusive(em.node, em.parents, fb.node, fb.parents) {
+				col.addRule(RuleKindTransport, RuleIDAsyncEmitBeforeFallibleCall, relPath, em.line, ConfidenceMedium,
+					fmt.Sprintf("[%s] Architectural ambiguity (not an automatic bug): async emit (%s) precedes fallible call (%s) in %s",
+						RuleIDAsyncEmitBeforeFallibleCall, em.target, fb.target, fn.Name.Name),
+					lineAt(lines, em.line),
+					suggestedAsyncEmitContract,
+				)
+				break
+			}
+		}
+	}
+}
+
+func isGoErrgroupGoCall(call *ast.CallExpr, hasErrgroupImp bool) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Go" || len(call.Args) != 1 {
+		return false
+	}
+	if _, isFunc := call.Args[0].(*ast.FuncLit); !isFunc {
+		return false
+	}
+	recv := strings.ToLower(exprText(sel.X))
+	return hasErrgroupImp || recv == "eg" || recv == "g" || strings.Contains(recv, "group")
+}
+
+func findGoEmitCallInNode(root ast.Node, imports map[string]string) string {
+	var found string
+	ast.Inspect(root, func(n ast.Node) bool {
+		if found != "" {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if isInsideGoLogger([]ast.Node{call}, imports) || isInsideGoTelemetry([]ast.Node{call}) {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		method := sel.Sel.Name
+		recv := exprText(sel.X)
+		recvLower := strings.ToLower(recv)
+		if method == "Close" || method == "Flush" || method == "Ping" || method == "Wait" || method == "End" {
+			return true
+		}
+		if reGoEmitMethod.MatchString(method) {
+			if method == "Send" || method == "Post" || method == "Do" {
+				if reGoEmitReceiver.MatchString(recvLower) || strings.Contains(recvLower, "http") || strings.Contains(recvLower, "client") {
+					found = recv + "." + method
+					return false
+				}
+				return true
+			}
+			found = recv + "." + method
+			return false
+		}
+		if (reGoEmitReceiver.MatchString(recvLower) || strings.Contains(recvLower, "http")) && (method == "Do" || method == "Put" || method == "Patch" || method == "Request") {
+			found = recv + "." + method
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func classifyGoFallibleCall(call *ast.CallExpr, parents []ast.Node, imports map[string]string) string {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	method := sel.Sel.Name
+	if method == "Wait" || method == "Close" || method == "Flush" || method == "End" ||
+		method == "Error" || method == "Failure" || method == "Value" || method == "Err" ||
+		method == "ErrorCode" || method == "ErrorMessage" || method == "IsRetryable" {
+		return ""
+	}
+	recv := exprText(sel.X)
+	recvLower := strings.ToLower(recv)
+	if id, ok := sel.X.(*ast.Ident); ok {
+		if reGoIgnoreFalliblePkg.MatchString(id.Name) {
+			return ""
+		}
+		if pkgPath := imports[id.Name]; pkgPath == "encoding/json" || pkgPath == "fmt" || pkgPath == "time" || pkgPath == "errors" || pkgPath == "strings" || pkgPath == "strconv" {
+			return ""
+		}
+	}
+	if reGoEmitMethod.MatchString(method) && reGoEmitReceiver.MatchString(recvLower) {
+		return ""
+	}
+	looksFallibleTarget := reGoFallibleMethod.MatchString(method) || reGoFallibleReceiver.MatchString(recvLower)
+	if !looksFallibleTarget {
+		return ""
+	}
+	// Check whether the call's error/Result return value is captured, returned, or chained with .Err().
+	if len(parents) == 0 {
+		return ""
+	}
+	for i := len(parents) - 1; i >= 0; i-- {
+		switch p := parents[i].(type) {
+		case *ast.SelectorExpr:
+			// e.g. rdb.ZAdd(...).Err()
+			if p.Sel.Name == "Err" || p.Sel.Name == "Result" {
+				return recv + "." + method
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range p.Lhs {
+				name := strings.ToLower(exprText(lhs))
+				if name == "err" || strings.HasSuffix(name, "err") || strings.Contains(name, "result") || strings.Contains(name, "res") || strings.Contains(name, "resp") {
+					return recv + "." + method
+				}
+			}
+			return ""
+		case *ast.ReturnStmt:
+			return recv + "." + method
+		case *ast.IfStmt:
+			if goCondLooksLikeErrorOrFailure(p.Cond) {
+				return recv + "." + method
+			}
+			return ""
+		case *ast.BlockStmt:
+			return ""
+		}
+	}
+	return ""
+}
+
+func goNodesMutuallyExclusive(a ast.Node, aParents []ast.Node, b ast.Node, bParents []ast.Node) bool {
+	aChain := append(append([]ast.Node(nil), aParents...), a)
+	bChain := append(append([]ast.Node(nil), bParents...), b)
+	maxCommon := len(aChain)
+	if len(bChain) < maxCommon {
+		maxCommon = len(bChain)
+	}
+	lcaIdx := -1
+	for i := 0; i < maxCommon; i++ {
+		if aChain[i] == bChain[i] {
+			lcaIdx = i
+		} else {
+			break
+		}
+	}
+	if lcaIdx < 0 || lcaIdx+1 >= len(aChain) || lcaIdx+1 >= len(bChain) {
+		return false
+	}
+	switch lca := aChain[lcaIdx].(type) {
+	case *ast.IfStmt:
+		aNext := aChain[lcaIdx+1]
+		bNext := bChain[lcaIdx+1]
+		if (aNext == lca.Body && bNext == lca.Else) || (aNext == lca.Else && bNext == lca.Body) {
+			return true
+		}
+	case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+		if aChain[lcaIdx+1] != bChain[lcaIdx+1] {
+			return true
+		}
+	}
+	return false
+}
+
+// --- Rust transport scanner ---
+
+var (
+	reRustTransportCtx  = regexp.MustCompile(`\b(?:rdkafka|StreamConsumer|BaseConsumer|CommitMode|commit_message|commit_consumer_state|store_offset|store_offsets|async_nats|jetstream)\b`)
+	reRustCommitCall    = regexp.MustCompile(`\.(commit_message|commit_consumer_state|commit|store_offset|store_offsets|ack_all|double_ack|ack)\s*\(`)
+	reRustRewindCall    = regexp.MustCompile(`\.(?:seek|seek_partitions|assign|nak|ack_with)\s*\(|AckKind::Nak`)
+	reRustPauseCall     = regexp.MustCompile(`\.(?:pause|pause_partitions)\s*\(`)
+	reRustRetryLoopLine = regexp.MustCompile(`(?i)\b(?:retry|backoff|pending|remaining|sleep|interval|tokio::select!)`)
+	reRustPartialFilter = regexp.MustCompile(`(?i)(?:\.len\s*\(\s*\)\s*(?:!=|<)|commitable|committable|max_offset|last_ok|processed|unprocessed|\.filter\s*\(|\.retain\s*\()`)
+	reRustErrorSkip     = regexp.MustCompile(`(?:Err\s*\(|\.is_err\s*\(\s*\)|\.is_none\s*\(\s*\))`)
+	reRustTokioSpawn    = regexp.MustCompile(`\b(?:tokio::(?:task::)?spawn|actix_rt::spawn)\s*\(`)
+	reRustEmitCall      = regexp.MustCompile(`(?i)(?:\.(?:send|send_result|publish|produce|emit|post|put)\s*\(|\b(?:producer|publisher|kafka|nats|jetstream)\b)`)
+	reRustFallibleCall  = regexp.MustCompile(`(?is)(?:(?:sqlx::|redis|db\.|pool\.|tx\.|client\.|cache\.|store\.|repo\.)[^;]*\?|\.(?:execute|query|query_as|fetch_one|fetch_all|fetch_optional|zadd|set|hset|del|insert|update|delete|post|put|patch)\s*\([^;]*\?)`)
+)
+
+func scanRustTransportRules(col *ruleCollector, relPath string, lines, rawLines []string, nonTestMask []bool) {
+	// Build non-test source text for file/module-level containment checks.
+	var nonTestJoined strings.Builder
+	for i, l := range lines {
+		if i < len(nonTestMask) && nonTestMask[i] {
+			nonTestJoined.WriteString(l)
+			nonTestJoined.WriteByte('\n')
+		}
+	}
+	nonTestSrc := nonTestJoined.String()
+	hasTransportCtx := reRustTransportCtx.MatchString(nonTestSrc)
+	hasRewind := reRustRewindCall.MatchString(nonTestSrc)
+	hasPause := reRustPauseCall.MatchString(nonTestSrc)
+	hasInPlaceRetry := hasPause && hasBraceBlockRetryLoop(lines, nonTestMask, reRustRetryLoopLine)
+
+	blocks := extractBraceFuncBlocks(lines, nonTestMask, reRustFnDecl)
+	for _, blk := range blocks {
+		if hasTransportCtx && !hasRewind && !(hasPause && hasInPlaceRetry) {
+			scanRustBlockCommitHazard(col, relPath, blk, lines, rawLines)
+		}
+		scanRustBlockAsyncEmit(col, relPath, blk, lines, rawLines)
+	}
+}
+
+type funcBlock struct {
+	name      string
+	startLine int // 0-based index
+	endLine   int // 0-based inclusive index
+}
+
+func extractBraceFuncBlocks(lines []string, mask []bool, reHeader *regexp.Regexp) []funcBlock {
+	var blocks []funcBlock
+	for i := 0; i < len(lines); i++ {
+		if mask != nil && (i >= len(mask) || !mask[i]) {
+			continue
+		}
+		m := reHeader.FindStringSubmatch(lines[i])
+		if m == nil {
+			continue
+		}
+		name := "handler"
+		for g := 1; g < len(m); g++ {
+			if strings.TrimSpace(m[g]) != "" {
+				name = strings.TrimSpace(m[g])
+				break
+			}
+		}
+		depth := 0
+		opened := false
+		endIdx := i
+		for j := i; j < len(lines); j++ {
+			if mask != nil && (j >= len(mask) || !mask[j]) {
+				break
+			}
+			opens := strings.Count(lines[j], "{")
+			closes := strings.Count(lines[j], "}")
+			if opens > 0 {
+				opened = true
+			}
+			depth += opens - closes
+			endIdx = j
+			if opened && depth <= 0 {
+				break
+			}
+		}
+		if opened {
+			blocks = append(blocks, funcBlock{name: name, startLine: i, endLine: endIdx})
+		}
+	}
+	return blocks
+}
+
+func hasBraceBlockRetryLoop(lines []string, mask []bool, reHint *regexp.Regexp) bool {
+	inLoop := false
+	loopDepth := 0
+	depth := 0
+	for i, l := range lines {
+		if mask != nil && (i >= len(mask) || !mask[i]) {
+			continue
+		}
+		trimmed := strings.TrimSpace(l)
+		if !inLoop && (strings.HasPrefix(trimmed, "loop") || strings.HasPrefix(trimmed, "while ") || strings.HasPrefix(trimmed, "for ")) {
+			inLoop = true
+			loopDepth = depth
+		}
+		if inLoop && reHint.MatchString(l) {
+			return true
+		}
+		depth += strings.Count(l, "{") - strings.Count(l, "}")
+		if inLoop && depth <= loopDepth && strings.Contains(l, "}") {
+			inLoop = false
+		}
+	}
+	return false
+}
+
+func scanRustBlockCommitHazard(col *ruleCollector, relPath string, blk funcBlock, lines, rawLines []string) {
+	commitLine := -1
+	commitAPI := ""
+	hasPartialOrSkip := false
+	inLoop := false
+	sawErrInLoop := false
+
+	for i := blk.startLine; i <= blk.endLine; i++ {
+		l := lines[i]
+		trimmed := strings.TrimSpace(l)
+		if strings.HasPrefix(trimmed, "for ") || strings.HasPrefix(trimmed, "while ") || strings.HasPrefix(trimmed, "loop") {
+			inLoop = true
+		}
+		if reRustPartialFilter.MatchString(l) {
+			hasPartialOrSkip = true
+		}
+		if inLoop && reRustErrorSkip.MatchString(l) {
+			sawErrInLoop = true
+		}
+		if inLoop && sawErrInLoop && (strings.Contains(l, "continue") || strings.Contains(l, "break") || strings.Contains(l, "return")) {
+			hasPartialOrSkip = true
+		}
+		if m := reRustCommitCall.FindStringSubmatch(l); m != nil && commitLine < 0 {
+			// Avoid flagging SQL tx.commit() in Rust files that also import Kafka/NATS.
+			lower := strings.ToLower(l)
+			if m[1] == "commit" && (strings.Contains(lower, "tx.commit") || strings.Contains(lower, "txn.commit") || strings.Contains(lower, "transaction")) {
+				continue
+			}
+			commitLine = i
+			commitAPI = m[1]
+		}
+	}
+
+	if commitLine >= 0 && hasPartialOrSkip {
+		col.addRule(RuleKindTransport, RuleIDCommitWithoutCursorRewind, relPath, commitLine+1, ConfidenceHigh,
+			fmt.Sprintf("[%s] Partial-batch or error-skipping commit via %s without cursor rewind (seek/nak) or pause+retry loop", RuleIDCommitWithoutCursorRewind, commitAPI),
+			rawLines[commitLine],
+			suggestedOffsetSafetyContract,
+		)
+	}
+}
+
+func scanRustBlockAsyncEmit(col *ruleCollector, relPath string, blk funcBlock, lines, rawLines []string) {
+	for i := blk.startLine; i <= blk.endLine; i++ {
+		if !reRustTokioSpawn.MatchString(lines[i]) {
+			continue
+		}
+		// Find extent of tokio::spawn(...) call.
+		parenDepth := 0
+		spawnEnd := i
+		hasEmit := false
+		for j := i; j <= blk.endLine; j++ {
+			if reRustEmitCall.MatchString(lines[j]) {
+				hasEmit = true
+			}
+			parenDepth += strings.Count(lines[j], "(") - strings.Count(lines[j], ")")
+			spawnEnd = j
+			if parenDepth <= 0 {
+				break
+			}
+		}
+		if !hasEmit {
+			continue
+		}
+		if spawnEnd+1 <= blk.endLine {
+			rest := strings.Join(lines[spawnEnd+1:blk.endLine+1], "\n")
+			if reRustFallibleCall.MatchString(rest) {
+				col.addRule(RuleKindTransport, RuleIDAsyncEmitBeforeFallibleCall, relPath, i+1, ConfidenceMedium,
+					fmt.Sprintf("[%s] Architectural ambiguity (not an automatic bug): async tokio::spawn emit precedes fallible call in %s",
+						RuleIDAsyncEmitBeforeFallibleCall, blk.name),
+					rawLines[i],
+					suggestedAsyncEmitContract,
+				)
+				return
+			}
+		}
+	}
+}
+
+// --- TypeScript / JavaScript transport scanner ---
+
+var (
+	reTSTransportCtx   = regexp.MustCompile(`\b(?:kafkajs|eachBatch|eachMessage|commitOffsets|commitOffsetsIfNecessary|resolveOffset)\b`)
+	reTSCommitCall     = regexp.MustCompile(`(?:\b[A-Za-z_$][\w$.]*\.(commitOffsets|commitOffsetsIfNecessary)\s*\(|\b(resolveOffset)\s*\()`)
+	reTSRewindCall     = regexp.MustCompile(`\.\s*seek\s*\(`)
+	reTSPauseCall      = regexp.MustCompile(`\.\s*pause\s*\(`)
+	reTSRetryLoopHint  = regexp.MustCompile(`(?i)\b(?:retry|backoff|pending|remaining|sleep|setTimeout|delay)\b`)
+	reTSPartialFilter  = regexp.MustCompile(`(?i)(?:\.length\s*(?:!==?|!=|<)|commitable|committable|maxOffset|lastOk|processed|unprocessed|\.filter\s*\()`)
+	reTSErrorSkip      = regexp.MustCompile(`(?:\bcatch\b|\bif\s*\([^)]*(?:err|!ok|failed|failure))`)
+	reTSFuncBlockStart = regexp.MustCompile(`(?:(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(|([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?\([^)]*\)(?:\s*:\s*[^={]+)?\s*=>\s*\{|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)(?:\s*:\s*[^={]+)?\s*=>\s*\{|^\s*(?:public|private|protected)?\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)(?:\s*:\s*[^={]+)?\s*\{|(?:async\s*)?\([^)]*\)(?:\s*:\s*[^={]+)?\s*=>\s*\{)`)
+	reTSControlKw      = regexp.MustCompile(`^(?:if|for|while|switch|catch|with)$`)
+	reTSVoidEmit       = regexp.MustCompile(`\bvoid\s+[A-Za-z_$][\w$.]*\.(?:send|sendBatch|publish|produce|emit|post|fetch)\s*\(`)
+	reTSUnawaitedEmit  = regexp.MustCompile(`^\s*[A-Za-z_$][\w$.]*(?:producer|publisher|kafka|nats|broker|queue|emitter)[\w$.]*\.(?:send|sendBatch|publish|produce|emit)\s*\(`)
+	reTSFallibleCall   = regexp.MustCompile(`\bawait\s+(?:[A-Za-z_$][\w$.]*\.(?:query|execute|exec|insert|update|delete|create|upsert|save|zadd|set|setnx|hset|del|incr|post|put|patch|fetch|commit)\s*\(|fetch\s*\()`)
+)
+
+func scanTSTransportRules(col *ruleCollector, relPath string, lines, rawLines []string) {
+	joined := strings.Join(lines, "\n")
+	hasTransportCtx := reTSTransportCtx.MatchString(joined)
+	hasRewind := reTSRewindCall.MatchString(joined)
+	hasPause := reTSPauseCall.MatchString(joined)
+	hasInPlaceRetry := hasPause && hasBraceBlockRetryLoop(lines, nil, reTSRetryLoopHint)
+
+	rawBlocks := extractBraceFuncBlocks(lines, nil, reTSFuncBlockStart)
+	var blocks []funcBlock
+	for _, b := range rawBlocks {
+		if reTSControlKw.MatchString(b.name) {
+			continue
+		}
+		blocks = append(blocks, b)
+	}
+	if len(blocks) == 0 && len(lines) > 0 {
+		blocks = []funcBlock{{name: "module", startLine: 0, endLine: len(lines) - 1}}
+	}
+
+	for _, blk := range blocks {
+		if hasTransportCtx && !hasRewind && !(hasPause && hasInPlaceRetry) {
+			scanTSBlockCommitHazard(col, relPath, blk, lines, rawLines)
+		}
+		scanTSBlockAsyncEmit(col, relPath, blk, lines, rawLines)
+	}
+}
+
+func scanTSBlockCommitHazard(col *ruleCollector, relPath string, blk funcBlock, lines, rawLines []string) {
+	commitLine := -1
+	commitAPI := ""
+	hasPartialOrSkip := false
+	inLoop := false
+	sawErrInLoop := false
+
+	for i := blk.startLine; i <= blk.endLine; i++ {
+		l := lines[i]
+		trimmed := strings.TrimSpace(l)
+		if strings.HasPrefix(trimmed, "for ") || strings.HasPrefix(trimmed, "for(") || strings.HasPrefix(trimmed, "while ") || strings.HasPrefix(trimmed, "while(") {
+			inLoop = true
+		}
+		if reTSPartialFilter.MatchString(l) {
+			hasPartialOrSkip = true
+		}
+		if inLoop && reTSErrorSkip.MatchString(l) {
+			sawErrInLoop = true
+		}
+		if inLoop && sawErrInLoop && (strings.Contains(l, "continue") || strings.Contains(l, "break") || strings.Contains(l, "return")) {
+			hasPartialOrSkip = true
+		}
+		if m := reTSCommitCall.FindStringSubmatch(l); m != nil && commitLine < 0 {
+			api := m[1]
+			if api == "" {
+				api = m[2]
+			}
+			commitLine = i
+			commitAPI = api
+		}
+	}
+
+	if commitLine >= 0 && hasPartialOrSkip {
+		col.addRule(RuleKindTransport, RuleIDCommitWithoutCursorRewind, relPath, commitLine+1, ConfidenceHigh,
+			fmt.Sprintf("[%s] Partial-batch or error-skipping commit via %s without cursor rewind (seek) or pause+retry loop", RuleIDCommitWithoutCursorRewind, commitAPI),
+			rawLines[commitLine],
+			suggestedOffsetSafetyContract,
+		)
+	}
+}
+
+func scanTSBlockAsyncEmit(col *ruleCollector, relPath string, blk funcBlock, lines, rawLines []string) {
+	for i := blk.startLine; i <= blk.endLine; i++ {
+		l := lines[i]
+		isVoid := reTSVoidEmit.MatchString(l)
+		isUnawaited := !strings.Contains(l, "await ") && !strings.Contains(l, "return ") && reTSUnawaitedEmit.MatchString(l)
+		if !isVoid && !isUnawaited {
+			continue
+		}
+		for k := i + 1; k <= blk.endLine; k++ {
+			if reTSFallibleCall.MatchString(lines[k]) {
+				col.addRule(RuleKindTransport, RuleIDAsyncEmitBeforeFallibleCall, relPath, i+1, ConfidenceMedium,
+					fmt.Sprintf("[%s] Architectural ambiguity (not an automatic bug): fire-and-forget emit precedes fallible call in %s",
+						RuleIDAsyncEmitBeforeFallibleCall, blk.name),
+					rawLines[i],
+					suggestedAsyncEmitContract,
+				)
+				return
+			}
+		}
+	}
+}
+
+// --- Python transport scanner ---
+
+var (
+	rePyTransportCtx  = regexp.MustCompile(`\b(?:confluent_kafka|aiokafka|AIOKafkaConsumer|KafkaConsumer|TopicPartition|store_offsets|getmany)\b`)
+	rePyCommitCall    = regexp.MustCompile(`([A-Za-z_][\w.]*)\.(commit|store_offsets)\s*\(`)
+	rePyRewindCall    = regexp.MustCompile(`\.\s*seek\s*\(`)
+	rePyPauseCall     = regexp.MustCompile(`\.\s*pause\s*\(`)
+	rePyRetryLoopHint = regexp.MustCompile(`(?i)\b(?:retry|backoff|pending|remaining|sleep)\b`)
+	rePyPartialFilter = regexp.MustCompile(`(?i)(?:len\s*\([^)]+\)\s*(?:!=|<)\s*len\s*\(|commitable|committable|max_offset|last_ok|processed|unprocessed)`)
+	rePyErrorSkip     = regexp.MustCompile(`(?:\bexcept\b|\bif\s+[^\n]*(?:err|not\s+ok|failed|failure))`)
+	rePyDefStart      = regexp.MustCompile(`^(\s*)(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(`)
+)
+
+func scanPythonTransportRules(col *ruleCollector, relPath string, rawLines []string) {
+	codeLines := make([]string, len(rawLines))
+	for i, orig := range rawLines {
+		codeLines[i] = stripPythonLineComment(orig)
+	}
+	joined := strings.Join(codeLines, "\n")
+	if !rePyTransportCtx.MatchString(joined) {
+		return
+	}
+	hasRewind := rePyRewindCall.MatchString(joined)
+	hasPause := rePyPauseCall.MatchString(joined)
+	hasInPlaceRetry := hasPause && hasPythonRetryLoop(codeLines)
+	if hasRewind || (hasPause && hasInPlaceRetry) {
+		return
+	}
+
+	blocks := extractPythonFuncBlocks(codeLines)
+	if len(blocks) == 0 && len(codeLines) > 0 {
+		blocks = []funcBlock{{name: "module", startLine: 0, endLine: len(codeLines) - 1}}
+	}
+
+	for _, blk := range blocks {
+		commitLine := -1
+		commitAPI := ""
+		hasPartialOrSkip := false
+		inLoop := false
+		sawErrInLoop := false
+
+		for i := blk.startLine; i <= blk.endLine; i++ {
+			l := codeLines[i]
+			trimmed := strings.TrimSpace(l)
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "for ") || strings.HasPrefix(trimmed, "async for ") || strings.HasPrefix(trimmed, "while ") {
+				inLoop = true
+			}
+			if rePyPartialFilter.MatchString(l) {
+				hasPartialOrSkip = true
+			}
+			if inLoop && rePyErrorSkip.MatchString(l) {
+				sawErrInLoop = true
+			}
+			if inLoop && sawErrInLoop && (strings.Contains(l, "continue") || strings.Contains(l, "break") || strings.Contains(l, "return")) {
+				hasPartialOrSkip = true
+			}
+			if m := rePyCommitCall.FindStringSubmatch(l); m != nil && commitLine < 0 {
+				recvLower := strings.ToLower(m[1])
+				if strings.Contains(recvLower, "session") || strings.Contains(recvLower, "db") || strings.Contains(recvLower, "conn") || strings.Contains(recvLower, "tx") {
+					continue
+				}
+				commitLine = i
+				commitAPI = m[2]
+			}
+		}
+
+		if commitLine >= 0 && hasPartialOrSkip {
+			col.addRule(RuleKindTransport, RuleIDCommitWithoutCursorRewind, relPath, commitLine+1, ConfidenceHigh,
+				fmt.Sprintf("[%s] Partial-batch or error-skipping commit via %s without cursor rewind (seek) or pause+retry loop", RuleIDCommitWithoutCursorRewind, commitAPI),
+				rawLines[commitLine],
+				suggestedOffsetSafetyContract,
+			)
+		}
+	}
+}
+
+func hasPythonRetryLoop(codeLines []string) bool {
+	inLoop := false
+	loopIndent := -1
+	for _, l := range codeLines {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			continue
+		}
+		indent := len(l) - len(strings.TrimLeft(l, " \t"))
+		if inLoop && indent <= loopIndent {
+			inLoop = false
+		}
+		if strings.HasPrefix(trimmed, "while ") || strings.HasPrefix(trimmed, "for ") || strings.HasPrefix(trimmed, "async for ") {
+			inLoop = true
+			loopIndent = indent
+		}
+		if inLoop && rePyRetryLoopHint.MatchString(l) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractPythonFuncBlocks(codeLines []string) []funcBlock {
+	var blocks []funcBlock
+	for i := 0; i < len(codeLines); i++ {
+		m := rePyDefStart.FindStringSubmatch(codeLines[i])
+		if m == nil {
+			continue
+		}
+		baseIndent := len(m[1])
+		endIdx := i
+		for j := i + 1; j < len(codeLines); j++ {
+			trimmed := strings.TrimSpace(codeLines[j])
+			if trimmed == "" {
+				continue
+			}
+			indent := len(codeLines[j]) - len(strings.TrimLeft(codeLines[j], " \t"))
+			if indent <= baseIndent {
+				break
+			}
+			endIdx = j
+		}
+		blocks = append(blocks, funcBlock{name: m[2], startLine: i, endLine: endIdx})
+	}
+	return blocks
 }

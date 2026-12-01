@@ -25,8 +25,8 @@ Usage:
                           [--invariant NAME]... [--invariant-source FILE]... [--dir DIR] [--force]
   kavach contract show    [--dir DIR] [--json]
   kavach contract approve [--dir DIR] [--yes]
-  kavach contract check   --new <host-command> [--old <host-command>] [--dir DIR] [--no-variants] [--json]
-                          [--save-replays DIR]
+  kavach contract check   --new <host-command> [--old <host-command>] [--dir DIR] [--no-variants] [--strict-effect-order]
+                          [--rebase-timestamps] [--invariants FILE] [--json] [--save-replays DIR]
 
 DIR defaults to ./contract. A match expression selects inputs by a value in
 their JSON data: '$.argv[0]=="HSETEX"'. A step whose output depends on the
@@ -40,8 +40,8 @@ check replays the traffic on the new build. Steps other than feature steps
 must produce the recorded outputs; feature steps should change; invariants
 must hold, on the traffic and on variants of the feature steps. Verdicts:
 pass, regression@N, still_failing@N, invariant_violated(X)@N,
-nondeterministic@N, variant_failed(K)@N, unreached@N, missing_invariant(X),
-baseline_mismatch(V), unapproved, stale_lock. Exit status 0 only for pass.
+nondeterministic@N, reordered_effects@N, variant_failed(K)@N, unreached@N,
+missing_invariant(X), baseline_mismatch(V), unapproved, stale_lock. Exit status 0 only for pass.
 Each check is a round in DIR/rounds.jsonl; "streak" counts rounds in a row
 with the same outcome. The round's failing variants are saved to DIR/variants/
 (replaced by each check) and kept in DIR/rounds/N/: variant-K.kavach and
@@ -227,6 +227,9 @@ func contractCheck(u ui, args []string, stdout, stderr io.Writer) int {
 	oldBin := fs.String("old", "", "host command for the base build (checks that the traffic matches it)")
 	newBin := fs.String("new", "", "host command for the build under test")
 	noVariants := fs.Bool("no-variants", false, "skip variants of the feature steps")
+	strictEffectOrder := fs.Bool("strict-effect-order", false, "fail with reordered_effects@N whenever --new swaps two mutating effects relative to the baseline")
+	rebaseTimestamps := fs.Bool("rebase-timestamps", false, "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying traffic.kavach")
+	invariantsPath := fs.String("invariants", "", "path to declarative .kavach/invariants.yaml (optional; \"none\" disables)")
 	asJSON := fs.Bool("json", false, "print the report as JSON")
 	saveReplays := fs.String("save-replays", "", "write each build's replay of the traffic to `DIR`/replay-old.json and replay-new.json, as kavach replay --json prints it")
 	if pos, err := parse(fs, args); err != nil || len(pos) != 0 {
@@ -236,7 +239,11 @@ func contractCheck(u ui, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "kavach contract check: --new is required")
 		return exitUsage
 	}
-	r, wall, err := checkContract(*dir, *oldBin, *newBin, *noVariants, *saveReplays)
+	r, wall, err := checkContractWithOptions(*dir, *oldBin, *newBin, *noVariants, *saveReplays, contractCheckExtra{
+		StrictEffectOrder: *strictEffectOrder,
+		RebaseTimestamps:  *rebaseTimestamps,
+		InvariantsPath:    *invariantsPath,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach contract check: %v\n", err)
 		return exitError
@@ -256,11 +263,21 @@ func contractCheck(u ui, args []string, stdout, stderr io.Writer) int {
 	return exitFail
 }
 
+type contractCheckExtra struct {
+	StrictEffectOrder bool
+	RebaseTimestamps  bool
+	InvariantsPath    string
+}
+
 // checkContract checks the build newBin against the contract in dir. With
 // save set, each build's replay of the traffic (not of its variants) is
 // written there too, as kavach replay --json prints it: replay-old.json, and
 // replay-new.json unless the base build's replay already failed the check.
 func checkContract(dir, oldBin, newBin string, noVariants bool, save string) (*contract.Report, time.Duration, error) {
+	return checkContractWithOptions(dir, oldBin, newBin, noVariants, save, contractCheckExtra{})
+}
+
+func checkContractWithOptions(dir, oldBin, newBin string, noVariants bool, save string, extra contractCheckExtra) (*contract.Report, time.Duration, error) {
 	d, err := contract.Load(dir)
 	if err != nil {
 		return nil, 0, err
@@ -295,7 +312,19 @@ func checkContract(dir, oldBin, newBin string, noVariants bool, save string) (*c
 		return nil, 0, fmt.Errorf("new build: %w", err)
 	}
 	defer closeNew()
-	o := contract.CheckOptions{New: wrapSave(newRun, "replay-new.json"), NoVariants: noVariants, Parallel: runtime.NumCPU(), Build: newBin}
+	invPath := strings.TrimSpace(extra.InvariantsPath)
+	if strings.EqualFold(invPath, "none") || strings.EqualFold(invPath, "off") {
+		invPath = ""
+	}
+	o := contract.CheckOptions{
+		New:               wrapSave(newRun, "replay-new.json"),
+		NoVariants:        noVariants,
+		Parallel:          runtime.NumCPU(),
+		Build:             newBin,
+		StrictEffectOrder: extra.StrictEffectOrder,
+		RebaseTimestamps:  extra.RebaseTimestamps,
+		InvariantsPath:    invPath,
+	}
 	if oldBin != "" {
 		oldRun, closeOld, err := hostContractReplayer(oldBin)
 		if err != nil {
@@ -318,7 +347,14 @@ func hostContractReplayer(bin string) (contract.ReplayFunc, func() error, error)
 }
 
 func contractReport(dir string, r *contract.Report) map[string]any {
-	return map[string]any{"dir": dir, "report": r, "verdict": r.Verdict, "passed": r.Passed}
+	out := map[string]any{"dir": dir, "report": r, "verdict": r.Verdict, "passed": r.Passed}
+	if len(r.ReorderedEffects) > 0 {
+		out["reordered_effects"] = r.ReorderedEffects
+	}
+	if len(r.Warnings) > 0 {
+		out["warnings"] = r.Warnings
+	}
+	return out
 }
 
 func printCheck(u ui, w io.Writer, dir string, r *contract.Report, wall time.Duration) {
@@ -367,6 +403,12 @@ func printCheck(u ui, w io.Writer, dir string, r *contract.Report, wall time.Dur
 	fmt.Fprintf(w, "%s%s\n", u.label("verdict", 10), u.paint(r.Verdict, ansiBold, style))
 	if r.Detail != "" && !r.Passed {
 		fmt.Fprintf(w, "          %s\n", u.paint(r.Detail, style))
+	}
+	if len(r.ReorderedEffects) > 0 {
+		printReorderedEffectsBlock(u, w, 10, r.ReorderedEffects)
+	}
+	if len(r.Warnings) > 0 {
+		printWarningsBlock(u, w, 10, r.Warnings, len(r.ReorderedEffects) > 0)
 	}
 	fmt.Fprintf(w, "%s%d (same outcome %d in a row)\n", u.label("round", 10), r.Round, r.Streak)
 	fmt.Fprintf(w, "%s%s\n", u.label("wall", 10), u.paint(fmt.Sprintf("%.1f ms", ms(wall)), ansiYellow))

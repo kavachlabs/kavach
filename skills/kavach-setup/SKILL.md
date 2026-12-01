@@ -13,12 +13,25 @@ description: >
   OCaml, Haskell, Julia, or pure in-memory engines.
 compatibility: Requires the `kavach` CLI on PATH (and `kavach-recorder` for production sidecar recording).
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
 ---
 
 # Instrument a Service with Kavach (`kavach-setup`)
 
 Onboard a service to Kavach so it captures PII-scrubbed traces over lock-free `KVRING02` shared memory (`SPEC.md §10.7`) and runs offline as a deterministic `kavach-host` (`SPEC.md §9`) for `kavach replay`, `kavach diff`, and `kavach map`.
+
+## Service-Boundary & Consumer-Loop Rules (Read Before Wiring)
+
+Follow these two non-negotiable wiring rules before attaching any driver or harness:
+
+1. **External Boundary First (Caller-Precondition Rule):**
+   Always attach Kavach at the **outermost process boundary** (HTTP/gRPC router, Kafka `PartitionConsumer` / commit loop, cron/worker entrypoint, or public service interface) where real callers validate and prepare inputs.
+   - **Why (`openmeterio/openmeter#5672`/`#5673` lesson):** Wrapping or fuzzing an internal helper directly (such as `credit/engine.Run`) makes it trivial to construct input states that real callers never allow — for example, passing an empty `startingSnapshot.Balances` map when production callers always pre-seed `0.0` balances for future grants.
+   - **Hard Rule:** **Never** wrap an internal helper function as your service boundary, and **never** file or classify a bug from an internal helper without tracing at least one real public/external caller path proving that external input or gateway state can actually reach that failing state without violating caller-enforced pre-seeding or validation.
+2. **Preserve Commit Loops (`kavachkgo` & Stream Consumers):**
+   When integrating a Kafka or stream consumer that manages manual offsets (`CommitRecords`, `CommitOffsets`, `SetOffsets`, `PauseFetchPartitions`, `ResumeFetchPartitions`), **do not** short-circuit the consumer group by feeding single records directly into an inner `ProcessRecords` callback.
+   - **Why (`getlago/lago#894` lesson):** Bypassing `PartitionConsumer.processRecordsAndCommit` hides eager `franz-go` fetch-cursor advancement and silent offset skips when a partial batch fails and the next batch commits past the failed offset.
+   - **Hard Rule:** Whenever `CommitRecords`, `CommitOffsets`, `SetOffsets`, or `PauseFetchPartitions` exist in the codebase (flagged by `kavach rules scan --kinds transport`), prefer **`kavachkgo.WrapCommitLoop`** or **`kavachkgo.WrapPollClient`** over `WrapBatchConsumer`, so the real commit, cursor-rewind (`SetOffsets`), partition-pause (`PauseFetchPartitions` + in-place retry), and rebalance callbacks execute inside offline replay via `PartitionLedger`.
 
 ## Choose the Integration Mode
 
@@ -33,13 +46,14 @@ Always prefer **Mode 1** when onboarding a Go or TypeScript/Node 22 service with
 
 ## Mode 1: Frictionless Driver Capture (Default — Go & TypeScript/Node 22)
 
-### Step 1: Initialize & Audit (`kavach init` + `kavach doctor`)
+### Step 1: Initialize & Audit (`kavach init` + `kavach doctor` + `kavach rules scan`)
 
-Run both commands at the repository root before editing any code:
+Run these commands at the repository root before editing any code:
 
 ```bash
 kavach init
 kavach doctor
+kavach rules scan --dir . --kinds transport,clock
 ```
 
 - **`kavach init`** auto-detects language and drivers (`pgx/v5`, `database/sql`, `gorm`, `go-redis/v9`, `franz-go`/`kgo`, `net/http`/`chi`/`gin`/`echo` in Go; `pg`/Drizzle/Prisma, `ioredis`, `kafkajs`, `node:http`/Express/Fastify/Hono/Next.js/`fetch` in TypeScript/Node 22) and scaffolds:
@@ -48,9 +62,13 @@ kavach doctor
   - `.kavach/map.json` + Day-0 interactive `.kavach/map.html` — static topology of handlers, stores, sinks, and invariants.
   - `.github/workflows/kavach.yml` — offline, zero-DB PR merge gate running `kavach diff`.
 - **`kavach doctor`** audits non-determinism call sites that could cause replay drift:
-  - **Bare clocks:** `time.Now()` / `time.Since()` / `time.Until()` (Go) or `Date.now()` / `new Date()` / `performance.now()` (TS). Route business-logic timestamps through `kv.Now(ctx)` (Go) or `kv.now()` (TS).
+  - **Bare clocks:** `time.Now()` / `time.Since()` / `time.Until()` (Go) or `Date.now()` / `new Date()` / `performance.now()` (TS). Route business-logic timestamps — especially payload TTL/expiry checks like `time.Since(event.IngestedTime()) < 12*time.Hour` (`wall_clock_expiry_condition`) — through `kv.Now(ctx)` / `kavach/clock` (Go) or `kv.now()` (TS) so aged capsules do not silently rot into DLQ/expiry during CI replay (or pass `--rebase-timestamps` on legacy capsules).
   - **Bare rand / UUID:** `math/rand`, `crypto/rand`, `uuid.New` (Go) or `Math.random()`, `crypto.randomUUID()` (TS). Route business-logic randomness through `kv.Rand(ctx)` (Go) or `kv.rand()` (TS).
   - **Detached contexts (Go):** `context.Background()` / `context.TODO()` inside request/message handlers; propagate the handler's `ctx` so driver calls attach cleanly to the active step.
+- **`kavach rules scan --dir . --kinds transport,clock`** flags consumer-loop hazards before wiring:
+  - `commit_without_cursor_rewind`: partial-batch/error-skipping commits lacking `SetOffsets`/`Seek` or `PauseFetchPartitions` + in-place retry loop -> wire with `WrapCommitLoop` / `WrapPollClient` and declare `offset_safety`.
+  - `async_emit_before_fallible_call`: architectural ambiguity (not an automatic bug) where `go ...` / `errgroup.Go` / `tokio::spawn` / `void producer.send` precedes fallible DB/Redis/HTTP calls -> confirm `sinks:`, `retry_scope: in_process`, and `causal_order` in `/kavach-invariants`.
+  - `wall_clock_expiry_condition`: wall-clock comparisons against payload timestamps inside control flow -> virtualize clock reads or use `--rebase-timestamps`.
 
 ### Step 2: Wrap Existing Drivers at Client Initialization
 
@@ -98,6 +116,22 @@ func main() {
 	log.Fatal(kv.ServeOrReplay(mux))
 }
 ```
+
+#### Go Kafka Consumers with Manual Commits (`WrapCommitLoop` / `WrapPollClient`)
+
+When the service calls `CommitRecords`, `CommitOffsets`, `SetOffsets`, or `PauseFetchPartitions`, keep the commit/pause/cursor loop **inside** the replay boundary instead of calling `WrapBatchConsumer`:
+
+```go
+// Mode A — Drop-in commit-loop wrapper (executes PartitionConsumer.processRecordsAndCommit offline):
+loop := kavachkgo.WrapCommitLoop(kv, kafka, "events", func(ctx context.Context, records []*kgo.Record) error {
+	return partitionConsumer.ProcessRecordsAndCommit(ctx, records)
+})
+
+// Mode B — Full poll-loop client (for consumers driving PollFetches + PauseFetchPartitions/OnPartitionsRevoked):
+// pollClient := kavachkgo.WrapPollClient(kv, opts...)
+```
+
+`kavachkgo`'s embedded `PartitionLedger` enforces exact `franz-go` eager `FetchCursor` advancement, `kafka:commit` / `kafka:seek` / `kafka:pause` / `kafka:resume` outputs, and `kafka:control` rebalance resets offline with zero broker connections.
 
 #### TypeScript / Node 22 (`@kavachlabs/*`)
 

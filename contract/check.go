@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/journal"
 	"github.com/kavachlabs/kavach/replay"
 )
@@ -31,8 +33,27 @@ type CheckOptions struct {
 	Parallel int
 	// Build names the build in rounds.jsonl, e.g. its host command.
 	Build string
-	// Now stamps the round. Zero means time.Now.
+	// Now stamps the round (and drives deterministic clock-rot detection /
+	// timestamp rebasing when non-zero). Zero means time.Now.
 	Now time.Time
+	// StrictEffectOrder upgrades any detected ReorderedEffects between the base
+	// build (or recorded traffic) and the new build from a warning to a hard
+	// failure (reordered_effects@N).
+	StrictEffectOrder bool
+	// RebaseTimestamps shifts recorded ISO-8601/RFC3339 and Unix timestamp
+	// fields in JSON inputs and environment in-memory by
+	// (now - journal.RecordedAt) before replay without modifying traffic.kavach.
+	RebaseTimestamps bool
+	// CausalOrderRules optionally supplies causal_order constraints to match
+	// against ReorderedEffects (in addition to any KindCausalOrder rules loaded
+	// from InvariantsPath, Invariants, or YAML InvariantSources).
+	CausalOrderRules []replay.CausalOrderRule
+	// InvariantsPath optionally loads declarative .kavach/invariants.yaml rules
+	// (including causal_order rules) and forwards them into replay.Options.
+	InvariantsPath string
+	// Invariants supplies inline declarative invariant rules evaluated alongside
+	// handler-declared invariants.
+	Invariants []kconfig.InvariantRule
 }
 
 // VariantFailure is a variant of a feature step that the new build failed.
@@ -92,6 +113,14 @@ type Report struct {
 	// VariantKinds counts the variants of each class of mutation.
 	VariantKinds map[string]*KindCount `json:"variant_kinds,omitempty"`
 
+	// ReorderedEffects lists steps where the new build inverted the relative
+	// execution order of two or more mutating effects compared to the base build
+	// (or recorded traffic when Old is nil).
+	ReorderedEffects []replay.ReorderedEffect `json:"reordered_effects,omitempty"`
+	// Warnings collects non-fatal diagnostic advisories (e.g. clock_rot_warning
+	// and reordered_effects).
+	Warnings []replay.Warning `json:"warnings,omitempty"`
+
 	// Round is this check's number in rounds.jsonl. Streak is how many
 	// rounds in a row, ending with this one, had the same outcome.
 	Round  int `json:"round"`
@@ -104,18 +133,34 @@ type Report struct {
 // the new build's replay of each under rounds/<round>/.
 func (d *Dir) Check(o CheckOptions) (*Report, error) {
 	r := &Report{Lock: d.Lock(), Features: d.FeatureSeqs(), Changed: []replay.Change{}, Unreached: []uint64{}, VariantFailures: []VariantFailure{}, Invariants: d.Contract.Invariants}
-	opts := replay.Options{Features: d.Features}
+	opts := replay.Options{
+		Features:         d.Features,
+		RebaseTimestamps: o.RebaseTimestamps,
+		InvariantsPath:   o.InvariantsPath,
+		Invariants:       o.Invariants,
+	}
+	if !o.Now.IsZero() {
+		nowVal := o.Now.UTC()
+		opts.Now = func() time.Time { return nowVal }
+	}
+	var baseSteps []replay.StepResult
 	if o.Old != nil {
 		base, err := o.Old(d.Traffic, opts)
 		if err != nil {
 			return nil, fmt.Errorf("old build: %w", err)
 		}
 		r.Baseline = base.String()
+		r.Warnings = appendUniqueContractWarnings(r.Warnings, base.Warnings...)
+		baseSteps = base.Steps
 		switch {
 		case !base.Passed():
 			r.fail("baseline_mismatch("+base.String()+")", "the base build does not replay the traffic: "+base.Detail)
 		case len(base.Changed) > 0:
 			r.fail(fmt.Sprintf("baseline_mismatch(changed@%d)", base.Changed[0].Seq), "the base build changes a feature step's recorded outputs: "+base.Changed[0].Detail)
+		}
+	} else {
+		if steps, err := replay.StepsFromJournal(d.Traffic); err == nil {
+			baseSteps = steps
 		}
 	}
 	if r.Verdict == "" {
@@ -127,6 +172,17 @@ func (d *Dir) Check(o CheckOptions) (*Report, error) {
 		r.Changed = append(r.Changed, res.Changed...)
 		r.Unreached = append(r.Unreached, res.Unreached...)
 		r.Declared = res.Invariants
+		r.Warnings = appendUniqueContractWarnings(r.Warnings, res.Warnings...)
+		r.ReorderedEffects = replay.DetectReorderedEffects(baseSteps, res.Steps)
+		for _, re := range r.ReorderedEffects {
+			r.Warnings = appendUniqueContractWarnings(r.Warnings, replay.Warning{
+				Code:    replay.WarningReorderedEffects,
+				Step:    re.Step,
+				Seq:     effectiveReorderSeq(re),
+				Message: formatContractReorderMessage(re),
+				Detail:  formatContractReorderDetail(re),
+			})
+		}
 		for _, name := range d.Contract.Invariants {
 			if !contains(res.Invariants, name) {
 				r.MissingInvariants = append(r.MissingInvariants, name)
@@ -139,6 +195,21 @@ func (d *Dir) Check(o CheckOptions) (*Report, error) {
 			r.fail(fmt.Sprintf("regression@%d", *res.Seq), res.Detail)
 		case !res.Passed():
 			r.fail(res.String(), res.Detail)
+		}
+		if r.Verdict == "" && len(r.ReorderedEffects) > 0 {
+			causalRules := d.collectCausalOrderRules(o)
+			if rule, re, sp := replay.MatchCausalOrderReorders(causalRules, r.ReorderedEffects); rule != nil {
+				seq := effectiveReorderSeq(*re)
+				r.fail(
+					fmt.Sprintf("%s(%s)@%d", replay.StatusInvariantViolated, rule.Name, seq),
+					fmt.Sprintf("causal_order %q violated on step %d: %q moved ahead of %q (%s)",
+						rule.Name, re.Step, sp.After, sp.Before, formatContractReorderDetail(*re)),
+				)
+			} else if o.StrictEffectOrder {
+				first := r.ReorderedEffects[0]
+				seq := effectiveReorderSeq(first)
+				r.fail(fmt.Sprintf("%s@%d", replay.VerdictReorderedEffects, seq), formatContractReorderDetail(first))
+			}
 		}
 	}
 	var failed []failedVariant
@@ -194,6 +265,15 @@ func (d *Dir) checkVariants(r *Report, o CheckOptions) ([]failedVariant, error) 
 		}
 		r.VariantKinds[k].Candidates++
 	}
+	varOpts := replay.Options{
+		RebaseTimestamps: o.RebaseTimestamps,
+		InvariantsPath:   o.InvariantsPath,
+		Invariants:       o.Invariants,
+	}
+	if !o.Now.IsZero() {
+		nowVal := o.Now.UTC()
+		varOpts.Now = func() time.Time { return nowVal }
+	}
 	results := make([]*replay.Result, len(vs))
 	errs := make([]error, len(vs))
 	sem := make(chan struct{}, max(o.Parallel, 1))
@@ -203,7 +283,7 @@ func (d *Dir) checkVariants(r *Report, o CheckOptions) ([]failedVariant, error) 
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			results[i], errs[i] = o.New(vj, replay.Options{})
+			results[i], errs[i] = o.New(vj, varOpts)
 		}()
 	}
 	wg.Wait()
@@ -223,7 +303,7 @@ func (d *Dir) checkVariants(r *Report, o CheckOptions) ([]failedVariant, error) 
 		// A failure the base build has too, before the feature input, is not
 		// the new build's doing: the variant broke behaviour that predates it.
 		if o.Old != nil && res.Seq != nil && *res.Seq < info.Incident {
-			old, err := o.Old(vs[i], replay.Options{})
+			old, err := o.Old(vs[i], varOpts)
 			if err != nil {
 				return nil, fmt.Errorf("old build, variant %d: %w", info.ID, err)
 			}
@@ -328,4 +408,88 @@ func (d *Dir) addRound(r *Report, o CheckOptions) error {
 	b, _ := json.Marshal(cur)
 	_, err = f.Write(append(b, '\n'))
 	return err
+}
+
+func (d *Dir) collectCausalOrderRules(o CheckOptions) []replay.CausalOrderRule {
+	out := append([]replay.CausalOrderRule(nil), o.CausalOrderRules...)
+	addFromRules := func(rules []kconfig.InvariantRule) {
+		for _, rule := range rules {
+			if rule.Kind != kconfig.KindCausalOrder {
+				continue
+			}
+			out = append(out, replay.CausalOrderRule{
+				Name:   rule.Name,
+				Before: rule.Before,
+				After:  append([]string(nil), rule.After...),
+			})
+		}
+	}
+	addFromRules(o.Invariants)
+	if o.InvariantsPath != "" {
+		if f, err := kconfig.LoadInvariants(o.InvariantsPath); err == nil {
+			addFromRules(f.Invariants)
+		}
+	}
+	for _, src := range d.Contract.InvariantSources {
+		lower := strings.ToLower(src)
+		if !strings.HasSuffix(lower, ".yaml") && !strings.HasSuffix(lower, ".yml") {
+			continue
+		}
+		full := src
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(d.Path, src)
+		}
+		if f, err := kconfig.LoadInvariants(full); err == nil {
+			addFromRules(f.Invariants)
+		}
+	}
+	return out
+}
+
+func effectiveReorderSeq(re replay.ReorderedEffect) uint64 {
+	if re.Seq > 0 {
+		return re.Seq
+	}
+	if re.Step > 0 {
+		return uint64(re.Step)
+	}
+	return 0
+}
+
+func formatContractReorderMessage(re replay.ReorderedEffect) string {
+	if len(re.SwappedPairs) == 0 {
+		return fmt.Sprintf("step %d reordered mutating effects", re.Step)
+	}
+	first := re.SwappedPairs[0]
+	if len(re.SwappedPairs) == 1 {
+		return fmt.Sprintf("patch moved %q ahead of %q on step %d", first.After, first.Before, re.Step)
+	}
+	return fmt.Sprintf("patch moved %q ahead of %q (%d swapped mutating effect pairs) on step %d",
+		first.After, first.Before, len(re.SwappedPairs), re.Step)
+}
+
+func formatContractReorderDetail(re replay.ReorderedEffect) string {
+	return fmt.Sprintf("step %d mutating effect order changed from [%s] to [%s]",
+		re.Step, strings.Join(re.OldOrder, " -> "), strings.Join(re.NewOrder, " -> "))
+}
+
+func appendUniqueContractWarnings(dst []replay.Warning, more ...replay.Warning) []replay.Warning {
+	type key struct {
+		code string
+		step int
+		msg  string
+	}
+	seen := make(map[key]bool, len(dst))
+	for _, w := range dst {
+		seen[key{w.Code, w.Step, w.Message}] = true
+	}
+	for _, w := range more {
+		k := key{w.Code, w.Step, w.Message}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		dst = append(dst, w)
+	}
+	return dst
 }
