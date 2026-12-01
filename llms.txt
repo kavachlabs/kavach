@@ -12,8 +12,9 @@ Start with AGENTS.md. It is the loop to follow and the table of verdicts. Never 
 
 ## Docs
 
-- [README.md](README.md): the demo (a wallet ledger that crashes on `"amount": null`), how recording, replay and verification work, and what is out of scope.
+- [README.md](README.md): quickstart for v0.5.0 driver SDKs (`kavach-go`, `@kavachlabs/*`), CLI quick reference, wallet ledger demo, and CI composite action.
 - [SPEC.md](SPEC.md): the journal and fixture format, the fix-verification rules (section 6.1), and the host and recorder protocols (sections 9 and 10).
+- [docs/design/transport-fidelity-and-causal-contracts.md](docs/design/transport-fidelity-and-causal-contracts.md): v0.5 transport-fidelity replay (`kavachkgo` `PartitionLedger`/`WrapCommitLoop`/`WrapPollClient`), unified effect timelines (`reordered_effects`/`--strict-effect-order`), clock-rot protection (`clock_rot_warning`/`--rebase-timestamps`), sink semantics (`sinks:`, `causal_order`, `offset_safety`, `at_least_once_emit`, `retry_scope`), `batch_commit_advance`, and `rules scan --kinds transport,clock`.
 - [MAP.md](MAP.md): `kavach map` usage (including `--watch` live HTTP/SSE map), `map.json` spec, invariant-status semantics, overlay schema, and the `kavach_map` MCP tool.
 - [BENCHMARKS.md](BENCHMARKS.md): every published number, with the command that measured it.
 - [CONTRIBUTING.md](CONTRIBUTING.md): DCO sign-off is required on every commit; keep pull requests small.
@@ -24,9 +25,9 @@ Start with AGENTS.md. It is the loop to follow and the table of verdicts. Never 
 - [examples/ledger/protocol](examples/ledger/protocol): the same service in Julia, speaking the host and recorder protocols directly with no SDK, as INTEGRATING.md describes.
 - [bench](bench): ten planted bugs, each with a correct and a too-narrow fix, run with `go test ./bench -v`.
 - [sdk](sdk): the SDKs, one per language (Go, Python, TypeScript, Rust, Java, C and C++, Julia, Ruby, PHP, Elixir, Haskell, OCaml), each with a port of the ledger demo.
-- [replay](replay): the replay engine, host-protocol driver and fix verification behind the CLI.
+- [replay](replay): the replay engine, host-protocol driver, unified effect timeline (`reordered_effects`), clock-rot guard (`clock_rot_warning`/`--rebase-timestamps`), distributed invariant checks (`causal_order`, `offset_safety`, `at_least_once_emit`, `retry_scope`), `batch_commit_advance` exploration/shrinking, and fix verification behind the CLI.
 - [contract](contract): behaviour contracts for features (SPEC.md section 6.4) behind `kavach contract`.
-- [cmd/kavach](cmd/kavach): the CLI (`inspect`, `replay`, `diff`, `list`, `contract`, `map` with `--watch` live server, `rules`, `explore`, `shrink`, `findings`, `report`, `compose`) and the MCP server (`kavach mcp`, including `kavach_map`, `kavach_explore`, `kavach_shrink`, `kavach_rules_check`).
+- [cmd/kavach](cmd/kavach): the CLI (`inspect`, `replay`, `diff`, `list`, `contract`, `map` with `--watch` live server, `rules` including `scan --kinds transport,clock`, `explore`, `shrink`, `findings`, `report`, `compose`) and the MCP server (`kavach mcp`, including `kavach_map`, `kavach_explore`, `kavach_shrink`, `kavach_rules_check`).
 
 ## Optional
 
