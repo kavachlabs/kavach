@@ -65,8 +65,9 @@ type VerifyOptions struct {
 	// (merged over any sinks: loaded from InvariantsPath) so VerifyWith can
 	// enforce CheckSinkPayloadConsistency on duplicate/rebalance variants.
 	Sinks map[string]kconfig.SinkSpec
-	// ExcludeKinds lists mutation kinds (gateway_fault, clock, field, pair,
-	// move, drop, duplicate) to omit during verification.
+	// ExcludeKinds lists mutation kinds (schrodinger, gateway_fault,
+	// batch_commit_advance, clock, field, pair, move, drop, duplicate) to omit
+	// during verification.
 	ExcludeKinds []string
 	// IncludeAmbiguousCommit enables ambiguous-commit retry fault variants on
 	// write-like gateway calls.
@@ -434,7 +435,14 @@ func verifyHealthyBaselineFaults(
 	if err != nil {
 		return nil, err
 	}
-	bundles := interleaveVariantBundles(gwBundles, batchBundles, limit)
+	var schrodingerBundles []variantBundle
+	if !opts.IncludeAmbiguousCommit {
+		schrodingerBundles, err = schrodingerFaultBundlesWithOptions(j, limit, fopts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	bundles := interleaveVariantBundleSlices(limit, gwBundles, batchBundles, schrodingerBundles)
 	if len(bundles) == 0 {
 		v.Status, v.Verdict, v.Seq, v.Detail = v.New.Status, v.New.String(), v.New.Seq, v.New.Detail
 		return v, nil
@@ -583,19 +591,33 @@ func verifyHealthyBaselineFaults(
 }
 
 func interleaveVariantBundles(a, b []variantBundle, limit int) []variantBundle {
-	if limit <= 0 {
-		limit = len(a) + len(b)
+	return interleaveVariantBundleSlices(limit, a, b)
+}
+
+func interleaveVariantBundleSlices(limit int, lists ...[]variantBundle) []variantBundle {
+	total := 0
+	for _, l := range lists {
+		total += len(l)
 	}
-	out := make([]variantBundle, 0, min(len(a)+len(b), limit))
-	ia, ib := 0, 0
-	for len(out) < limit && (ia < len(a) || ib < len(b)) {
-		if ia < len(a) {
-			out = append(out, a[ia])
-			ia++
+	if limit <= 0 {
+		limit = total
+	}
+	out := make([]variantBundle, 0, min(total, limit))
+	idx := make([]int, len(lists))
+	for len(out) < limit {
+		progressed := false
+		for li, l := range lists {
+			if len(out) >= limit {
+				break
+			}
+			if idx[li] < len(l) {
+				out = append(out, l[idx[li]])
+				idx[li]++
+				progressed = true
+			}
 		}
-		if len(out) < limit && ib < len(b) {
-			out = append(out, b[ib])
-			ib++
+		if !progressed {
+			break
 		}
 	}
 	for i := range out {
@@ -810,6 +832,11 @@ func failureOf(r *Result) string {
 		return journal.MarkerError + ": " + last.Error
 	case StatusInvariantViolated:
 		return "invariant: " + r.Invariant
+	case StatusAmbiguousDoubleEffect:
+		if r.Detail != "" {
+			return string(StatusAmbiguousDoubleEffect) + ": " + r.Detail
+		}
+		return string(StatusAmbiguousDoubleEffect)
 	}
 	return ""
 }
@@ -908,6 +935,10 @@ func failureMatches(actual, expected string) bool {
 	if actual == expected {
 		return true
 	}
+	const ambigPrefix = string(StatusAmbiguousDoubleEffect) + ": "
+	if strings.HasPrefix(actual, ambigPrefix) && strings.HasPrefix(expected, ambigPrefix) {
+		return normalizeFailure(actual) == normalizeFailure(expected)
+	}
 	if (strings.HasPrefix(actual, journal.MarkerError+": ") && strings.HasPrefix(expected, journal.MarkerError+": ")) ||
 		(strings.HasPrefix(actual, journal.MarkerPanic+": ") && strings.HasPrefix(expected, journal.MarkerPanic+": ")) {
 		return normalizeFailure(actual) == normalizeFailure(expected)
@@ -919,7 +950,11 @@ func failureMatches(actual, expected string) bool {
 // timestamps, UUIDs, hex hashes, and numeric literals inside the message.
 func normalizeFailure(s string) string {
 	var prefix, body string
+	const ambigPrefix = string(StatusAmbiguousDoubleEffect) + ": "
 	switch {
+	case strings.HasPrefix(s, ambigPrefix):
+		prefix = ambigPrefix
+		body = s[len(prefix):]
 	case strings.HasPrefix(s, journal.MarkerError+": "):
 		prefix = journal.MarkerError + ": "
 		body = s[len(prefix):]

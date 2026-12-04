@@ -10,6 +10,13 @@ import {
   formatPgArgs,
   reconstructPgError,
 } from "./codec.js";
+import {
+  type PGliteCompatibleExecutor,
+  type PgHydrationBundle,
+  type SeedCollector,
+  SavepointWorker,
+  type SavepointWorkerOptions,
+} from "./savepoint.js";
 
 export interface PgFieldDef {
   name: string;
@@ -63,6 +70,17 @@ export interface WrappedPgPool<T extends PgPoolLike = PgPoolLike> extends PgPool
   connect(): Promise<WrappedPgClient>;
 }
 
+export interface WrapPgOptions {
+  savepoint?: SavepointWorker;
+  seedCollector?: SeedCollector;
+}
+
+export interface SavepointPool extends WrappedPgPool<PgPoolLike> {
+  worker(): SavepointWorker;
+  hydrate(bundle: PgHydrationBundle): Promise<void>;
+  reset(): Promise<void>;
+}
+
 function normalizeQueryArgs(
   textOrConfig: string | PgQueryConfig,
   valuesOrCb?: unknown[] | PgQueryCallback,
@@ -97,7 +115,13 @@ async function executeQuery<R>(
   rawClient: PgClientLike | null,
   textOrConfig: string | PgQueryConfig,
   valuesOrCb?: unknown[] | PgQueryCallback,
+  opts?: WrapPgOptions,
 ): Promise<PgQueryResult<R>> {
+  if (opts?.savepoint && kv.isReplay()) {
+    const { sql, values, rowMode } = normalizeQueryArgs(textOrConfig, valuesOrCb);
+    return opts.savepoint.query<R>(rowMode ? { text: sql, values, rowMode } : { text: sql, values });
+  }
+
   const { sql, values, rowMode } = normalizeQueryArgs(textOrConfig, valuesOrCb);
 
   if (kv.isOff()) {
@@ -109,6 +133,10 @@ async function executeQuery<R>(
 
   const argStrs = formatPgArgs(values);
   const { call, normSQL, isWrite, hasReturning, isTxControl } = buildPgGatewayCall(sql, argStrs);
+
+  if (opts?.seedCollector && kv.isRecord() && isWrite && !isTxControl && rawClient) {
+    await opts.seedCollector.captureBeforeWrite(rawClient as unknown as PGliteCompatibleExecutor, sql, values);
+  }
 
   // Transaction control (BEGIN/COMMIT/ROLLBACK/SAVEPOINT): no-op in Replay, pass-through in Record.
   if (isTxControl) {
@@ -208,6 +236,13 @@ async function executeQuery<R>(
   if (isWrite && hasReturning) {
     emitExecOutput(kv, sql, normSQL, argStrs, rs.command_tag || defaultCommandTag(sql, rs.rows.length));
   }
+  if (opts?.seedCollector && kv.isRecord() && !isWrite && rawClient) {
+    await opts.seedCollector.captureFromSelect(
+      rawClient as unknown as PGliteCompatibleExecutor,
+      sql,
+      res as unknown as import("./savepoint.js").PGliteQueryResult<Record<string, unknown>>,
+    );
+  }
   return res;
 }
 
@@ -294,7 +329,13 @@ function buildQueryResult<R>(sql: string, rs: RecordedResultSet, rowMode?: strin
 /**
  * Wraps a `pg` `Client` (or `null` in offline Replay mode) with Kavach capture/replay.
  */
-export function wrapClient<T extends PgClientLike>(kv: Kavach, client: T | null): WrappedPgClient<T> {
+export function wrapClient<T extends PgClientLike>(kv: Kavach, client: T | null, opts?: WrapPgOptions): WrappedPgClient<T> {
+  if (opts?.savepoint) {
+    opts.savepoint.setKavach(kv);
+  }
+  if (opts?.seedCollector && client) {
+    opts.seedCollector.setSource(client as unknown as PGliteCompatibleExecutor);
+  }
   const wrapped: WrappedPgClient<T> = {
     raw: () => client,
     query(textOrConfig: string | PgQueryConfig, valuesOrCb?: unknown[] | PgQueryCallback, maybeCb?: PgQueryCallback): any {
@@ -304,6 +345,7 @@ export function wrapClient<T extends PgClientLike>(kv: Kavach, client: T | null)
         client,
         textOrConfig,
         typeof valuesOrCb === "function" ? undefined : valuesOrCb,
+        opts,
       );
       if (callback) {
         promise.then(
@@ -320,6 +362,9 @@ export function wrapClient<T extends PgClientLike>(kv: Kavach, client: T | null)
       }
     },
     async end(): Promise<void> {
+      if (opts?.savepoint && kv.isReplay()) {
+        return;
+      }
       if (!kv.isReplay() && client?.end) {
         await client.end();
       }
@@ -345,20 +390,24 @@ export function wrapClient<T extends PgClientLike>(kv: Kavach, client: T | null)
  * and Prisma `@prisma/adapter-pg`). In Replay mode, `pool` may be `null` and NO
  * Postgres socket is ever opened.
  */
-export function wrapPool<T extends PgPoolLike>(kv: Kavach, pool: T | null): WrappedPgPool<T> {
-  const base = wrapClient(kv, pool);
+export function wrapPool<T extends PgPoolLike>(kv: Kavach, pool: T | null, opts?: WrapPgOptions): WrappedPgPool<T> {
+  const base = wrapClient(kv, pool, opts);
   const wrapped: WrappedPgPool<T> = {
     ...base,
     raw: () => pool,
     async connect(): Promise<WrappedPgClient> {
       if (kv.isReplay()) {
-        return wrapClient(kv, null);
+        return wrapClient(kv, null, opts);
       }
       if (!pool) throw new Error("kavach-pg: nil underlying pg Pool");
       const rawClient = await pool.connect();
-      return wrapClient(kv, rawClient);
+      return wrapClient(kv, rawClient, opts);
     },
     async end(): Promise<void> {
+      if (opts?.savepoint && kv.isReplay()) {
+        await opts.savepoint.close();
+        return;
+      }
       if (!kv.isReplay() && pool?.end) {
         await pool.end();
       }
@@ -375,4 +424,34 @@ export function createReplayPool(kv: Kavach): WrappedPgPool<PgPoolLike> {
 /** Creates an offline Replay `pg` Client that never opens a TCP socket to Postgres. */
 export function createReplayClient(kv: Kavach): WrappedPgClient<PgClientLike> {
   return wrapClient<PgClientLike>(kv, null);
+}
+
+function isPGliteExecutor(x: unknown): x is PGliteCompatibleExecutor {
+  return Boolean(x && typeof x === "object" && typeof (x as PGliteCompatibleExecutor).query === "function");
+}
+
+/**
+ * Creates a Savepoint-hydrated `pg` Pool backed by either a `SavepointWorker`,
+ * a `pg` client / `@electric-sql/pglite` compatible `{ query(sql, params) }`
+ * executor, or `SavepointWorkerOptions` (supporting tmpfs Postgres & PGlite).
+ */
+export function createSavepointPool(
+  kv: Kavach,
+  target: SavepointWorker | PGliteCompatibleExecutor | SavepointWorkerOptions,
+): SavepointPool {
+  const worker =
+    target instanceof SavepointWorker
+      ? target
+      : isPGliteExecutor(target)
+        ? new SavepointWorker({ kv, executor: target })
+        : new SavepointWorker({ kv, ...target });
+  worker.setKavach(kv);
+
+  const pool = wrapPool<PgPoolLike>(kv, null, { savepoint: worker });
+  return {
+    ...pool,
+    worker: () => worker,
+    hydrate: (bundle: PgHydrationBundle) => worker.hydrate(bundle),
+    reset: () => worker.reset(),
+  };
 }

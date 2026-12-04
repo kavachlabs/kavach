@@ -27,6 +27,9 @@ Usage:
   kavach contract approve [--dir DIR] [--yes]
   kavach contract check   --new <host-command> [--old <host-command>] [--dir DIR] [--no-variants] [--strict-effect-order]
                           [--rebase-timestamps] [--invariants FILE] [--json] [--save-replays DIR]
+  kavach contract link    --producer-capsule FILE --producer-new <host-command> [--producer-old <host-command>]
+                          --consumer-bin <host-command> --sink PATTERN [--consumer-source SRC]
+                          [--consumer-invariants FILE] [--out PIPED.kavach] [--json]
 
 DIR defaults to ./contract. A match expression selects inputs by a value in
 their JSON data: '$.argv[0]=="HSETEX"'. A step whose output depends on the
@@ -65,6 +68,8 @@ func cmdContract(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer)
 		return contractApprove(u, args, stdin, stdout, stderr)
 	case "check":
 		return contractCheck(u, args, stdout, stderr)
+	case "link":
+		return contractLink(u, args, stdout, stderr)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, contractUsage)
 		return exitPass
@@ -415,4 +420,103 @@ func printCheck(u ui, w io.Writer, dir string, r *contract.Report, wall time.Dur
 	if r.Streak >= 3 && !r.Passed {
 		fmt.Fprintf(w, "\n%s\n", u.paint("The same outcome three rounds in a row: stop, and report what fails instead of trying another theory.", ansiBold, ansiYellow))
 	}
+}
+
+func contractLink(u ui, args []string, stdout, stderr io.Writer) int {
+	fs := newFlags("contract link", stderr)
+	producerCapsule := fs.String("producer-capsule", "", "producer .kavach capsule to replay")
+	producerNew := fs.String("producer-new", "", "host command for the producer PR build")
+	producerOld := fs.String("producer-old", "", "optional host command for the producer baseline build")
+	consumerBin := fs.String("consumer-bin", "", "host command for the downstream consumer build")
+	var sinks stringList
+	fs.Var(&sinks, "sink", "sink pattern to pipe from producer outputs to consumer inputs (e.g. kafka:billing.events, kafka:*, http:*, webhook:*)")
+	consumerSource := fs.String("consumer-source", "", "override Input.Source on piped consumer records")
+	consumerInvariants := fs.String("consumer-invariants", "", "path to consumer .kavach/invariants.yaml (optional)")
+	outCapsule := fs.String("out", "", "optional path to write the generated piped consumer .kavach capsule")
+	asJSON := fs.Bool("json", false, "print the report as JSON")
+
+	pos, err := parse(fs, args)
+	if err != nil {
+		return exitUsage
+	}
+	if len(pos) != 0 || strings.TrimSpace(*producerCapsule) == "" || strings.TrimSpace(*producerNew) == "" ||
+		strings.TrimSpace(*consumerBin) == "" || len(sinks) == 0 {
+		fmt.Fprintln(stderr, "kavach contract link: --producer-capsule, --producer-new, --consumer-bin, and --sink are required (no positional args)")
+		return exitUsage
+	}
+
+	start := time.Now()
+	rep, err := contract.Link(contract.LinkOptions{
+		ProducerCapsule:    *producerCapsule,
+		ProducerNew:        *producerNew,
+		ProducerOld:        *producerOld,
+		ConsumerBin:        *consumerBin,
+		SinkPatterns:       sinks,
+		ConsumerSource:     *consumerSource,
+		ConsumerInvariants: *consumerInvariants,
+		OutCapsule:         *outCapsule,
+	})
+	wall := time.Since(start)
+	if err != nil {
+		fmt.Fprintf(stderr, "kavach contract link: %v\n", err)
+		return exitError
+	}
+	if *asJSON {
+		out := map[string]any{
+			"verdict":             rep.Verdict,
+			"passed":              rep.Passed,
+			"detail":              rep.Detail,
+			"producer_capsule":    rep.ProducerCapsule,
+			"producer_service":    rep.ProducerService,
+			"producer_old":        rep.ProducerOld,
+			"producer_new":        rep.ProducerNew,
+			"sink_patterns":       rep.SinkPatterns,
+			"consumer_bin":        rep.ConsumerBin,
+			"consumer_source":     rep.ConsumerSource,
+			"out_capsule":         rep.OutCapsule,
+			"matched_outputs":     rep.MatchedOutputs,
+			"consumer_verdict":    rep.ConsumerVerdict,
+			"consumer_invariants": rep.ConsumerInvariants,
+			"piped":               rep.Piped,
+			"break":               rep.Break,
+			"warnings":            rep.Warnings,
+			"wall_ms":             ms(wall),
+		}
+		if writeJSON(stdout, stderr, out) != exitPass {
+			return exitError
+		}
+	} else {
+		printLink(u, stdout, rep, wall)
+	}
+	if rep.Passed {
+		return exitPass
+	}
+	return exitFail
+}
+
+func printLink(u ui, w io.Writer, r *contract.LinkReport, wall time.Duration) {
+	u.printBanner(w)
+	u.header(w, "KAVACH CONTRACT LINK")
+	fmt.Fprintf(w, "%s%s\n", u.label("producer", 10), r.ProducerCapsule)
+	fmt.Fprintf(w, "%s%s\n", u.label("sink", 10), strings.Join(r.SinkPatterns, ", "))
+	fmt.Fprintf(w, "%s%s\n", u.label("consumer", 10), r.ConsumerBin)
+	fmt.Fprintf(w, "%s%d output(s) piped\n", u.label("piped", 10), r.MatchedOutputs)
+	if r.OutCapsule != "" {
+		fmt.Fprintf(w, "%s%s\n", u.label("capsule", 10), r.OutCapsule)
+	}
+	if r.ConsumerVerdict != "" {
+		fmt.Fprintf(w, "%s%s\n", u.label("replay", 10), r.ConsumerVerdict)
+	}
+	style := ansiRed
+	if r.Passed {
+		style = ansiGreen
+	}
+	fmt.Fprintf(w, "%s%s\n", u.label("verdict", 10), u.paint(r.Verdict, ansiBold, style))
+	if r.Detail != "" && !r.Passed {
+		fmt.Fprintf(w, "          %s\n", u.paint(r.Detail, style))
+	}
+	for _, warn := range r.Warnings {
+		fmt.Fprintf(w, "%s%s\n", u.label("warning", 10), u.paint(warn, ansiYellow))
+	}
+	fmt.Fprintf(w, "%s%s\n", u.label("wall", 10), u.paint(fmt.Sprintf("%.1f ms", ms(wall)), ansiYellow))
 }

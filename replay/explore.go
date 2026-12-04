@@ -43,8 +43,9 @@ type ExploreOptions struct {
 	// Seed seeds deterministic schedule selection and compound fault generation
 	// (0 defaults to 1).
 	Seed int64
-	// ExcludeKinds lists mutation kinds (batch_commit_advance, gateway_fault,
-	// clock, field, pair, move, drop, duplicate) to omit during exploration.
+	// ExcludeKinds lists mutation kinds (schrodinger, batch_commit_advance,
+	// gateway_fault, clock, field, pair, move, drop, duplicate) to omit during
+	// exploration.
 	ExcludeKinds []string
 	// InvariantsPath optionally loads declarative invariants and sinks metadata
 	// from YAML.
@@ -222,6 +223,11 @@ func FailureSignature(res *Result) string {
 			return "diverged: " + NormalizeSignatureText(res.Detail)
 		}
 		return "diverged"
+	case StatusAmbiguousDoubleEffect:
+		if res.Detail != "" {
+			return string(StatusAmbiguousDoubleEffect) + ": " + NormalizeSignatureText(res.Detail)
+		}
+		return string(StatusAmbiguousDoubleEffect)
 	default:
 		if res.Detail != "" {
 			return string(res.Status) + ": " + NormalizeSignatureText(res.Detail)
@@ -398,6 +404,14 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 				shrunkSteps = sr.ShrunkSteps
 				shrinkEvals = sr.Evaluations
 				wasShrunk = sr.MinimizedSteps || sr.MinimizedBatchRecords || sr.MinimizedFaults || sr.MinimizedClocks || sr.MinimizedFields
+				if cand.kind == KindSchrodingerFault && findingJ.Header.Meta.Variant != nil {
+					vc := *findingJ.Header.Meta.Variant
+					vc.Mutation = cand.mutation
+					if wasShrunk {
+						vc.Mutation += " (shrunk)"
+					}
+					findingJ.Header.Meta.Variant = &vc
+				}
 			}
 		}
 
@@ -641,6 +655,33 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 			}
 			if len(bcaStream) > 0 {
 				streams = append(streams, bcaStream)
+			}
+		}
+	}
+
+	// Schrodinger paired pre-commit / post-commit outbound HTTP/RPC fault stream.
+	// Enabled by default; opt-out via --without schrodinger.
+	if !excluded[KindSchrodingerFault] {
+		if schBundles, err := schrodingerFaultBundlesWithOptions(j, max(budget, MaxCandidates), FaultVariantOptions{
+			ExcludeKinds: excludedKeysSlice(excluded),
+		}); err == nil && len(schBundles) > 0 {
+			var schStream []exploreCandidate
+			for _, b := range schBundles {
+				_, _, vsteps, _ := variantSource(b.journal)
+				mut := b.journal.Header.Meta.Variant.Mutation
+				schStream = append(schStream, exploreCandidate{
+					fixture:        fxName,
+					journal:        b.journal,
+					kind:           KindSchrodingerFault,
+					retryDomain:    RetryDomainInProcess,
+					mutation:       mut,
+					stepsCount:     len(vsteps),
+					evalBaseline:   b.baseline,
+					shrinkBaseline: b.baseline,
+				})
+			}
+			if len(schStream) > 0 {
+				streams = append(streams, schStream)
 			}
 		}
 	}

@@ -33,6 +33,15 @@ type WireOptions struct {
 	// sinks (e.g. "pg:lease:worker", "pg:lease:queue") lets concurrent goroutines
 	// match cleanly under per-sink output comparison.
 	WriteSink func(sql string, args []string) string
+	// SeedCollector optionally captures schema metadata and touched row PK/pre-images
+	// at the wire-proxy boundary during ModeRecord.
+	SeedCollector *SeedCollector
+	// FaultInjector optionally injects proxy-layer SQLSTATE 40001, 25006, or
+	// connection-drop (EOF/ECONNRESET) faults before hitting Postgres.
+	FaultInjector *ProxyFaultInjector
+	// SavepointWorker optionally switches ModeReplay onto the savepoint-hydrated
+	// tmpfs Postgres wire-proxy target (preserving stub mode when nil).
+	SavepointWorker *SavepointWorker
 }
 
 func mergeWireOptions(opts ...WireOptions) WireOptions {
@@ -43,6 +52,15 @@ func mergeWireOptions(opts ...WireOptions) WireOptions {
 		}
 		if o.WriteSink != nil {
 			out.WriteSink = o.WriteSink
+		}
+		if o.SeedCollector != nil {
+			out.SeedCollector = o.SeedCollector
+		}
+		if o.FaultInjector != nil {
+			out.FaultInjector = o.FaultInjector
+		}
+		if o.SavepointWorker != nil {
+			out.SavepointWorker = o.SavepointWorker
 		}
 	}
 	return out
@@ -69,6 +87,10 @@ func WrapPGXConfig(kv *kavach.Kavach, cfg *pgxpool.Config, opts ...WireOptions) 
 	if kv.IsReplay() {
 		cfg.ConnConfig.TLSConfig = nil
 		cfg.ConnConfig.Fallbacks = nil
+		if opt.SavepointWorker != nil {
+			WrapPGXSavepointConfig(kv, cfg, opt.SavepointWorker, opt)
+			return
+		}
 		cfg.ConnConfig.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			clientConn, serverConn := net.Pipe()
 			go serveReplayWireConn(serverConn, kv, opt)
@@ -91,6 +113,85 @@ func WrapPGXConfig(kv *kavach.Kavach, cfg *pgxpool.Config, opts ...WireOptions) 
 		go proxyRecordWireConn(proxyConn, upstream, kv, opt)
 		return clientConn, nil
 	}
+}
+
+// WrapPGXSavepointConfig configures cfg to route all *pgxpool.Pool connections
+// through Kavach's savepoint wire-proxy target backed by worker (inside SAVEPOINT kv_0),
+// rewriting nested app BEGIN/COMMIT/ROLLBACK and applying proxy-layer fault injection.
+func WrapPGXSavepointConfig(kv *kavach.Kavach, cfg *pgxpool.Config, worker *SavepointWorker, opts ...WireOptions) {
+	if cfg == nil || cfg.ConnConfig == nil || worker == nil {
+		return
+	}
+	opt := mergeWireOptions(opts...)
+	if kv != nil {
+		worker.SetKavach(kv)
+	}
+	if opt.FaultInjector != nil {
+		worker.mu.Lock()
+		worker.cfg.FaultInjector = opt.FaultInjector
+		worker.mu.Unlock()
+	}
+	if opt.WriteSink != nil {
+		worker.mu.Lock()
+		worker.cfg.WriteSink = opt.WriteSink
+		worker.mu.Unlock()
+	}
+	if opt.ArgNormalizer != nil {
+		worker.mu.Lock()
+		worker.cfg.ArgNormalizer = opt.ArgNormalizer
+		worker.mu.Unlock()
+	}
+	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	cfg.ConnConfig.TLSConfig = nil
+	cfg.ConnConfig.Fallbacks = nil
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		clientConn, serverConn := net.Pipe()
+		go serveSavepointWireConn(serverConn, kv, worker, opt)
+		return clientConn, nil
+	}
+}
+
+// NewPGXSavepointPool returns a concrete *pgxpool.Pool wired to worker's
+// savepoint wire-proxy target without dialing any external host from dsn.
+func NewPGXSavepointPool(ctx context.Context, kv *kavach.Kavach, worker *SavepointWorker, opts ...WireOptions) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig("postgres://kavach@127.0.0.1:5432/kavach?sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	WrapPGXSavepointConfig(kv, cfg, worker, opts...)
+	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
+// StartSavepointTCPProxy starts a loopback TCP PostgreSQL v3 wire proxy backed
+// by worker (supporting real TCP ECONNRESET via SO_LINGER=0, SQLSTATE 40001/25006,
+// and nested app savepoint rewriting). Returns the listening "127.0.0.1:port" address
+// and a close function.
+func StartSavepointTCPProxy(ctx context.Context, kv *kavach.Kavach, worker *SavepointWorker, opts ...WireOptions) (string, func() error, error) {
+	if worker == nil {
+		return "", nil, errors.New("kavachpgx: nil SavepointWorker")
+	}
+	opt := mergeWireOptions(opts...)
+	if kv != nil {
+		worker.SetKavach(kv)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveSavepointWireConn(conn, kv, worker, opt)
+		}
+	}()
+	return ln.Addr().String(), ln.Close, nil
 }
 
 // NewPGXPool parses dsn, wraps it via WrapPGXConfig, and returns a concrete *pgxpool.Pool.
@@ -138,6 +239,8 @@ const (
 	wireOpClose
 	wireOpSync
 	wireOpSimpleQuery
+	wireOpInjectError
+	wireOpInjectSimpleError
 )
 
 type wireOp struct {
@@ -145,6 +248,8 @@ type wireOp struct {
 	sql       string
 	args      []string
 	described bool
+	faultCode string
+	faultMsg  string
 }
 
 type wirePortal struct {
@@ -154,6 +259,10 @@ type wirePortal struct {
 }
 
 func proxyRecordWireConn(clientConn, upstream net.Conn, kv *kavach.Kavach, opt WireOptions) {
+	if opt.SeedCollector != nil || opt.FaultInjector != nil {
+		proxyRecordWireConnIntercepted(clientConn, upstream, kv, opt)
+		return
+	}
 	defer clientConn.Close()
 	defer upstream.Close()
 
@@ -452,6 +561,24 @@ func proxyRecordWireConn(clientConn, upstream net.Conn, kv *kavach.Kavach, opt W
 				if err := clientOut.Flush(); err != nil {
 					return
 				}
+
+			case wireOpInjectError:
+				errObj := buildInjectedPgError(op.faultCode, op.faultMsg)
+				errStr := formatErrorResponse(buildErrorResponse(errObj))
+				recordWireOpResult(kv, opt, op.sql, op.args, op.described, lastFields, nil, "", errStr)
+				lastFields = nil
+				clientOut.Send(buildErrorResponse(errObj))
+				skipUntilSync = true
+
+			case wireOpInjectSimpleError:
+				errObj := buildInjectedPgError(op.faultCode, op.faultMsg)
+				errStr := formatErrorResponse(buildErrorResponse(errObj))
+				recordWireOpResult(kv, opt, op.sql, nil, true, nil, nil, "", errStr)
+				clientOut.Send(buildErrorResponse(errObj))
+				clientOut.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				if err := clientOut.Flush(); err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -569,6 +696,10 @@ func recordWireOpResult(
 	if described && !(isWrite && !hasReturning && len(fields) == 0) {
 		rs := buildWireResultSet(fields, wireRows, cmdTag, sqlStr)
 		recordWireGateway(kv, sqlStr, args, rs, errStr)
+		if opt.SeedCollector != nil && errStr == "" && !isWrite && len(fields) > 0 && len(wireRows) > 0 {
+			cols, typedRows := wireRowsToTypedCells(fields, wireRows)
+			opt.SeedCollector.CaptureFromSelect(ctx, nil, sqlStr, nil, cols, typedRows)
+		}
 		if isWrite && hasReturning && errStr == "" {
 			if sink := resolveWriteSink(opt, sqlStr, args); sink != "" {
 				emitWriteOutput(ctx, kv, sink, sqlStr, normSQL, args, rs.CommandTag, int64(len(wireRows)), nil)
@@ -1297,4 +1428,930 @@ func rawPassthrough(a, b net.Conn) {
 		_, _ = io.Copy(a, b)
 	}()
 	wg.Wait()
+}
+
+// --- Intercepted Record Wire Proxy (Pre-Image PK Capture & Proxy Fault Injection) ---
+
+func readRawStartupPacket(r io.Reader) ([]byte, uint32, error) {
+	var hdr [8]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, 0, err
+	}
+	pktLen := binary.BigEndian.Uint32(hdr[0:4])
+	code := binary.BigEndian.Uint32(hdr[4:8])
+	if pktLen < 8 || pktLen > 1024*1024 {
+		return nil, 0, fmt.Errorf("kavachpgx: invalid startup packet length %d", pktLen)
+	}
+	pkt := make([]byte, pktLen)
+	copy(pkt[:8], hdr[:])
+	if pktLen > 8 {
+		if _, err := io.ReadFull(r, pkt[8:]); err != nil {
+			return nil, 0, err
+		}
+	}
+	return pkt, code, nil
+}
+
+func readRawFrontendMsg(r io.Reader) ([]byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	bodyLen := binary.BigEndian.Uint32(hdr[1:5])
+	if bodyLen < 4 || bodyLen > 16*1024*1024 {
+		return nil, fmt.Errorf("kavachpgx: invalid frontend msg length %d", bodyLen)
+	}
+	pkt := make([]byte, 1+bodyLen)
+	copy(pkt[:5], hdr[:])
+	if bodyLen > 4 {
+		if _, err := io.ReadFull(r, pkt[5:]); err != nil {
+			return nil, err
+		}
+	}
+	return pkt, nil
+}
+
+func proxyRecordWireConnIntercepted(clientConn, upstream net.Conn, kv *kavach.Kavach, opt WireOptions) {
+	defer clientConn.Close()
+	defer upstream.Close()
+
+	// 1. Relay SSLRequest / GSSEncRequest / StartupMessage verbatim without
+	// buffering extra bytes on clientConn.
+	for {
+		pkt, code, err := readRawStartupPacket(clientConn)
+		if err != nil {
+			return
+		}
+		if _, err := upstream.Write(pkt); err != nil {
+			return
+		}
+		switch code {
+		case 80877103, 80877104: // SSLRequest, GSSEncRequest
+			var b [1]byte
+			if _, err := io.ReadFull(upstream, b[:]); err != nil {
+				return
+			}
+			if _, err := clientConn.Write(b[:]); err != nil {
+				return
+			}
+			if b[0] == 'S' {
+				rawPassthrough(clientConn, upstream)
+				return
+			}
+			continue
+		case 80877102: // CancelRequest
+			return
+		case 196608: // StartupMessage (protocol 3.0)
+			// Proceed to auth handshake.
+		default:
+			return
+		}
+		break
+	}
+
+	feParser := pgproto3.NewFrontend(upstream, io.Discard)
+	clientOut := pgproto3.NewBackend(nil, clientConn)
+
+	// 2. Relay authentication + initial ParameterStatus/BackendKeyData until ReadyForQuery.
+	for {
+		msg, err := feParser.Receive()
+		if err != nil {
+			return
+		}
+		clientOut.Send(msg)
+		if err := clientOut.Flush(); err != nil {
+			return
+		}
+		switch msg.(type) {
+		case *pgproto3.AuthenticationCleartextPassword,
+			*pgproto3.AuthenticationMD5Password,
+			*pgproto3.AuthenticationSASL,
+			*pgproto3.AuthenticationSASLContinue,
+			*pgproto3.AuthenticationGSS,
+			*pgproto3.AuthenticationGSSContinue:
+			respPkt, err := readRawFrontendMsg(clientConn)
+			if err != nil {
+				return
+			}
+			if _, err := upstream.Write(respPkt); err != nil {
+				return
+			}
+		case *pgproto3.ReadyForQuery:
+			goto authDone
+		case *pgproto3.ErrorResponse:
+			return
+		}
+	}
+
+authDone:
+	beParser := pgproto3.NewBackend(clientConn, io.Discard)
+	upstreamOut := pgproto3.NewFrontend(strings.NewReader(""), upstream)
+
+	opCh := make(chan wireOp, 256)
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		nextMsg := func() (pgproto3.BackendMessage, error) {
+			for {
+				m, err := feParser.Receive()
+				if err != nil {
+					return nil, err
+				}
+				switch m.(type) {
+				case *pgproto3.NoticeResponse, *pgproto3.ParameterStatus,
+					*pgproto3.NotificationResponse, *pgproto3.BackendKeyData:
+					clientOut.Send(m)
+					continue
+				default:
+					return m, nil
+				}
+			}
+		}
+
+		var (
+			lastFields    []pgproto3.FieldDescription
+			skipUntilSync bool
+			pendingErr    string
+		)
+
+		for op := range opCh {
+			if skipUntilSync {
+				switch op.kind {
+				case wireOpExecute:
+					if op.described && pendingErr != "" {
+						recordWireGateway(kv, op.sql, op.args, nil, pendingErr)
+						pendingErr = ""
+					}
+				case wireOpSync:
+					for {
+						m, err := nextMsg()
+						if err != nil {
+							return
+						}
+						clientOut.Send(m)
+						if _, ok := m.(*pgproto3.ReadyForQuery); ok {
+							if err := clientOut.Flush(); err != nil {
+								return
+							}
+							break
+						}
+					}
+					skipUntilSync = false
+					pendingErr = ""
+					lastFields = nil
+				}
+				continue
+			}
+
+			switch op.kind {
+			case wireOpParse, wireOpBind, wireOpClose:
+				m, err := nextMsg()
+				if err != nil {
+					return
+				}
+				clientOut.Send(m)
+				if er, ok := m.(*pgproto3.ErrorResponse); ok {
+					pendingErr = formatErrorResponse(er)
+					skipUntilSync = true
+				}
+			case wireOpDescribeStmt:
+				m, err := nextMsg()
+				if err != nil {
+					return
+				}
+				clientOut.Send(m)
+				if er, ok := m.(*pgproto3.ErrorResponse); ok {
+					pendingErr = formatErrorResponse(er)
+					skipUntilSync = true
+					continue
+				}
+				if _, ok := m.(*pgproto3.ParameterDescription); ok {
+					m2, err := nextMsg()
+					if err != nil {
+						return
+					}
+					switch x := m2.(type) {
+					case *pgproto3.RowDescription:
+						fields := cloneFieldDescriptions(x.Fields)
+						rs := buildWireResultSet(fields, nil, "DESCRIBE", op.sql)
+						recordWireDescribeGateway(kv, op.sql, rs, "")
+					case *pgproto3.NoData:
+						recordWireDescribeGateway(kv, op.sql, &RecordedResultSet{CommandTag: "DESCRIBE"}, "")
+					case *pgproto3.ErrorResponse:
+						pendingErr = formatErrorResponse(x)
+						skipUntilSync = true
+					}
+					clientOut.Send(m2)
+				}
+			case wireOpDescribePortal:
+				m, err := nextMsg()
+				if err != nil {
+					return
+				}
+				switch x := m.(type) {
+				case *pgproto3.RowDescription:
+					lastFields = cloneFieldDescriptions(x.Fields)
+				case *pgproto3.NoData:
+					lastFields = nil
+				case *pgproto3.ErrorResponse:
+					pendingErr = formatErrorResponse(x)
+					skipUntilSync = true
+					lastFields = nil
+				}
+				clientOut.Send(m)
+			case wireOpExecute:
+				var wireRows [][]*string
+				var cmdTag string
+				var errStr string
+				var termMsg pgproto3.BackendMessage
+			execLoop2:
+				for {
+					m, err := nextMsg()
+					if err != nil {
+						return
+					}
+					switch x := m.(type) {
+					case *pgproto3.DataRow:
+						wireRows = append(wireRows, encodeWireRow(x.Values))
+						clientOut.Send(m)
+					case *pgproto3.CommandComplete:
+						cmdTag = string(x.CommandTag)
+						termMsg = m
+						break execLoop2
+					case *pgproto3.PortalSuspended:
+						termMsg = m
+						break execLoop2
+					case *pgproto3.EmptyQueryResponse:
+						termMsg = m
+						break execLoop2
+					case *pgproto3.ErrorResponse:
+						errStr = formatErrorResponse(x)
+						skipUntilSync = true
+						termMsg = m
+						break execLoop2
+					default:
+						clientOut.Send(m)
+					}
+				}
+				recordWireOpResult(kv, opt, op.sql, op.args, op.described, lastFields, wireRows, cmdTag, errStr)
+				lastFields = nil
+				if termMsg != nil {
+					clientOut.Send(termMsg)
+				}
+			case wireOpSync:
+				for {
+					m, err := nextMsg()
+					if err != nil {
+						return
+					}
+					clientOut.Send(m)
+					if _, ok := m.(*pgproto3.ReadyForQuery); ok {
+						if err := clientOut.Flush(); err != nil {
+							return
+						}
+						break
+					}
+				}
+			case wireOpSimpleQuery:
+				var (
+					fields   []pgproto3.FieldDescription
+					wireRows [][]*string
+					cmdTag   string
+					errStr   string
+					isCopy   bool
+					hasRows  bool
+					rfqMsg   pgproto3.BackendMessage
+				)
+			simpleLoop2:
+				for {
+					m, err := nextMsg()
+					if err != nil {
+						return
+					}
+					switch x := m.(type) {
+					case *pgproto3.CopyInResponse:
+						isCopy = true
+						clientOut.Send(m)
+						if err := clientOut.Flush(); err != nil {
+							return
+						}
+					case *pgproto3.RowDescription:
+						fields = cloneFieldDescriptions(x.Fields)
+						hasRows = true
+						clientOut.Send(m)
+					case *pgproto3.DataRow:
+						wireRows = append(wireRows, encodeWireRow(x.Values))
+						clientOut.Send(m)
+					case *pgproto3.CommandComplete:
+						cmdTag = string(x.CommandTag)
+						clientOut.Send(m)
+					case *pgproto3.EmptyQueryResponse:
+						clientOut.Send(m)
+					case *pgproto3.ErrorResponse:
+						errStr = formatErrorResponse(x)
+						clientOut.Send(m)
+					case *pgproto3.ReadyForQuery:
+						rfqMsg = m
+						break simpleLoop2
+					default:
+						clientOut.Send(m)
+					}
+				}
+				if isCopy {
+					if errStr == "" {
+						_, normSQL, _, _ := sqlClassify(op.sql)
+						if sink := resolveWriteSink(opt, op.sql, nil); sink != "" {
+							emitWriteOutput(context.Background(), kv, sink, op.sql, normSQL, nil, cmdTag, parseCopyTagCount(cmdTag), nil)
+						}
+					}
+				} else if strings.TrimSpace(op.sql) != "" {
+					_, normSQL, isWrite, hasReturning := sqlClassify(op.sql)
+					if !isTxControlSQL(normSQL) {
+						described := hasRows || !isWrite || hasReturning
+						recordWireOpResult(kv, opt, op.sql, nil, described, fields, wireRows, cmdTag, errStr)
+					}
+				}
+				if rfqMsg != nil {
+					clientOut.Send(rfqMsg)
+				}
+				if err := clientOut.Flush(); err != nil {
+					return
+				}
+
+			case wireOpInjectError:
+				errObj := buildInjectedPgError(op.faultCode, op.faultMsg)
+				errStr := formatErrorResponse(buildErrorResponse(errObj))
+				recordWireOpResult(kv, opt, op.sql, op.args, op.described, lastFields, nil, "", errStr)
+				lastFields = nil
+				clientOut.Send(buildErrorResponse(errObj))
+				skipUntilSync = true
+
+			case wireOpInjectSimpleError:
+				errObj := buildInjectedPgError(op.faultCode, op.faultMsg)
+				errStr := formatErrorResponse(buildErrorResponse(errObj))
+				recordWireOpResult(kv, opt, op.sql, nil, true, nil, nil, "", errStr)
+				clientOut.Send(buildErrorResponse(errObj))
+				clientOut.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				if err := clientOut.Flush(); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	type recPortal struct {
+		sql       string
+		args      []string
+		rawArgs   []any
+		described bool
+	}
+	stmts := make(map[string]string)
+	portals := make(map[string]*recPortal)
+
+	for {
+		msg, err := beParser.Receive()
+		if err != nil {
+			break
+		}
+		switch m := msg.(type) {
+		case *pgproto3.Parse:
+			stmts[m.Name] = m.Query
+			upstreamOut.Send(m)
+			opCh <- wireOp{kind: wireOpParse}
+		case *pgproto3.Bind:
+			sqlStr := stmts[m.PreparedStatement]
+			args := formatWireParams(m.Parameters, m.ParameterFormatCodes)
+			if opt.ArgNormalizer != nil {
+				args = opt.ArgNormalizer(sqlStr, args)
+			}
+			portals[m.DestinationPortal] = &recPortal{
+				sql:     sqlStr,
+				args:    args,
+				rawArgs: wireParamsToAny(m.Parameters, m.ParameterFormatCodes),
+			}
+			upstreamOut.Send(m)
+			opCh <- wireOp{kind: wireOpBind}
+		case *pgproto3.Describe:
+			if m.ObjectType == 'P' {
+				if p := portals[m.Name]; p != nil {
+					p.described = true
+				}
+				upstreamOut.Send(m)
+				opCh <- wireOp{kind: wireOpDescribePortal}
+			} else {
+				upstreamOut.Send(m)
+				opCh <- wireOp{kind: wireOpDescribeStmt, sql: stmts[m.Name]}
+			}
+		case *pgproto3.Execute:
+			var sqlStr string
+			var args []string
+			var rawArgs []any
+			var described bool
+			if p := portals[m.Portal]; p != nil {
+				sqlStr = p.sql
+				args = append([]string(nil), p.args...)
+				rawArgs = p.rawArgs
+				described = p.described
+			}
+			if opt.FaultInjector != nil {
+				if code, msg, isDrop, matched := opt.FaultInjector.Match(sqlStr); matched {
+					if isDrop {
+						dropConnImmediately(clientConn)
+						close(opCh)
+						wg.Wait()
+						return
+					}
+					opCh <- wireOp{
+						kind:      wireOpInjectError,
+						sql:       sqlStr,
+						args:      args,
+						described: described,
+						faultCode: code,
+						faultMsg:  msg,
+					}
+					continue
+				}
+			}
+			if opt.SeedCollector != nil && sqlStr != "" {
+				_, _, isWrite, _ := sqlClassify(sqlStr)
+				if isWrite {
+					opt.SeedCollector.CaptureBeforeWrite(context.Background(), nil, sqlStr, rawArgs)
+				}
+			}
+			upstreamOut.Send(m)
+			opCh <- wireOp{kind: wireOpExecute, sql: sqlStr, args: args, described: described}
+		case *pgproto3.Close:
+			if m.ObjectType == 'S' {
+				delete(stmts, m.Name)
+			} else if m.ObjectType == 'P' {
+				delete(portals, m.Name)
+			}
+			upstreamOut.Send(m)
+			opCh <- wireOp{kind: wireOpClose}
+		case *pgproto3.Sync:
+			upstreamOut.Send(m)
+			_ = upstreamOut.Flush()
+			opCh <- wireOp{kind: wireOpSync}
+		case *pgproto3.Flush:
+			upstreamOut.Send(m)
+			_ = upstreamOut.Flush()
+		case *pgproto3.Query:
+			if opt.FaultInjector != nil {
+				if code, msg, isDrop, matched := opt.FaultInjector.Match(m.String); matched {
+					if isDrop {
+						dropConnImmediately(clientConn)
+						close(opCh)
+						wg.Wait()
+						return
+					}
+					opCh <- wireOp{
+						kind:      wireOpInjectSimpleError,
+						sql:       m.String,
+						faultCode: code,
+						faultMsg:  msg,
+					}
+					continue
+				}
+			}
+			if opt.SeedCollector != nil {
+				_, _, isWrite, _ := sqlClassify(m.String)
+				if isWrite {
+					opt.SeedCollector.CaptureBeforeWrite(context.Background(), nil, m.String, nil)
+				}
+			}
+			upstreamOut.Send(m)
+			_ = upstreamOut.Flush()
+			opCh <- wireOp{kind: wireOpSimpleQuery, sql: m.String}
+		case *pgproto3.CopyData, *pgproto3.CopyDone, *pgproto3.CopyFail:
+			upstreamOut.Send(m)
+			_ = upstreamOut.Flush()
+		case *pgproto3.Terminate:
+			upstreamOut.Send(m)
+			_ = upstreamOut.Flush()
+			close(opCh)
+			wg.Wait()
+			return
+		}
+	}
+	close(opCh)
+	_ = upstream.Close()
+	wg.Wait()
+}
+
+// --- Replay Mode: Savepoint-Hydrated Wire-Proxy Target ---
+
+type savepointStmt struct {
+	sql       string
+	paramOIDs []uint32
+}
+
+type savepointPortal struct {
+	sql       string
+	params    [][]byte
+	paramOIDs []uint32
+	paramFmts []int16
+	resFmts   []int16
+	described bool
+	fields    []pgproto3.FieldDescription
+	wireRows  [][]*string
+	cmdTag    string
+}
+
+func serveSavepointWireConn(conn net.Conn, kv *kavach.Kavach, worker *SavepointWorker, opt WireOptions) {
+	defer conn.Close()
+	be := pgproto3.NewBackend(conn, conn)
+
+	// 1. PostgreSQL v3 startup handshake.
+	for {
+		msg, err := be.ReceiveStartupMessage()
+		if err != nil {
+			return
+		}
+		switch msg.(type) {
+		case *pgproto3.SSLRequest, *pgproto3.GSSEncRequest:
+			if _, err := conn.Write([]byte{'N'}); err != nil {
+				return
+			}
+			continue
+		case *pgproto3.CancelRequest:
+			return
+		case *pgproto3.StartupMessage:
+			be.Send(&pgproto3.AuthenticationOk{})
+			be.Send(&pgproto3.ParameterStatus{Name: "server_version", Value: "16.0"})
+			be.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
+			be.Send(&pgproto3.ParameterStatus{Name: "DateStyle", Value: "ISO, MDY"})
+			be.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+			be.Send(&pgproto3.ParameterStatus{Name: "TimeZone", Value: "UTC"})
+			be.Send(&pgproto3.ParameterStatus{Name: "integer_datetimes", Value: "on"})
+			be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			if err := be.Flush(); err != nil {
+				return
+			}
+		default:
+			return
+		}
+		break
+	}
+
+	txStatus := byte('I')
+	stmts := make(map[string]savepointStmt)
+	portals := make(map[string]*savepointPortal)
+	skipUntilSync := false
+
+	for {
+		msg, err := be.Receive()
+		if err != nil {
+			return
+		}
+
+		if skipUntilSync {
+			switch msg.(type) {
+			case *pgproto3.Sync:
+				skipUntilSync = false
+				be.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+				if err := be.Flush(); err != nil {
+					return
+				}
+			case *pgproto3.Terminate:
+				return
+			}
+			continue
+		}
+
+		switch m := msg.(type) {
+		case *pgproto3.Terminate:
+			return
+
+		case *pgproto3.Flush:
+			if err := be.Flush(); err != nil {
+				return
+			}
+
+		case *pgproto3.Sync:
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+			if err := be.Flush(); err != nil {
+				return
+			}
+
+		case *pgproto3.Parse:
+			stmts[m.Name] = savepointStmt{
+				sql:       m.Query,
+				paramOIDs: append([]uint32(nil), m.ParameterOIDs...),
+			}
+			be.Send(&pgproto3.ParseComplete{})
+
+		case *pgproto3.Bind:
+			st := stmts[m.PreparedStatement]
+			paramsCopy := make([][]byte, len(m.Parameters))
+			for i, p := range m.Parameters {
+				if p != nil {
+					cp := make([]byte, len(p))
+					copy(cp, p)
+					paramsCopy[i] = cp
+				}
+			}
+			portals[m.DestinationPortal] = &savepointPortal{
+				sql:       st.sql,
+				params:    paramsCopy,
+				paramOIDs: append([]uint32(nil), st.paramOIDs...),
+				paramFmts: append([]int16(nil), m.ParameterFormatCodes...),
+				resFmts:   append([]int16(nil), m.ResultFormatCodes...),
+			}
+			be.Send(&pgproto3.BindComplete{})
+
+		case *pgproto3.Close:
+			if m.ObjectType == 'S' {
+				delete(stmts, m.Name)
+			} else if m.ObjectType == 'P' {
+				delete(portals, m.Name)
+			}
+			be.Send(&pgproto3.CloseComplete{})
+
+		case *pgproto3.Describe:
+			if m.ObjectType == 'S' {
+				be.Send(&pgproto3.ParameterDescription{})
+				if rs := synthesizeSelectDescribe(stmts[m.Name].sql); rs != nil && len(rs.Columns) > 0 {
+					be.Send(buildRowDescription(rs))
+				} else {
+					be.Send(&pgproto3.NoData{})
+				}
+				continue
+			}
+			p := portals[m.Name]
+			if p == nil {
+				be.Send(&pgproto3.NoData{})
+				continue
+			}
+			_, normSQL, isWrite, hasReturning := sqlClassify(p.sql)
+			if isTxControlSQL(normSQL) || (isWrite && !hasReturning) {
+				be.Send(&pgproto3.NoData{})
+				continue
+			}
+			p.described = true
+			fields, wireRows, cmdTag, qErr, nextTx, dropped := worker.execWireParams(
+				context.Background(),
+				p.sql,
+				p.params,
+				p.paramOIDs,
+				p.paramFmts,
+				p.resFmts,
+				false,
+			)
+			if dropped {
+				dropConnImmediately(conn)
+				return
+			}
+			if qErr != nil {
+				be.Send(buildErrorResponse(qErr))
+				if txStatus == 'T' {
+					txStatus = 'E'
+				}
+				skipUntilSync = true
+				continue
+			}
+			txStatus = nextTx
+			p.fields = fields
+			p.wireRows = wireRows
+			p.cmdTag = cmdTag
+			if len(fields) > 0 {
+				be.Send(&pgproto3.RowDescription{Fields: fields})
+			} else {
+				be.Send(&pgproto3.NoData{})
+			}
+
+		case *pgproto3.Execute:
+			p := portals[m.Portal]
+			if p == nil {
+				be.Send(&pgproto3.CommandComplete{CommandTag: []byte("OK")})
+				continue
+			}
+			if p.described {
+				for _, wr := range p.wireRows {
+					be.Send(&pgproto3.DataRow{Values: decodeBase64WireRow(wr)})
+				}
+				tag := p.cmdTag
+				if tag == "" {
+					tag = defaultCommandTag(p.sql)
+				}
+				be.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
+				continue
+			}
+
+			fields, wireRows, cmdTag, qErr, nextTx, dropped := worker.execWireParams(
+				context.Background(),
+				p.sql,
+				p.params,
+				p.paramOIDs,
+				p.paramFmts,
+				p.resFmts,
+				false,
+			)
+			if dropped {
+				dropConnImmediately(conn)
+				return
+			}
+			if qErr != nil {
+				be.Send(buildErrorResponse(qErr))
+				if txStatus == 'T' {
+					txStatus = 'E'
+				}
+				skipUntilSync = true
+				continue
+			}
+			txStatus = nextTx
+			_ = fields
+			for _, wr := range wireRows {
+				be.Send(&pgproto3.DataRow{Values: decodeBase64WireRow(wr)})
+			}
+			if cmdTag == "" {
+				cmdTag = defaultCommandTag(p.sql)
+			}
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte(cmdTag)})
+
+		case *pgproto3.Query:
+			sqlStr := m.String
+			trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sqlStr), ";"))
+			if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+				be.Send(&pgproto3.EmptyQueryResponse{})
+				be.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+				if err := be.Flush(); err != nil {
+					return
+				}
+				continue
+			}
+
+			fields, wireRows, cmdTag, qErr, nextTx, dropped := worker.execWireParams(
+				context.Background(),
+				sqlStr,
+				nil,
+				nil,
+				nil,
+				nil,
+				true,
+			)
+			if dropped {
+				dropConnImmediately(conn)
+				return
+			}
+			if qErr != nil {
+				be.Send(buildErrorResponse(qErr))
+				if txStatus == 'T' {
+					txStatus = 'E'
+				}
+				be.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+				if err := be.Flush(); err != nil {
+					return
+				}
+				continue
+			}
+			txStatus = nextTx
+			if len(fields) > 0 {
+				be.Send(&pgproto3.RowDescription{Fields: fields})
+				for _, wr := range wireRows {
+					be.Send(&pgproto3.DataRow{Values: decodeBase64WireRow(wr)})
+				}
+			}
+			if cmdTag == "" {
+				cmdTag = defaultCommandTag(sqlStr)
+			}
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte(cmdTag)})
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+			if err := be.Flush(); err != nil {
+				return
+			}
+		}
+	}
+	_ = kv
+	_ = opt
+}
+
+func decodeBase64WireRow(wr []*string) [][]byte {
+	vals := make([][]byte, len(wr))
+	for i, cell := range wr {
+		if cell == nil {
+			continue
+		}
+		b, err := base64.StdEncoding.DecodeString(*cell)
+		if err != nil {
+			vals[i] = []byte(*cell)
+		} else {
+			vals[i] = b
+		}
+	}
+	return vals
+}
+
+func wireParamsToAny(params [][]byte, fmts []int16) []any {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]any, len(params))
+	for i, p := range params {
+		if p == nil {
+			out[i] = nil
+			continue
+		}
+		var f int16
+		if len(fmts) == 1 {
+			f = fmts[0]
+		} else if i < len(fmts) {
+			f = fmts[i]
+		}
+		if f == pgproto3.BinaryFormat {
+			switch len(p) {
+			case 1:
+				out[i] = p[0] != 0
+			case 4:
+				out[i] = int32(binary.BigEndian.Uint32(p))
+			case 8:
+				out[i] = int64(binary.BigEndian.Uint64(p))
+			case 16:
+				out[i] = fmt.Sprintf("%x-%x-%x-%x-%x", p[0:4], p[4:6], p[6:8], p[8:10], p[10:16])
+			default:
+				out[i] = append([]byte(nil), p...)
+			}
+		} else {
+			out[i] = string(p)
+		}
+	}
+	return out
+}
+
+func wireRowsToTypedCells(fields []pgproto3.FieldDescription, wireRows [][]*string) ([]string, [][]TypedCell) {
+	cols := make([]string, len(fields))
+	for i, fd := range fields {
+		cols[i] = string(fd.Name)
+	}
+	rows := make([][]TypedCell, len(wireRows))
+	for rIdx, wr := range wireRows {
+		cells := make([]TypedCell, len(fields))
+		for cIdx, fd := range fields {
+			if cIdx >= len(wr) || wr[cIdx] == nil {
+				cells[cIdx] = TypedCell{Type: "null"}
+				continue
+			}
+			raw, err := base64.StdEncoding.DecodeString(*wr[cIdx])
+			if err != nil {
+				cells[cIdx] = TypedCell{Type: "string", Val: *wr[cIdx]}
+				continue
+			}
+			if fd.Format == pgproto3.BinaryFormat {
+				cells[cIdx] = decodeBinaryWireCell(fd.DataTypeOID, raw)
+			} else {
+				cells[cIdx] = decodeTextWireCell(fd.DataTypeOID, string(raw))
+			}
+		}
+		rows[rIdx] = cells
+	}
+	return cols, rows
+}
+
+func decodeBinaryWireCell(oid uint32, raw []byte) TypedCell {
+	switch oid {
+	case pgtype.BoolOID:
+		if len(raw) >= 1 {
+			return TypedCell{Type: "bool", Val: raw[0] != 0}
+		}
+	case pgtype.Int2OID:
+		if len(raw) >= 2 {
+			return TypedCell{Type: "int64", Val: strconv.FormatInt(int64(int16(binary.BigEndian.Uint16(raw))), 10)}
+		}
+	case pgtype.Int4OID:
+		if len(raw) >= 4 {
+			return TypedCell{Type: "int64", Val: strconv.FormatInt(int64(int32(binary.BigEndian.Uint32(raw))), 10)}
+		}
+	case pgtype.Int8OID:
+		if len(raw) >= 8 {
+			return TypedCell{Type: "int64", Val: strconv.FormatInt(int64(binary.BigEndian.Uint64(raw)), 10)}
+		}
+	case pgtype.UUIDOID:
+		if len(raw) == 16 {
+			return TypedCell{Type: "string", Val: fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])}
+		}
+	case pgtype.JSONBOID:
+		if len(raw) > 1 {
+			return TypedCell{Type: "string", Val: string(raw[1:])}
+		}
+	case pgtype.JSONOID, pgtype.TextOID, pgtype.VarcharOID:
+		return TypedCell{Type: "string", Val: string(raw)}
+	}
+	return TypedCell{Type: "bytes", Val: base64.StdEncoding.EncodeToString(raw)}
+}
+
+func decodeTextWireCell(oid uint32, s string) TypedCell {
+	switch oid {
+	case pgtype.BoolOID:
+		return TypedCell{Type: "bool", Val: s == "t" || strings.EqualFold(s, "true")}
+	case pgtype.Int2OID, pgtype.Int4OID, pgtype.Int8OID:
+		return TypedCell{Type: "int64", Val: s}
+	case pgtype.Float4OID, pgtype.Float8OID:
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return TypedCell{Type: "float64", Val: f}
+		}
+	}
+	return TypedCell{Type: "string", Val: s}
 }

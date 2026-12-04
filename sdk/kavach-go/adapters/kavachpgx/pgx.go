@@ -29,10 +29,38 @@ type DB interface {
 	Close()
 }
 
-// Pool wraps a *pgxpool.Pool (or runs completely offline in ModeReplay when pool is nil).
+// PoolOption configures optional savepoint replay or record-time seed capture
+// hooks on a *Pool without altering default stub record/replay behavior.
+type PoolOption func(*poolOptions)
+
+type poolOptions struct {
+	savepoint     *SavepointWorker
+	seedCollector *SeedCollector
+}
+
+// WithSavepointWorker enables opt-in Postgres savepoint replay mode on *Pool
+// during ModeReplay (preserving default offline stub mode when omitted).
+func WithSavepointWorker(w *SavepointWorker) PoolOption {
+	return func(o *poolOptions) {
+		o.savepoint = w
+	}
+}
+
+// WithSeedCollector enables record-time schema + touched-row pre-image capture
+// into a PgHydrationBundle during ModeRecord.
+func WithSeedCollector(sc *SeedCollector) PoolOption {
+	return func(o *poolOptions) {
+		o.seedCollector = sc
+	}
+}
+
+// Pool wraps a *pgxpool.Pool (or runs completely offline in ModeReplay when pool is nil,
+// or executes inside SAVEPOINT kv_0 when configured WithSavepointWorker).
 type Pool struct {
-	kv   *kavach.Kavach
-	pool *pgxpool.Pool
+	kv            *kavach.Kavach
+	pool          *pgxpool.Pool
+	savepoint     *SavepointWorker
+	seedCollector *SeedCollector
 }
 
 var _ DB = (*Pool)(nil)
@@ -43,17 +71,59 @@ func Wrap(kv *kavach.Kavach, pool *pgxpool.Pool) *Pool {
 	return &Pool{kv: kv, pool: pool}
 }
 
+// WrapWithOptions wraps pool with opt-in savepoint replay or seed capture options.
+func WrapWithOptions(kv *kavach.Kavach, pool *pgxpool.Pool, opts ...PoolOption) *Pool {
+	var cfg poolOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.savepoint != nil && kv != nil {
+		cfg.savepoint.SetKavach(kv)
+	}
+	if cfg.seedCollector != nil && pool != nil {
+		cfg.seedCollector.SetSource(pool)
+	}
+	return &Pool{
+		kv:            kv,
+		pool:          pool,
+		savepoint:     cfg.savepoint,
+		seedCollector: cfg.seedCollector,
+	}
+}
+
 // NewPool creates a wrapped pgxpool.Pool. In ModeReplay it returns an offline
 // *Pool immediately without parsing/dialing dsn or opening any network socket.
 func NewPool(ctx context.Context, kv *kavach.Kavach, dsn string) (*Pool, error) {
+	return NewPoolWithOptions(ctx, kv, dsn)
+}
+
+// NewPoolWithOptions creates a wrapped pgxpool.Pool with optional savepoint or
+// seed capture hooks. In ModeReplay with WithSavepointWorker, it binds the
+// SavepointWorker without dialing dsn; otherwise it preserves offline stub mode.
+func NewPoolWithOptions(ctx context.Context, kv *kavach.Kavach, dsn string, opts ...PoolOption) (*Pool, error) {
+	var cfg poolOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	if kv != nil && kv.IsReplay() {
-		return &Pool{kv: kv}, nil
+		if cfg.savepoint != nil {
+			cfg.savepoint.SetKavach(kv)
+		}
+		return &Pool{
+			kv:            kv,
+			savepoint:     cfg.savepoint,
+			seedCollector: cfg.seedCollector,
+		}, nil
 	}
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, err
 	}
-	return &Pool{kv: kv, pool: pool}, nil
+	return WrapWithOptions(kv, pool, opts...), nil
 }
 
 // NewPoolWithConfig creates a wrapped pgxpool.Pool from cfg. In ModeReplay it
@@ -72,22 +142,40 @@ func NewPoolWithConfig(ctx context.Context, kv *kavach.Kavach, cfg *pgxpool.Conf
 // Raw returns the underlying *pgxpool.Pool (nil in offline ModeReplay).
 func (p *Pool) Raw() *pgxpool.Pool { return p.pool }
 
+// Savepoint returns the configured SavepointWorker, or nil if stub mode is active.
+func (p *Pool) Savepoint() *SavepointWorker { return p.savepoint }
+
+// SeedCollector returns the configured record-time SeedCollector, or nil.
+func (p *Pool) SeedCollector() *SeedCollector { return p.seedCollector }
+
+// HydrationBundle returns the captured PgHydrationBundle from SeedCollector, or nil.
+func (p *Pool) HydrationBundle() *PgHydrationBundle {
+	if p == nil || p.seedCollector == nil {
+		return nil
+	}
+	return p.seedCollector.Bundle()
+}
+
 // OpenSQL returns a *sql.DB backed by this Pool (offline in ModeReplay), suitable
 // for database/sql or gorm.io/driver/postgres.Config{Conn: sqlDB}.
 func (p *Pool) OpenSQL(opts ...stdlib.OptionOpenDB) *sql.DB {
 	return OpenDBFromPool(p.kv, p.pool, opts...)
 }
 
-// Close closes the underlying pool if present.
+// Close closes the underlying pool (and owned savepoint worker if present).
 func (p *Pool) Close() {
 	if p != nil && p.pool != nil {
 		p.pool.Close()
 	}
 }
 
-// Ping verifies database connectivity. In ModeReplay it succeeds immediately offline.
+// Ping verifies database connectivity. In ModeReplay it succeeds immediately offline
+// (or pings the SavepointWorker when savepoint mode is active).
 func (p *Pool) Ping(ctx context.Context) error {
 	if p.kv != nil && p.kv.IsReplay() {
+		if p.savepoint != nil {
+			return p.savepoint.Ping(ctx)
+		}
 		return nil
 	}
 	if p.pool == nil {
@@ -98,14 +186,33 @@ func (p *Pool) Ping(ctx context.Context) error {
 
 // Query executes a SQL query (SELECT or RETURNING).
 // In ModeRecord, results are captured as a Gateway call (plus Output for mutating RETURNING).
-// In ModeReplay, serves recorded rows or injected PG_40001 error completely offline.
+// In ModeReplay, serves recorded rows or injected PG_40001 error completely offline,
+// or executes against the hydrated SavepointWorker when opt-in savepoint mode is enabled.
 func (p *Pool) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows, error) {
-	return queryPGX(ctx, p.kv, sqlStr, args, func() (pgx.Rows, error) {
+	if p.savepoint != nil && p.kv != nil && p.kv.IsReplay() {
+		return p.savepoint.Query(ctx, sqlStr, args...)
+	}
+	if p.seedCollector != nil && p.kv != nil && p.kv.IsRecord() {
+		_, _, isWrite, _ := sqlClassify(sqlStr)
+		if isWrite {
+			p.seedCollector.CaptureBeforeWrite(ctx, p.pool, sqlStr, args)
+		}
+	}
+	rows, err := queryPGX(ctx, p.kv, sqlStr, args, func() (pgx.Rows, error) {
 		if p.pool == nil {
 			return nil, errors.New("kavachpgx: nil underlying pgxpool.Pool")
 		}
 		return p.pool.Query(ctx, sqlStr, args...)
 	})
+	if err == nil && p.seedCollector != nil && p.kv != nil && p.kv.IsRecord() {
+		_, _, isWrite, _ := sqlClassify(sqlStr)
+		if !isWrite {
+			if rr, ok := rows.(*replayRows); ok && rr.rs != nil {
+				p.seedCollector.CaptureFromSelect(ctx, p.pool, sqlStr, args, rr.rs.Columns, rr.rs.Rows)
+			}
+		}
+	}
+	return rows, err
 }
 
 // QueryRow executes a SQL query expected to return at most one row.
@@ -118,8 +225,15 @@ func (p *Pool) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Row
 }
 
 // Exec executes a SQL write statement (INSERT/UPDATE/DELETE).
-// Recorded and replayed as an Output ("pg:exec") without touching Postgres in ModeReplay.
+// Recorded and replayed as an Output ("pg:exec") without touching Postgres in ModeReplay,
+// or executed inside SAVEPOINT kv_0 when opt-in savepoint mode is enabled.
 func (p *Pool) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.CommandTag, error) {
+	if p.savepoint != nil && p.kv != nil && p.kv.IsReplay() {
+		return p.savepoint.Exec(ctx, sqlStr, args...)
+	}
+	if p.seedCollector != nil && p.kv != nil && p.kv.IsRecord() {
+		p.seedCollector.CaptureBeforeWrite(ctx, p.pool, sqlStr, args)
+	}
 	return execPGX(ctx, p.kv, sqlStr, args, func() (pgconn.CommandTag, error) {
 		if p.pool == nil {
 			return pgconn.CommandTag{}, errors.New("kavachpgx: nil underlying pgxpool.Pool")
@@ -131,6 +245,9 @@ func (p *Pool) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Com
 // CopyFrom implements sqlc DBTX / pgxpool.Pool.CopyFrom.
 // In ModeReplay it drains rowSrc offline and emits a "pg:exec" COPY Output.
 func (p *Pool) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	if p.savepoint != nil && p.kv != nil && p.kv.IsReplay() {
+		return p.savepoint.CopyFrom(ctx, tableName, columnNames, rowSrc)
+	}
 	return copyFromPGX(ctx, p.kv, tableName, columnNames, rowSrc, func() (int64, error) {
 		if p.pool == nil {
 			return 0, errors.New("kavachpgx: nil underlying pgxpool.Pool")
@@ -141,6 +258,9 @@ func (p *Pool) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNam
 
 // SendBatch implements sqlc DBTX / pgxpool.Pool.SendBatch.
 func (p *Pool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if p.savepoint != nil && p.kv != nil && p.kv.IsReplay() {
+		return p.savepoint.SendBatch(ctx, b)
+	}
 	if (p.kv == nil || p.kv.IsOff()) && p.pool != nil {
 		return p.pool.SendBatch(ctx, b)
 	}
@@ -152,14 +272,17 @@ func (p *Pool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	}
 }
 
-// Begin starts a transaction (offline no-op tx in ModeReplay).
+// Begin starts a transaction (offline no-op tx in ModeReplay, or SAVEPOINT kv_app_<depth> in savepoint mode).
 func (p *Pool) Begin(ctx context.Context) (pgx.Tx, error) {
 	return p.BeginTx(ctx, pgx.TxOptions{})
 }
 
-// BeginTx starts a transaction with txOptions (offline no-op tx in ModeReplay).
+// BeginTx starts a transaction with txOptions.
 func (p *Pool) BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error) {
 	if p.kv != nil && p.kv.IsReplay() {
+		if p.savepoint != nil {
+			return p.savepoint.BeginTx(ctx, txOptions)
+		}
 		return &wrappedTx{kv: p.kv}, nil
 	}
 	if p.pool == nil {
@@ -169,7 +292,7 @@ func (p *Pool) BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, er
 	if err != nil {
 		return nil, err
 	}
-	return &wrappedTx{kv: p.kv, raw: tx}, nil
+	return &wrappedTx{kv: p.kv, raw: tx, seedCollector: p.seedCollector, seedSrc: p.pool}, nil
 }
 
 func queryPGX(
@@ -537,9 +660,11 @@ func (r *errorRow) Scan(_ ...any) error { return r.err }
 
 // wrappedTx implements pgx.Tx in both Record and offline Replay modes.
 type wrappedTx struct {
-	kv     *kavach.Kavach
-	raw    pgx.Tx
-	closed bool
+	kv            *kavach.Kavach
+	raw           pgx.Tx
+	closed        bool
+	seedCollector *SeedCollector
+	seedSrc       QueryExecer
 }
 
 var _ pgx.Tx = (*wrappedTx)(nil)
@@ -555,7 +680,7 @@ func (t *wrappedTx) Begin(ctx context.Context) (pgx.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &wrappedTx{kv: t.kv, raw: sub}, nil
+	return &wrappedTx{kv: t.kv, raw: sub, seedCollector: t.seedCollector, seedSrc: t.seedSrc}, nil
 }
 
 func (t *wrappedTx) Commit(ctx context.Context) error {
@@ -584,6 +709,9 @@ func (t *wrappedTx) Exec(ctx context.Context, sqlStr string, arguments ...any) (
 	if t.closed {
 		return pgconn.CommandTag{}, pgx.ErrTxClosed
 	}
+	if t.seedCollector != nil && t.kv != nil && t.kv.IsRecord() {
+		t.seedCollector.CaptureBeforeWrite(ctx, t.seedSrc, sqlStr, arguments)
+	}
 	return execPGX(ctx, t.kv, sqlStr, arguments, func() (pgconn.CommandTag, error) {
 		return t.raw.Exec(ctx, sqlStr, arguments...)
 	})
@@ -593,9 +721,24 @@ func (t *wrappedTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.
 	if t.closed {
 		return nil, pgx.ErrTxClosed
 	}
-	return queryPGX(ctx, t.kv, sqlStr, args, func() (pgx.Rows, error) {
+	if t.seedCollector != nil && t.kv != nil && t.kv.IsRecord() {
+		_, _, isWrite, _ := sqlClassify(sqlStr)
+		if isWrite {
+			t.seedCollector.CaptureBeforeWrite(ctx, t.seedSrc, sqlStr, args)
+		}
+	}
+	rows, err := queryPGX(ctx, t.kv, sqlStr, args, func() (pgx.Rows, error) {
 		return t.raw.Query(ctx, sqlStr, args...)
 	})
+	if err == nil && t.seedCollector != nil && t.kv != nil && t.kv.IsRecord() {
+		_, _, isWrite, _ := sqlClassify(sqlStr)
+		if !isWrite {
+			if rr, ok := rows.(*replayRows); ok && rr.rs != nil {
+				t.seedCollector.CaptureFromSelect(ctx, t.seedSrc, sqlStr, args, rr.rs.Columns, rr.rs.Rows)
+			}
+		}
+	}
+	return rows, err
 }
 
 func (t *wrappedTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Row {

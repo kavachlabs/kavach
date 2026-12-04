@@ -24,7 +24,7 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 	budget := fs.Int("budget", replay.DefaultExploreBudget, "maximum perturbed schedules to evaluate")
 	seed := fs.Int64("seed", 1, "deterministic PRNG seed for exploration schedules")
 	var withoutFlags stringList
-	fs.Var(&withoutFlags, "without", "comma-separated mutation kinds to omit (gateway_fault,batch_commit_advance,clock,field,pair,move,drop,duplicate)")
+	fs.Var(&withoutFlags, "without", "comma-separated mutation kinds to omit (schrodinger,gateway_fault,batch_commit_advance,clock,field,pair,move,drop,duplicate)")
 	rebaseTimestamps := fs.Bool("rebase-timestamps", false, "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) before exploring")
 	knownPath := fs.String("known-findings", "", "path to .kavach/known-findings.yaml (auto-detected if present; \"none\" disables)")
 	outDir := fs.String("out", "", "directory to save shrunk finding .kavach files (default: temp dir when findings occur)")

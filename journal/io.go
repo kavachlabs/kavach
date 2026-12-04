@@ -17,6 +17,12 @@ const (
 	StartSnapshot = "snapshot"
 )
 
+// Tier values for Meta.Tier. Empty means a standard raw capsule.
+const (
+	TierRaw      = "raw"
+	TierAntibody = "antibody"
+)
+
 // Meta is the header metadata of a journal (SPEC.md §3.2).
 type Meta struct {
 	Service string `json:"service"`
@@ -28,6 +34,11 @@ type Meta struct {
 	Producer    string `json:"producer,omitempty"`
 	Recorder    string `json:"recorder,omitempty"`
 	RecordedAt  string `json:"recorded_at,omitempty"`
+	// Tier is the temporal storage tier ("raw" or "antibody"). Empty means raw.
+	Tier string `json:"tier,omitempty"`
+	// PromotedFrom identifies the source capsule or KAR bundle this antibody
+	// was promoted from.
+	PromotedFrom string `json:"promoted_from,omitempty"`
 	// Run identifies the process run that wrote the journal; the segments of a
 	// run share it and number themselves with Segment from 0.
 	Run     string `json:"run,omitempty"`

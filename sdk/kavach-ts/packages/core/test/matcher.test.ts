@@ -94,3 +94,110 @@ test("StepTable fault injection (REDIS_LOADING, PG_40001) with once flag", () =>
   assert.equal(ok.tier, "strict_seq");
   assert.equal(ok.error, undefined);
 });
+
+test("StepTable commutative read-span handles 50-seed randomized Promise.all order and per_key_ordinal", async () => {
+  const keys = ["k1", "k2", "k3", "k4", "k5", "k6"];
+  const recorded = [
+    ...keys.map((k) => ({
+      driver: "pg",
+      op: "SELECT val FROM items WHERE id = $1",
+      keyArgs: [k],
+      response: Buffer.from(JSON.stringify({ id: k })),
+    })),
+    { driver: "pg", op: "UPDATE items SET seen = true WHERE id = $1", keyArgs: ["k1"], response: Buffer.from("ok") },
+    { driver: "redis", op: "GET", keyArgs: ["done"], response: Buffer.from("yes") },
+  ];
+
+  // Deterministic LCG PRNG across 50 seeds to simulate Promise.all arrival permutations.
+  for (let seed = 1; seed <= 50; seed++) {
+    const table = new StepTable(BigInt(seed), recorded);
+    let state = seed * 2654435761;
+    const nextRand = () => {
+      state = (state * 1664525 + 1013904223) >>> 0;
+      return state;
+    };
+    const shuffled = [...keys];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = nextRand() % (i + 1);
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+
+    await Promise.all(
+      shuffled.map(async (k, idx) => {
+        // Yield microtasks/timers variably to scramble resolution order.
+        await Promise.resolve();
+        if ((idx + seed) % 3 === 0) await Promise.resolve();
+        const res = table.matchGateway({
+          driver: "pg",
+          op: "SELECT val FROM items WHERE id = $1",
+          keyArgs: [k],
+        });
+        assert.equal(res.error, undefined);
+        assert.ok(res.tier === "strict_seq" || res.tier === "read_span");
+        assert.equal(Buffer.from(res.response!).toString("utf8"), JSON.stringify({ id: k }));
+      }),
+    );
+
+    const bar = table.matchGateway({
+      driver: "pg",
+      op: "UPDATE items SET seen = true WHERE id = $1",
+      keyArgs: ["k1"],
+    });
+    assert.equal(bar.error, undefined);
+
+    const post = table.matchGateway({ driver: "redis", op: "GET", keyArgs: ["done"] });
+    assert.equal(post.error, undefined);
+    assert.equal(Buffer.from(post.response!).toString("utf8"), "yes");
+  }
+
+  // Verify per_key_ordinal distinguishes repeated reads of the same key within a span.
+  const repTable = new StepTable(100n, [
+    { driver: "redis", op: "HGETALL", keyArgs: ["user:1"], response: Buffer.from("v1") },
+    { driver: "redis", op: "TTL", keyArgs: ["user:2"], response: Buffer.from("60") },
+    { driver: "redis", op: "HGETALL", keyArgs: ["user:1"], response: Buffer.from("v2") },
+  ]);
+  const rTtl = repTable.matchGateway({ driver: "redis", op: "TTL", keyArgs: ["user:2"] });
+  assert.equal(rTtl.tier, "read_span");
+  assert.equal(Buffer.from(rTtl.response!).toString("utf8"), "60");
+  const rFirst = repTable.matchGateway({ driver: "redis", op: "HGETALL", keyArgs: ["user:1"] });
+  assert.equal(Buffer.from(rFirst.response!).toString("utf8"), "v1");
+  const rSecond = repTable.matchGateway({ driver: "redis", op: "HGETALL", keyArgs: ["user:1"] });
+  assert.equal(Buffer.from(rSecond.response!).toString("utf8"), "v2");
+});
+
+test("StepTable barrier-crossing negative tests: SQL locks, Redis writes, and HTTP writes", () => {
+  // 1. Post-barrier read cannot run before SELECT ... FOR SHARE / FOR KEY SHARE barrier.
+  const t1 = new StepTable(1n, [
+    { driver: "pg", op: "SELECT v FROM t WHERE id = $1", keyArgs: ["a"], response: Buffer.from("1") },
+    { driver: "pg", op: "SELECT v FROM t WHERE id = $1 FOR KEY SHARE", keyArgs: ["a"], response: Buffer.from("1") },
+    { driver: "pg", op: "SELECT v FROM t WHERE id = $1", keyArgs: ["b"], response: Buffer.from("2") },
+  ]);
+  const earlyPost = t1.matchGateway({ driver: "pg", op: "SELECT v FROM t WHERE id = $1", keyArgs: ["b"] });
+  assert.equal(earlyPost.tier, "unmatched_gateway");
+  assert.ok(earlyPost.error instanceof UnmatchedGatewayError);
+
+  // 2. Pre-barrier read cannot match after same-driver mutating barrier executes.
+  const pairs = [
+    [
+      { driver: "pg", op: "SELECT v FROM t WHERE id = $1", keyArgs: ["a"], response: Buffer.from("1") },
+      { driver: "pg", op: "SELECT v FROM t WHERE id = $1 FOR UPDATE", keyArgs: ["a"], response: Buffer.from("1") },
+    ],
+    [
+      { driver: "redis", op: "SISMEMBER", keyArgs: ["s", "m"], response: Buffer.from("1") },
+      { driver: "redis", op: "INCR", keyArgs: ["ctr"], response: Buffer.from("2") },
+    ],
+    [
+      { driver: "http", op: "HEAD /v1/health", keyArgs: ["/v1/health"], response: Buffer.from("200") },
+      { driver: "http", op: "DELETE /v1/item/1", keyArgs: ["/v1/item/1"], response: Buffer.from("204") },
+    ],
+  ] as const;
+
+  for (const [readCall, barCall] of pairs) {
+    const tbl = new StepTable(2n, [readCall, barCall]);
+    const bRes = tbl.matchGateway(barCall);
+    assert.equal(bRes.error, undefined);
+    const rRes = tbl.matchGateway(readCall);
+    assert.equal(rRes.tier, "unmatched_gateway");
+    assert.ok(rRes.error instanceof UnmatchedGatewayError);
+  }
+});

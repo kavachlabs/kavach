@@ -167,6 +167,8 @@ func scanTSFile(
 	nextAppRoute, isNextApp := nextAppRoutePath(relPath)
 	nextPagesRoute, isNextPages := nextPagesAPIRoutePath(relPath)
 
+	lintTSConcurrency(cleaned, relPath, imported, rep)
+
 	lines := strings.Split(cleaned, "\n")
 	curFunc := ""
 
