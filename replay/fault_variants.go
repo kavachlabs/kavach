@@ -133,6 +133,7 @@ func isFaultInjectionVariant(j *journal.Journal) bool {
 	v := j.Header.Meta.Variant
 	return v.Kind == KindGatewayFault ||
 		v.Kind == KindBatchCommitAdvance ||
+		isSchrodingerVariant(j) ||
 		strings.HasPrefix(v.Mutation, gatewayFaultMutationPrefix) ||
 		strings.Contains(v.Mutation, batchCommitAdvancePrefix)
 }
@@ -1513,6 +1514,8 @@ func inferScheduleRetryDomain(kind, mutation string, j *journal.Journal) string 
 	switch {
 	case kind == KindDuplicate || strings.Contains(lowerMut, "delivered twice") || strings.Contains(lowerMut, "duplicated"):
 		return retryDomainBrokerDuplicate
+	case kind == KindSchrodingerFault || strings.Contains(mutation, schrodingerPreCommitTag) || strings.Contains(mutation, schrodingerPostCommitTag):
+		return retryDomainInProcess
 	case kind == KindGatewayFault || strings.Contains(mutation, gatewayFaultMutationPrefix):
 		return retryDomainInProcess
 	default:

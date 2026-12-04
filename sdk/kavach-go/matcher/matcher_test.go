@@ -2,7 +2,10 @@ package matcher
 
 import (
 	"errors"
+	"fmt"
+	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -161,4 +164,174 @@ func TestFaultInjectionAndRetry(t *testing.T) {
 	if !IsFault(err, CodeETIMEDOUT) {
 		t.Fatalf("expected ETIMEDOUT, got %v", err)
 	}
+}
+
+func TestReadSpanRandomized50SeedsConcurrentAndMapIteration(t *testing.T) {
+	keys := []string{"acct-1", "acct-2", "acct-3", "acct-4", "acct-5", "acct-6"}
+	recorded := make([]GatewayCall, 0, len(keys)+2)
+	for _, k := range keys {
+		recorded = append(recorded, GatewayCall{
+			Driver:   "pg",
+			Op:       "SELECT balance FROM accounts WHERE id = $1",
+			KeyArgs:  []string{k},
+			Response: []byte(`{"id":"` + k + `"}`),
+		})
+	}
+	recorded = append(recorded,
+		GatewayCall{Driver: "pg", Op: "UPDATE accounts SET seen = true WHERE id = $1", KeyArgs: []string{"acct-1"}, Response: []byte(`ok`)},
+		GatewayCall{Driver: "redis", Op: "GET", KeyArgs: []string{"final"}, Response: []byte(`"done"`)},
+	)
+
+	for seed := int64(1); seed <= 50; seed++ {
+		tbl := NewStepTable(uint64(seed), recorded, nil)
+		rng := rand.New(rand.NewSource(seed))
+		order := append([]string(nil), keys...)
+		rng.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+
+		// Concurrent goroutine fan-out (simulating errgroup.Group) + Go map iteration.
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(order))
+		if seed%2 == 0 {
+			for _, k := range order {
+				key := k
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					resp, err, tier := tbl.MatchGateway(GatewayCall{
+						Driver:  "pg",
+						Op:      "SELECT balance FROM accounts WHERE id = $1",
+						KeyArgs: []string{key},
+					})
+					if err != nil {
+						errCh <- fmt.Errorf("seed %d key %s: %w", seed, key, err)
+						return
+					}
+					if tier != TierStrictSeq && tier != TierReadSpan {
+						errCh <- fmt.Errorf("seed %d key %s unexpected tier %v", seed, key, tier)
+						return
+					}
+					if string(resp) != `{"id":"`+key+`"}` {
+						errCh <- fmt.Errorf("seed %d key %s wrong resp %q", seed, key, resp)
+					}
+				}()
+			}
+			wg.Wait()
+		} else {
+			m := make(map[string]struct{}, len(order))
+			for _, k := range order {
+				m[k] = struct{}{}
+			}
+			for key := range m {
+				resp, err, tier := tbl.MatchGateway(GatewayCall{
+					Driver:  "pg",
+					Op:      "SELECT balance FROM accounts WHERE id = $1",
+					KeyArgs: []string{key},
+				})
+				if err != nil {
+					t.Fatalf("seed %d map key %s: %v", seed, key, err)
+				}
+				if tier != TierStrictSeq && tier != TierReadSpan {
+					t.Fatalf("seed %d map key %s unexpected tier %v", seed, key, tier)
+				}
+				if string(resp) != `{"id":"`+key+`"}` {
+					t.Fatalf("seed %d map key %s wrong resp %q", seed, key, resp)
+				}
+			}
+		}
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+
+		// Barrier executes cleanly after span 0, then span 1 read succeeds.
+		if _, err, _ := tbl.MatchGateway(GatewayCall{
+			Driver:  "pg",
+			Op:      "UPDATE accounts SET seen = true WHERE id = $1",
+			KeyArgs: []string{"acct-1"},
+		}); err != nil {
+			t.Fatalf("seed %d barrier: %v", seed, err)
+		}
+		if resp, err, _ := tbl.MatchGateway(GatewayCall{
+			Driver:  "redis",
+			Op:      "GET",
+			KeyArgs: []string{"final"},
+		}); err != nil || string(resp) != `"done"` {
+			t.Fatalf("seed %d post-barrier read: resp=%q err=%v", seed, resp, err)
+		}
+	}
+}
+
+func TestReadSpanRepeatedKeyOrdinalAndBarriers(t *testing.T) {
+	t.Run("per-key-ordinal-distinguishes-repeated-reads", func(t *testing.T) {
+		recorded := []GatewayCall{
+			{Driver: "redis", Op: "GET", KeyArgs: []string{"k1"}, Response: []byte(`"v1-a"`)},
+			{Driver: "redis", Op: "GET", KeyArgs: []string{"k2"}, Response: []byte(`"v2"`)},
+			{Driver: "redis", Op: "GET", KeyArgs: []string{"k1"}, Response: []byte(`"v1-b"`)},
+		}
+		tbl := NewStepTable(1, recorded, nil)
+		r2, err, tier := tbl.MatchGateway(GatewayCall{Driver: "redis", Op: "GET", KeyArgs: []string{"k2"}})
+		if err != nil || tier != TierReadSpan || string(r2) != `"v2"` {
+			t.Fatalf("k2 failed: resp=%q err=%v tier=%v", r2, err, tier)
+		}
+		r1a, err, _ := tbl.MatchGateway(GatewayCall{Driver: "redis", Op: "GET", KeyArgs: []string{"k1"}})
+		if err != nil || string(r1a) != `"v1-a"` {
+			t.Fatalf("k1 ord 0 failed: resp=%q err=%v", r1a, err)
+		}
+		r1b, err, _ := tbl.MatchGateway(GatewayCall{Driver: "redis", Op: "GET", KeyArgs: []string{"k1"}})
+		if err != nil || string(r1b) != `"v1-b"` {
+			t.Fatalf("k1 ord 1 failed: resp=%q err=%v", r1b, err)
+		}
+	})
+
+	t.Run("barrier-crossing-negative", func(t *testing.T) {
+		// 1. SELECT FOR UPDATE / FOR NO KEY UPDATE / FOR KEY SHARE / LOCK act as SQL barriers.
+		recorded := []GatewayCall{
+			{Driver: "pg", Op: "SELECT v FROM t WHERE id = $1", KeyArgs: []string{"a"}, Response: []byte(`1`)},
+			{Driver: "pg", Op: "SELECT v FROM t WHERE id = $1 FOR NO KEY UPDATE", KeyArgs: []string{"a"}, Response: []byte(`1`)},
+			{Driver: "pg", Op: "SELECT v FROM t WHERE id = $1", KeyArgs: []string{"b"}, Response: []byte(`2`)},
+		}
+		tbl := NewStepTable(2, recorded, nil)
+		// Attempt post-barrier read "b" BEFORE FOR NO KEY UPDATE barrier -> must fail!
+		_, err, tier := tbl.MatchGateway(GatewayCall{Driver: "pg", Op: "SELECT v FROM t WHERE id = $1", KeyArgs: []string{"b"}})
+		if tier != TierUnmatched || err == nil {
+			t.Fatalf("expected TierUnmatched crossing FOR NO KEY UPDATE barrier, got tier=%v err=%v", tier, err)
+		}
+
+		// Execute barrier first without consuming pre-barrier read "a" -> "a" must NOT match after barrier!
+		tbl2 := NewStepTable(3, recorded[:2], nil)
+		if _, err, _ := tbl2.MatchGateway(recorded[1]); err != nil {
+			t.Fatalf("barrier match failed: %v", err)
+		}
+		_, err, tier = tbl2.MatchGateway(recorded[0])
+		if tier != TierUnmatched || err == nil {
+			t.Fatalf("expected TierUnmatched for pre-barrier pg read after pg barrier, got tier=%v err=%v", tier, err)
+		}
+
+		// 2. Redis SET/DEL/INCR/EVAL act as redis barriers, HTTP POST/PUT/PATCH/DELETE act as http barriers.
+		for _, tc := range []struct {
+			read GatewayCall
+			bar  GatewayCall
+		}{
+			{
+				read: GatewayCall{Driver: "redis", Op: "LRANGE", KeyArgs: []string{"q", "0", "10"}, Response: []byte(`[]`)},
+				bar:  GatewayCall{Driver: "redis", Op: "LPUSH", KeyArgs: []string{"q"}, Response: []byte(`1`)},
+			},
+			{
+				read: GatewayCall{Driver: "redis", Op: "ZSCORE", KeyArgs: []string{"z", "m"}, Response: []byte(`1`)},
+				bar:  GatewayCall{Driver: "redis", Op: "EVAL", KeyArgs: []string{"script"}, Response: []byte(`1`)},
+			},
+			{
+				read: GatewayCall{Driver: "http", Op: "OPTIONS /v1/pay", KeyArgs: []string{"/v1/pay"}, Response: []byte(`204`)},
+				bar:  GatewayCall{Driver: "http", Op: "PATCH /v1/pay", KeyArgs: []string{"/v1/pay"}, Response: []byte(`200`)},
+			},
+		} {
+			tbl3 := NewStepTable(4, []GatewayCall{tc.read, tc.bar}, nil)
+			if _, err, _ := tbl3.MatchGateway(tc.bar); err != nil {
+				t.Fatalf("barrier %s failed: %v", tc.bar.Op, err)
+			}
+			if _, err, tier := tbl3.MatchGateway(tc.read); tier != TierUnmatched || err == nil {
+				t.Fatalf("read %s crossed same-driver barrier %s (tier=%v err=%v)", tc.read.Op, tc.bar.Op, tier, err)
+			}
+		}
+	})
 }

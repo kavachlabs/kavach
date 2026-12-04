@@ -34,6 +34,10 @@ const (
 	// StatusNondeterministic: the handler's clock or random reads did not
 	// match the journal, so the handler is not deterministic under Env.
 	StatusNondeterministic Status = "nondeterministic"
+	// StatusAmbiguousDoubleEffect: a schrodinger_post_commit schedule observed
+	// Attempt 2 re-mutating remote state without a stable non-empty
+	// Idempotency-Key / X-Idempotency-Key and identical canonical request body.
+	StatusAmbiguousDoubleEffect Status = "ambiguous_double_effect"
 )
 
 // Failure describes a failure recorded in a journal.
@@ -144,6 +148,7 @@ type Result struct {
 	Detail    string       `json:"detail,omitempty"`
 	Service   string       `json:"service"`
 	Start     string       `json:"start"`
+	Tier      string       `json:"tier,omitempty"`
 	Records   int          `json:"records"`
 	Recorded  *Failure     `json:"recorded_failure,omitempty"`
 	Variant   string       `json:"variant,omitempty"` // the mutation, when replaying a variant journal
@@ -325,6 +330,13 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 	if variant {
 		res.Variant = j.Header.Meta.Variant.Mutation
 	}
+	schrodingerMode := isSchrodingerVariant(j)
+	schrodingerPostCommit := isSchrodingerPostCommitVariant(j)
+	var allSchrodingerCalls []schrodingerCallTrace
+	antibody := IsAntibodyJournal(j)
+	if antibody {
+		res.Tier = journal.TierAntibody
+	}
 
 	recs := j.Records
 	var snapshot []byte
@@ -342,6 +354,12 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 	steps, err := splitSteps(recs)
 	if err != nil {
 		return nil, err
+	}
+	if antibody {
+		for _, st := range steps {
+			st.outputs = filterAntibodyOutputs(st.outputs)
+			st.effects = filterAntibodyEffects(st.effects)
+		}
 	}
 	declRules, err := resolveInvariantRules(opts.InvariantsPath, opts.Invariants)
 	if err != nil {
@@ -386,7 +404,7 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 		}
 	}
 	res.Invariants = appendUniqueInvariantNames(res.Invariants, declRules)
-	env := &replayEnv{hist: hist}
+	env := &replayEnv{hist: hist, schrodingerMode: schrodingerMode, antibody: antibody}
 
 	runProbes := func() error {
 		if len(opts.Probes) == 0 && opts.OnHold == nil {
@@ -471,7 +489,12 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 	}
 
 	reachedFailure := false
+	skipNextSchrodingerRedelivery := false
 	for stepIdx, st := range steps {
+		if skipNextSchrodingerRedelivery {
+			skipNextSchrodingerRedelivery = false
+			continue
+		}
 		seq := st.input.Seq
 		if opts.Until != nil && seq > *opts.Until {
 			break
@@ -484,8 +507,14 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 		}
 		feature := opts.Features[seq]
 		env.reset(st, variant || st.marker != nil || feature)
+		if schrodingerMode && isRetryableFaultAttempt(j, steps, stepIdx) {
+			env.setSchrodingerRetryGateways(steps[stepIdx+1].reads)
+		}
 		sr := StepResult{Seq: seq}
 		pv, panicked, herr := runReplayStep(h, env, kavach.Input{Source: st.input.Source, Position: st.input.Position, Data: st.input.Data})
+		if schrodingerMode && len(env.schrodingerCalls) > 0 {
+			allSchrodingerCalls = append(allSchrodingerCalls, env.schrodingerCalls...)
+		}
 		sr.Outputs = append([]kavach.Output{}, env.outs...)
 		if len(env.effects) > 0 {
 			sr.Effects = cloneEffects(env.effects)
@@ -552,6 +581,15 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 				hist.addStep(st)
 				continue
 			}
+			if schrodingerPostCommit {
+				if viol := auditSchrodingerCalls(allSchrodingerCalls); viol != nil {
+					res.set(StatusAmbiguousDoubleEffect, viol.Seq, viol.Detail)
+					if err := runProbes(); err != nil {
+						return nil, err
+					}
+					return res, nil
+				}
+			}
 			res.set(StatusStillFailing, seq, "error: "+sr.Error)
 			if err := runProbes(); err != nil {
 				return nil, err
@@ -579,6 +617,18 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 				return nil, err
 			}
 			return res, nil
+		}
+		if schrodingerPostCommit {
+			if viol := auditSchrodingerCalls(allSchrodingerCalls); viol != nil {
+				res.set(StatusAmbiguousDoubleEffect, viol.Seq, viol.Detail)
+				if err := runProbes(); err != nil {
+					return nil, err
+				}
+				return res, nil
+			}
+		}
+		if schrodingerMode && env.schrodingerInProcessRetried {
+			skipNextSchrodingerRedelivery = true
 		}
 		if st.marker == nil && !variant {
 			d := diffOutputs(st.outputs, sr.Outputs)
@@ -802,22 +852,28 @@ func (h *history) lookup(key string) ([]byte, bool) {
 // served by type in recorded order and, once those run out, synthesized
 // deterministically (the last recorded time; hash-derived random bytes).
 type replayEnv struct {
-	input             uint64
-	reads             []journal.Record // non-gateway reads: clock, rand, config
-	pos               int
-	gateways          []journal.Record // gateway reads, separate stream from reads & outs
-	gwUsed            []bool
-	reorderedGateways int
-	faultsInjected    int
-	outs              []kavach.Output
-	effects           []EffectEvent
-	lenient           bool
-	clockPos          int
-	randPos           int
-	lastClock         int64
-	synthesized       int
-	used              []bool
-	hist              *history
+	input                       uint64
+	reads                       []journal.Record // non-gateway reads: clock, rand, config
+	pos                         int
+	gateways                    []journal.Record // gateway reads, separate stream from reads & outs
+	gwUsed                      []bool
+	reorderedGateways           int
+	faultsInjected              int
+	outs                        []kavach.Output
+	effects                     []EffectEvent
+	lenient                     bool
+	clockPos                    int
+	randPos                     int
+	lastClock                   int64
+	synthesized                 int
+	used                        []bool
+	hist                        *history
+	schrodingerMode             bool
+	schrodingerRetryGateways    []journal.Record
+	schrodingerRetryUsed        []bool
+	schrodingerInProcessRetried bool
+	schrodingerCalls            []schrodingerCallTrace
+	antibody                    bool
 }
 
 func (e *replayEnv) reset(st *step, lenient bool) {
@@ -826,6 +882,9 @@ func (e *replayEnv) reset(st *step, lenient bool) {
 	e.gateways = e.gateways[:0]
 	for _, r := range st.reads {
 		if r.Type == journal.TypeGateway {
+			if e.antibody && IsInternalBoundaryGateway(r.Gateway) {
+				continue
+			}
 			e.gateways = append(e.gateways, r)
 		} else {
 			e.reads = append(e.reads, r)
@@ -840,6 +899,65 @@ func (e *replayEnv) reset(st *step, lenient bool) {
 	e.faultsInjected = 0
 	e.pos, e.outs, e.effects = 0, e.outs[:0], e.effects[:0]
 	e.lenient, e.clockPos, e.randPos, e.synthesized, e.used = lenient, 0, 0, 0, nil
+	e.schrodingerRetryGateways = nil
+	e.schrodingerRetryUsed = nil
+	e.schrodingerInProcessRetried = false
+	e.schrodingerCalls = e.schrodingerCalls[:0]
+}
+
+func (e *replayEnv) setSchrodingerRetryGateways(reads []journal.Record) {
+	e.schrodingerRetryGateways = e.schrodingerRetryGateways[:0]
+	for _, r := range reads {
+		if r.Type == journal.TypeGateway && r.Error == "" {
+			e.schrodingerRetryGateways = append(e.schrodingerRetryGateways, r)
+		}
+	}
+	if len(e.schrodingerRetryGateways) > 0 {
+		e.schrodingerRetryUsed = make([]bool, len(e.schrodingerRetryGateways))
+	} else {
+		e.schrodingerRetryUsed = nil
+	}
+}
+
+func (e *replayEnv) matchSchrodingerInProcessRetry(gateway string, request []byte) (journal.Record, bool) {
+	if !e.schrodingerMode || e.faultsInjected == 0 || len(e.schrodingerRetryGateways) == 0 {
+		return journal.Record{}, false
+	}
+	for i, r := range e.schrodingerRetryGateways {
+		if !e.schrodingerRetryUsed[i] && gatewayStrictMatch(r, gateway, request) {
+			e.schrodingerRetryUsed[i] = true
+			return r, true
+		}
+	}
+	reqTpl := gatewayKeyedTemplate(gateway, request)
+	for i, r := range e.schrodingerRetryGateways {
+		if !e.schrodingerRetryUsed[i] && sameGatewayName(r.Gateway, gateway) &&
+			gatewayKeyedTemplate(r.Gateway, r.Request) == reqTpl {
+			e.schrodingerRetryUsed[i] = true
+			return r, true
+		}
+	}
+	target := schrodingerTargetKey(gateway, request)
+	for i, r := range e.schrodingerRetryGateways {
+		if !e.schrodingerRetryUsed[i] && (sameGatewayName(r.Gateway, gateway) ||
+			(target != "" && schrodingerTargetKey(r.Gateway, r.Request) == target)) {
+			e.schrodingerRetryUsed[i] = true
+			return r, true
+		}
+	}
+	return journal.Record{}, false
+}
+
+func (e *replayEnv) recordSchrodingerCall(gateway string, request []byte, errStr string) {
+	if !e.schrodingerMode {
+		return
+	}
+	e.schrodingerCalls = append(e.schrodingerCalls, schrodingerCallTrace{
+		StepSeq: e.input,
+		Gateway: gateway,
+		Request: clone(request),
+		Err:     errStr,
+	})
 }
 
 func (e *replayEnv) firstUnreadRead() (journal.Record, bool) {
@@ -937,6 +1055,9 @@ func fillDeterministic(p []byte, seq uint64, n int) {
 }
 
 func (e *replayEnv) Query(gateway string, request []byte) ([]byte, error) {
+	if e.antibody && IsInternalBoundaryGateway(gateway) {
+		return clone(AntibodyGatewayStubResponse(gateway)), nil
+	}
 	rec, ok, nextIdx := e.matchGateway(gateway, request)
 	if !ok {
 		if gateway == "kafka:commit" {
@@ -965,8 +1086,15 @@ func (e *replayEnv) Query(gateway string, request []byte) ([]byte, error) {
 			panic(nondeterminism{e.input, fmt.Sprintf("UnmatchedGateway: handler queried %s with %q, but the step at seq %d has no matching unconsumed gateway record", gateway, request, e.input)})
 		}
 		e.synthesized++
+		if e.schrodingerMode && e.faultsInjected > 0 {
+			if rec, ok = e.matchSchrodingerInProcessRetry(gateway, request); ok {
+				e.schrodingerInProcessRetried = true
+				goto matched
+			}
+		}
 		if rec, ok = e.lenientFallbackGateway(gateway, request); !ok {
 			const errMsg = "kavach: no recorded response"
+			e.recordSchrodingerCall(gateway, request, errMsg)
 			e.effects = append(e.effects, effectFromGateway(len(e.effects), gateway, request, errMsg))
 			return nil, errors.New(errMsg)
 		}
@@ -976,9 +1104,11 @@ matched:
 		if e.lenient {
 			e.faultsInjected++
 		}
+		e.recordSchrodingerCall(gateway, request, rec.Error)
 		e.effects = append(e.effects, effectFromGateway(len(e.effects), gateway, request, rec.Error))
 		return nil, errors.New(rec.Error)
 	}
+	e.recordSchrodingerCall(gateway, request, "")
 	e.effects = append(e.effects, effectFromGateway(len(e.effects), gateway, request, ""))
 	return clone(rec.Response), nil
 }
@@ -1004,6 +1134,9 @@ func (e *replayEnv) Config(key string) ([]byte, bool) {
 }
 
 func (e *replayEnv) Emit(sink string, data []byte) {
+	if e.antibody && IsInternalBoundaryOutput(sink) {
+		return
+	}
 	e.outs = append(e.outs, kavach.Output{Sink: sink, Data: clone(data)})
 	e.effects = append(e.effects, effectFromOutput(len(e.effects), sink, data))
 }

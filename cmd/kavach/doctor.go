@@ -65,6 +65,11 @@ func cmdDoctor(u ui, args []string, stdout, stderr io.Writer) int {
 	if rep.Language != onboard.LangTypeScript || len(rep.DetachedContexts) > 0 {
 		printDoctorSites(u, stdout, "Detached contexts (context.Background / TODO)", rep.DetachedContexts, ansiOrange, 20)
 	}
+	concurrencyHeading := "Concurrency hazards (map range / errgroup / goroutines)"
+	if rep.Language == onboard.LangTypeScript {
+		concurrencyHeading = "Concurrency hazards (Promise.all / Object.keys / Object.entries)"
+	}
+	printDoctorSites(u, stdout, concurrencyHeading, rep.ConcurrencyHazards, ansiOrange, 20)
 
 	fmt.Fprintln(stdout)
 	fmt.Fprintf(stdout, "%s (%d)\n", u.paint("Handler entrypoints", ansiBold), len(rep.Handlers))

@@ -8,7 +8,7 @@ export const FAULT_REDIS_LOADING = "LOADING Redis is loading the dataset in memo
 export const FAULT_PG_40001 = "ERROR: could not serialize access due to concurrent update (SQLSTATE 40001)";
 export const FAULT_ETIMEDOUT = "ETIMEDOUT: connection timed out";
 
-export type MatchTier = "strict_seq" | "keyed_template" | "fault_injected" | "unmatched_gateway";
+export type MatchTier = "strict_seq" | "keyed_template" | "read_span" | "fault_injected" | "unmatched_gateway";
 
 export interface GatewayCall {
   driver?: string;
@@ -451,6 +451,13 @@ export function parseGatewayRequest(gateway: string, request: Uint8Array): Canon
 interface RecordedGatewaySlot {
   call: CanonicalGatewayCall;
   consumed: boolean;
+  canonicalGateway: string;
+  normalizedOp: string;
+  keyHash: string;
+  perKeyOrdinal: number;
+  spanID: number;
+  isMutating: boolean;
+  driverFamily: string;
 }
 
 export interface MatchGatewayResult {
@@ -460,9 +467,10 @@ export interface MatchGatewayResult {
 }
 
 /**
- * Per-step separate Gateway and Output tables with two-tier Gateway matching
- * (StrictSeq -> KeyedTemplate fallback -> UnmatchedGatewayError) and driver-level
- * fault injection. Mirrors sdk/kavach-go/matcher/matcher.go.
+ * Per-step separate Gateway and Output tables with commutative Read-Span +
+ * two-tier Gateway matching (StrictSeq -> ReadSpan -> KeyedTemplate fallback
+ * -> UnmatchedGatewayError) and driver-level fault injection.
+ * Mirrors sdk/kavach-go/matcher/matcher.go.
  */
 export class StepTable {
   readonly stepSeq: bigint;
@@ -473,14 +481,28 @@ export class StepTable {
   private seqCursor = 0;
   private callCount = 0;
   private _reorderedCount = 0;
+  private _readSpanMatchCount = 0;
   private readonly _telemetry: TelemetryNote[] = [];
 
   constructor(stepSeq: bigint, recordedGateways: GatewayCall[] = [], recordedOutputs: OutputRecord[] = []) {
     this.stepSeq = stepSeq;
-    this.gateways = recordedGateways.map((g) => ({
-      call: canonicalizeGatewayCall(g),
-      consumed: false,
-    }));
+    let spanID = 0;
+    const ordinals = new Map<string, number>();
+    this.gateways = recordedGateways.map((g) => {
+      const c = canonicalizeGatewayCall(g);
+      const meta = classifyCallSpanMeta(c);
+      if (meta.isMutating) {
+        meta.spanID = spanID;
+        spanID++;
+      } else {
+        meta.spanID = spanID;
+        const k = `${meta.spanID}\0${meta.canonicalGateway}\0${meta.normalizedOp}\0${meta.keyHash}`;
+        const ord = ordinals.get(k) ?? 0;
+        meta.perKeyOrdinal = ord;
+        ordinals.set(k, ord + 1);
+      }
+      return meta;
+    });
     this._recordedOutputs = recordedOutputs.map((o) => ({
       sink: o.sink,
       key: o.key,
@@ -517,45 +539,116 @@ export class StepTable {
       }
     }
 
-    // Advance StrictSeq cursor past slots already consumed by KeyedTemplate fallback.
+    // Advance StrictSeq cursor past slots already consumed by ReadSpan or KeyedTemplate.
     while (this.seqCursor < this.gateways.length && this.gateways[this.seqCursor].consumed) {
       this.seqCursor++;
     }
 
-    // Tier 1: StrictSeq on (driver, opFingerprint) or exact (gateway, request).
-    if (this.seqCursor < this.gateways.length) {
-      const slot = this.gateways[this.seqCursor];
-      if (strictMatch(slot.call, call)) {
+    const callMeta = classifyCallSpanMeta(call);
+
+    if (!callMeta.isMutating) {
+      // Tier 1: StrictSeq on (driver, opFingerprint) or exact (gateway, request), respecting barriers.
+      if (this.seqCursor < this.gateways.length) {
+        const slot = this.gateways[this.seqCursor];
+        if (!slot.isMutating && canMatchReadSlot(this.gateways, this.seqCursor) && strictMatch(slot.call, call)) {
+          slot.consumed = true;
+          this.seqCursor++;
+          return {
+            response: gatewayResult(slot.call),
+            error: gatewayErr(slot.call),
+            tier: "strict_seq",
+          };
+        }
+      }
+
+      // Read-Span Partial-Order Tier: match within active read span by
+      // (canonicalGateway, normalizedOp, keyHash, perKeyOrdinal).
+      const spanIdx = matchReadSpanSlot(this.gateways, callMeta);
+      if (spanIdx >= 0) {
+        const slot = this.gateways[spanIdx];
         slot.consumed = true;
-        this.seqCursor++;
+        this._readSpanMatchCount++;
+        if (spanIdx !== this.seqCursor) {
+          this._reorderedCount++;
+          this._telemetry.push({
+            kind: "reordered_gateway",
+            driver: call.driver,
+            gateway: call.gateway,
+            normalizedOp: call.normalizedOp,
+            recordedIdx: spanIdx,
+            callIdx,
+            detail: `matched recorded gateway #${spanIdx} within read span`,
+          });
+        }
         return {
           response: gatewayResult(slot.call),
           error: gatewayErr(slot.call),
-          tier: "strict_seq",
+          tier: "read_span",
         };
       }
-    }
 
-    // Tier 2: KeyedTemplate fallback on (driver, normalizedOp, keyArgs).
-    for (let i = 0; i < this.gateways.length; i++) {
-      if (this.gateways[i].consumed) continue;
-      if (keyedTemplateMatch(this.gateways[i].call, call)) {
-        this.gateways[i].consumed = true;
-        this._reorderedCount++;
-        this._telemetry.push({
-          kind: "reordered_gateway",
-          driver: call.driver,
-          gateway: call.gateway,
-          normalizedOp: call.normalizedOp,
-          recordedIdx: i,
-          callIdx,
-          detail: `matched recorded gateway #${i} out of order via KeyedTemplate`,
-        });
-        return {
-          response: gatewayResult(this.gateways[i].call),
-          error: gatewayErr(this.gateways[i].call),
-          tier: "keyed_template",
-        };
+      // Tier 2: Barrier-guarded KeyedTemplate fallback for read-only calls.
+      for (let i = 0; i < this.gateways.length; i++) {
+        const slot = this.gateways[i];
+        if (slot.consumed || slot.isMutating) continue;
+        if (!canMatchReadSlot(this.gateways, i)) continue;
+        if (keyedTemplateMatch(slot.call, call)) {
+          slot.consumed = true;
+          if (i !== this.seqCursor) {
+            this._reorderedCount++;
+            this._telemetry.push({
+              kind: "reordered_gateway",
+              driver: call.driver,
+              gateway: call.gateway,
+              normalizedOp: call.normalizedOp,
+              recordedIdx: i,
+              callIdx,
+              detail: `matched recorded gateway #${i} out of order via KeyedTemplate`,
+            });
+          }
+          return {
+            response: gatewayResult(slot.call),
+            error: gatewayErr(slot.call),
+            tier: "keyed_template",
+          };
+        }
+      }
+    } else {
+      // Mutating calls: Tier 1 StrictSeq -> Tier 2 KeyedTemplate across mutating slots.
+      if (this.seqCursor < this.gateways.length) {
+        const slot = this.gateways[this.seqCursor];
+        if (strictMatch(slot.call, call)) {
+          slot.consumed = true;
+          this.seqCursor++;
+          return {
+            response: gatewayResult(slot.call),
+            error: gatewayErr(slot.call),
+            tier: "strict_seq",
+          };
+        }
+      }
+
+      for (let i = 0; i < this.gateways.length; i++) {
+        const slot = this.gateways[i];
+        if (slot.consumed || !slot.isMutating) continue;
+        if (keyedTemplateMatch(slot.call, call)) {
+          slot.consumed = true;
+          this._reorderedCount++;
+          this._telemetry.push({
+            kind: "reordered_gateway",
+            driver: call.driver,
+            gateway: call.gateway,
+            normalizedOp: call.normalizedOp,
+            recordedIdx: i,
+            callIdx,
+            detail: `matched recorded gateway #${i} out of order via KeyedTemplate`,
+          });
+          return {
+            response: gatewayResult(slot.call),
+            error: gatewayErr(slot.call),
+            tier: "keyed_template",
+          };
+        }
       }
     }
 
@@ -600,6 +693,10 @@ export class StepTable {
 
   reorderedCount(): number {
     return this._reorderedCount;
+  }
+
+  readSpanMatchCount(): number {
+    return this._readSpanMatchCount;
   }
 
   telemetry(): TelemetryNote[] {
@@ -706,4 +803,429 @@ function stringArrayEqual(a: readonly string[], b: readonly string[]): boolean {
     if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+const READ_SPAN_REDIS_READ_ONLY = new Set([
+  "GET", "MGET", "HGET", "HGETALL", "HMGET",
+  "HEXISTS", "HLEN", "HKEYS", "HVALS",
+  "SMEMBERS", "SISMEMBER", "SMISMEMBER", "SCARD",
+  "ZRANGE", "ZRANGEBYSCORE", "ZREVRANGE", "ZREVRANK",
+  "ZSCORE", "ZCARD", "ZRANK", "ZCOUNT",
+  "LRANGE", "LLEN", "LINDEX",
+  "EXISTS", "TTL", "PTTL", "PING",
+  "KEYS", "SCAN", "HSCAN", "SSCAN", "ZSCAN",
+  "TYPE", "DBSIZE", "INFO", "ECHO",
+  "STRLEN", "GETRANGE", "GETBIT", "BITCOUNT",
+  "PFCOUNT", "XRANGE", "XLEN", "SUBSTR", "RANDOMKEY",
+]);
+
+function driverFamilyOf(driver: string, gateway: string): string {
+  let drv = driver.trim().toLowerCase();
+  if (!drv && gateway) {
+    const idx = gateway.indexOf(":");
+    drv = (idx >= 0 ? gateway.slice(0, idx) : gateway).trim().toLowerCase();
+  }
+  switch (drv) {
+    case "pg":
+    case "pgx":
+    case "postgres":
+    case "postgresql":
+    case "sql":
+    case "mysql":
+    case "sqlite":
+      return "sql";
+    case "http":
+    case "https":
+      return "http";
+    case "kafka":
+    case "nats":
+    case "sqs":
+    case "sns":
+    case "rabbitmq":
+    case "amqp":
+    case "pubsub":
+      return "queue";
+    default:
+      return drv;
+  }
+}
+
+function canonicalGatewayForSpan(driver: string, gateway: string, normOp: string): string {
+  const fam = driverFamilyOf(driver, gateway);
+  const s = gateway.trim();
+  if (fam === "sql" || fam === "redis") {
+    return s.toLowerCase();
+  }
+  if (fam === "http") {
+    let drv = driver.trim().toLowerCase() || "http";
+    const idx = s.indexOf(":");
+    if (idx >= 0) {
+      drv = s.slice(0, idx).trim().toLowerCase();
+      const rest = s.slice(idx + 1).trim();
+      const fields = rest ? rest.split(/\s+/) : [];
+      if (fields.length >= 2) {
+        return `${drv}:${fields[0].toUpperCase()} ${fields.slice(1).join(" ")}`;
+      }
+      if (fields.length === 1) {
+        return `${drv}:${fields[0].toUpperCase()}`;
+      }
+      return drv;
+    }
+    return normOp ? `${drv}:${normOp}` : drv;
+  }
+  return s.toLowerCase();
+}
+
+function classifyCallSpanMeta(call: CanonicalGatewayCall): RecordedGatewaySlot {
+  let c = call;
+  if (!c.op && !c.normalizedOp && c.keyArgs.length === 0 && c.request.length > 0 && c.request[0] === 0x7b) {
+    c = parseGatewayRequest(c.gateway, c.request);
+  }
+  const fam = driverFamilyOf(c.driver, c.gateway);
+  let normOp = c.normalizedOp;
+  if (fam === "redis" && normOp) {
+    const fields = normOp.trim().split(/\s+/);
+    if (fields.length > 0 && fields[0]) {
+      normOp = fields[0].toUpperCase();
+    }
+  }
+  const canonicalGateway = canonicalGatewayForSpan(c.driver, c.gateway, normOp);
+  const keyArgs = extractMatcherKeyArgs(c, fam);
+  const keyHash = computeKeyHash(keyArgs);
+  const isMutating = isCallMutating(c, fam, normOp);
+  return {
+    call,
+    consumed: false,
+    canonicalGateway,
+    normalizedOp: normOp,
+    keyHash,
+    perKeyOrdinal: 0,
+    spanID: 0,
+    isMutating,
+    driverFamily: fam,
+  };
+}
+
+function extractMatcherKeyArgs(c: CanonicalGatewayCall, fam: string): string[] {
+  if (c.keyArgs.length > 0) return c.keyArgs;
+  if (fam === "http" && c.op) {
+    const fields = c.op.trim().split(/\s+/);
+    if (fields.length >= 2) return [fields[1]];
+  }
+  if (fam === "sql" && c.op) {
+    const lits = extractInlineSQLArgs(c.op);
+    if (lits.length > 0) return lits;
+  }
+  if (fam === "redis" && c.op) {
+    const fields = c.op.trim().split(/\s+/);
+    if (fields.length > 1) return fields.slice(1);
+  }
+  return [];
+}
+
+function computeKeyHash(args: readonly string[]): string {
+  const h = crypto.createHash("sha256");
+  for (const a of args) {
+    const bytes = Buffer.from(a, "utf8");
+    const lenBuf = Buffer.allocUnsafe(4);
+    lenBuf.writeUInt32BE(bytes.length, 0);
+    h.update(lenBuf);
+    h.update(bytes);
+  }
+  return h.digest("hex");
+}
+
+function firstTargetToken(s: string): string {
+  const trimmed = s.trim();
+  if (!trimmed) return "";
+  const tok = trimmed.split(/\s+/)[0] ?? "";
+  const slash = tok.indexOf("/");
+  return slash > 0 ? tok.slice(0, slash) : tok;
+}
+
+function isCallMutating(c: CanonicalGatewayCall, fam: string, normOp: string): boolean {
+  const idx = c.gateway.indexOf(":");
+  const rest = idx >= 0 ? c.gateway.slice(idx + 1).trim() : "";
+
+  switch (fam) {
+    case "sql": {
+      const suffix = firstTargetToken(rest).toLowerCase();
+      switch (suffix) {
+        case "insert":
+        case "update":
+        case "delete":
+        case "upsert":
+        case "exec":
+        case "copy":
+        case "ddl":
+        case "tx_commit":
+        case "commit":
+        case "create":
+        case "alter":
+        case "drop":
+        case "truncate":
+        case "merge":
+        case "replace":
+        case "lock":
+          return true;
+      }
+      const sqlText = c.op || normOp;
+      if (sqlText) return isSQLTextMutating(sqlText);
+      switch (suffix) {
+        case "select":
+        case "query":
+        case "ping":
+        case "explain":
+        case "describe":
+        case "show":
+        case "begin":
+        case "tx_begin":
+        case "rollback":
+        case "tx_rollback":
+          return false;
+        default:
+          return suffix !== "";
+      }
+    }
+    case "redis": {
+      const cmd = (firstTargetToken(normOp) || firstTargetToken(c.op) || firstTargetToken(rest)).toUpperCase();
+      if (!cmd) return true;
+      return !READ_SPAN_REDIS_READ_ONLY.has(cmd);
+    }
+    case "http": {
+      const method = (firstTargetToken(normOp) || firstTargetToken(c.op) || firstTargetToken(rest)).toUpperCase();
+      switch (method) {
+        case "GET":
+        case "HEAD":
+        case "OPTIONS":
+        case "TRACE":
+          return false;
+        case "POST":
+        case "PUT":
+        case "PATCH":
+        case "DELETE":
+          return true;
+        default:
+          return false;
+      }
+    }
+    case "queue": {
+      const op = (firstTargetToken(rest) || firstTargetToken(normOp)).toLowerCase();
+      switch (op) {
+        case "fetch":
+        case "poll":
+        case "consume":
+        case "read":
+        case "get":
+        case "list":
+        case "describe":
+        case "metadata":
+          return false;
+        default:
+          return true;
+      }
+    }
+    default: {
+      const op = (firstTargetToken(rest) || firstTargetToken(normOp)).toLowerCase();
+      switch (op) {
+        case "write":
+        case "put":
+        case "post":
+        case "delete":
+        case "del":
+        case "insert":
+        case "update":
+        case "upsert":
+        case "exec":
+        case "commit":
+        case "lock":
+        case "set":
+        case "incr":
+        case "decr":
+        case "eval":
+        case "emit":
+        case "produce":
+        case "publish":
+        case "send":
+          return true;
+        default:
+          return false;
+      }
+    }
+  }
+}
+
+function isSQLTextMutating(sql: string): boolean {
+  const upper = stripSQLCommentsAndLiteralsUpper(sql);
+  if (!upper) return false;
+  const tokens = upper.split(/[^A-Z0-9_]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === "FOR") {
+      if (i + 1 < tokens.length && (tokens[i + 1] === "UPDATE" || tokens[i + 1] === "SHARE")) return true;
+      if (i + 2 < tokens.length && tokens[i + 1] === "KEY" && tokens[i + 2] === "SHARE") return true;
+      if (i + 3 < tokens.length && tokens[i + 1] === "NO" && tokens[i + 2] === "KEY" && tokens[i + 3] === "UPDATE") {
+        return true;
+      }
+    }
+    if (tokens[i] === "LOCK" && (i === 0 || (i + 1 < tokens.length && (tokens[i + 1] === "TABLE" || tokens[i + 1] === "IN")))) {
+      return true;
+    }
+  }
+  switch (tokens[0]) {
+    case "SELECT":
+    case "SHOW":
+    case "EXPLAIN":
+    case "DESCRIBE":
+    case "VALUES":
+    case "PING":
+    case "BEGIN":
+    case "TX_BEGIN":
+    case "ROLLBACK":
+    case "TX_ROLLBACK":
+      return false;
+    case "WITH":
+      for (let i = 1; i < tokens.length; i++) {
+        if (tokens[i] === "INSERT" || tokens[i] === "UPDATE" || tokens[i] === "DELETE" || tokens[i] === "MERGE" || tokens[i] === "UPSERT") {
+          return true;
+        }
+      }
+      return false;
+    default:
+      return true;
+  }
+}
+
+function stripSQLCommentsAndLiteralsUpper(sql: string): string {
+  let out = "";
+  const n = sql.length;
+  for (let i = 0; i < n; ) {
+    const c = sql[i];
+    if (c === "-" && i + 1 < n && sql[i + 1] === "-") {
+      while (i < n && sql[i] !== "\n") i++;
+      out += " ";
+      continue;
+    }
+    if (c === "/" && i + 1 < n && sql[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+      if (i + 1 < n) i += 2;
+      out += " ";
+      continue;
+    }
+    if (c === "'") {
+      i++;
+      while (i < n) {
+        if (sql[i] === "'") {
+          if (i + 1 < n && sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += " ";
+      continue;
+    }
+    out += c.toUpperCase();
+    i++;
+  }
+  return out;
+}
+
+function extractInlineSQLArgs(sql: string): string[] {
+  const args: string[] = [];
+  const n = sql.length;
+  for (let i = 0; i < n; ) {
+    const c = sql[i];
+    if (c === "-" && i + 1 < n && sql[i + 1] === "-") {
+      while (i < n && sql[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && i + 1 < n && sql[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+      if (i + 1 < n) i += 2;
+      continue;
+    }
+    if (c === "'") {
+      const start = i;
+      i++;
+      while (i < n) {
+        if (sql[i] === "'") {
+          if (i + 1 < n && sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      args.push(sql.slice(start, i));
+      continue;
+    }
+    if (c >= "0" && c <= "9" && (i === 0 || !isIdentChar(sql[i - 1]))) {
+      let j = i;
+      while (j < n && sql[j] >= "0" && sql[j] <= "9") j++;
+      if (j < n && sql[j] === "." && j + 1 < n && sql[j + 1] >= "0" && sql[j + 1] <= "9") {
+        j++;
+        while (j < n && sql[j] >= "0" && sql[j] <= "9") j++;
+      }
+      if (j === n || !isIdentChar(sql[j])) {
+        args.push(sql.slice(i, j));
+        i = j;
+        continue;
+      }
+    }
+    i++;
+  }
+  return args;
+}
+
+function canMatchReadSlot(slots: readonly RecordedGatewaySlot[], idx: number): boolean {
+  if (idx < 0 || idx >= slots.length || slots[idx].isMutating) return false;
+  const target = slots[idx];
+  // Never match a post-barrier read before an earlier mutating barrier runs.
+  for (let b = 0; b < idx; b++) {
+    if (slots[b].isMutating && !slots[b].consumed) return false;
+  }
+  // Never match a pre-barrier read after a same-driver mutating barrier has run.
+  for (let b = idx + 1; b < slots.length; b++) {
+    if (slots[b].isMutating && slots[b].consumed && slots[b].driverFamily === target.driverFamily) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchReadSpanSlot(slots: readonly RecordedGatewaySlot[], call: RecordedGatewaySlot): number {
+  const consumedInSpan = new Map<number, number>();
+  for (const s of slots) {
+    if (
+      s.consumed &&
+      !s.isMutating &&
+      s.canonicalGateway === call.canonicalGateway &&
+      s.normalizedOp === call.normalizedOp &&
+      s.keyHash === call.keyHash
+    ) {
+      consumedInSpan.set(s.spanID, (consumedInSpan.get(s.spanID) ?? 0) + 1);
+    }
+  }
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    if (s.consumed || s.isMutating) continue;
+    if (!canMatchReadSlot(slots, i)) continue;
+    if (
+      s.canonicalGateway === call.canonicalGateway &&
+      s.normalizedOp === call.normalizedOp &&
+      s.keyHash === call.keyHash &&
+      s.perKeyOrdinal === (consumedInSpan.get(s.spanID) ?? 0)
+    ) {
+      return i;
+    }
+  }
+  return -1;
 }

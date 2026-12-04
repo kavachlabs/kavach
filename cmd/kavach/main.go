@@ -38,6 +38,7 @@ Usage:
   kavach init        [--dir .] [--service NAME] [--mode driver|scoped] [--force] [--json]
   kavach doctor      [--dir .] [--json]
   kavach dev         --cmd "<command>" [--out .kavach/capsules/] [--service NAME] [--pii standard|off] [--ring-path PATH] [--json]
+  kavach proxy       [--service NAME] [--pg-listen ADDR] [--pg-uds PATH] [--pg-target TARGET] [--redis-listen ADDR] [--redis-uds PATH] [--redis-target TARGET] [--http-listen ADDR] [--http-target URL] [--ring-path PATH] [--out FILE_OR_DIR] [--fault-pg-sqlstate CODE] [--fault-redis CODE] [--fault-drop] [--json]
   kavach skills      [--agent claude|cursor|codex|antigravity|all] [--dry-run] [--json]
   kavach install-mcp [--target .mcp.json|claude|cursor] [--dry-run] [--json]
   kavach list        [dir] [--json]
@@ -46,6 +47,7 @@ Usage:
   kavach diff        <fixture>... --old <host-command> --new <host-command> [--invariants FILE] [--variants N] [--regressions N] [--without kind,...] [--strict-effect-order] [--rebase-timestamps] [--repeat N] [--keep DIR] [--json]
   kavach explore     <capsule>... --bin <host-command> [--invariants FILE] [--budget N] [--seed S] [--without kind,...] [--rebase-timestamps] [--known-findings FILE] [--out DIR] [--no-shrink] [--shrink-fields] [--md FILE] [--json]
   kavach shrink      <fixture> --bin <host-command> [--invariants FILE] [-o out.kavach] [--shrink-fields] [--json]
+  kavach promote     <capsule-or-kar>... [-o OUT] [--invariants FILE] [--json]
   kavach rules       scan|check ...
   kavach findings    accept|list ...
   kavach report      <file> [--format md|pr|issue|json] [-o FILE]
@@ -123,6 +125,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdDoctor(u, args, stdout, stderr)
 	case "dev":
 		return cmdDev(u, args, stdout, stderr)
+	case "proxy":
+		return cmdProxy(u, args, stdout, stderr)
 	case "skills":
 		return cmdSkills(u, args, stdout, stderr)
 	case "install-mcp":
@@ -137,6 +141,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdExplore(u, args, stdout, stderr)
 	case "shrink":
 		return cmdShrink(u, args, stdout, stderr)
+	case "promote":
+		return cmdPromote(u, args, stdout, stderr)
 	case "rules":
 		return cmdRules(u, args, stdout, stderr)
 	case "findings":
