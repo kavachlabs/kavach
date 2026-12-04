@@ -14,7 +14,7 @@ description: >
   `kavach-setup` when they exist.
 compatibility: Requires the `kavach` CLI on PATH.
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 # Discover, Declare, and Mutation-Test Invariants (`kavach-invariants`)
