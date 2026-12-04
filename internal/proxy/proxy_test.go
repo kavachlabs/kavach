@@ -191,14 +191,14 @@ func TestPGV3LoopbackAndUDSAndFaults(t *testing.T) {
 	outPath := filepath.Join(dir, "pg.kavach")
 
 	p, err := Start(Config{
-		Service:    "pg-test",
-		PGListen:   "127.0.0.1:0",
-		PGUDS:      udsDir,
-		PGUDSPort:  5432,
-		PGTarget:   pgLn.Addr().String(),
-		RingPath:   ringPath,
-		RingSize:   MinRingCapacity,
-		OutPath:    outPath,
+		Service:   "pg-test",
+		PGListen:  "127.0.0.1:0",
+		PGUDS:     udsDir,
+		PGUDSPort: 5432,
+		PGTarget:  pgLn.Addr().String(),
+		RingPath:  ringPath,
+		RingSize:  MinRingCapacity,
+		OutPath:   outPath,
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)

@@ -528,4 +528,3 @@ func TestAntibodyReplayORMSwapGORMToSQLC(t *testing.T) {
 		t.Fatalf("bad-inv: got %s (%s), want invariant_violated", badInv, badInv.Detail)
 	}
 }
-

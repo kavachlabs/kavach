@@ -38,25 +38,25 @@ type HandlerSite struct {
 
 // DoctorReport is the output of ScanRepo, used by `kavach doctor` and `kavach init`.
 type DoctorReport struct {
-	Dir              string        `json:"dir"`
-	Service          string        `json:"service"`
-	Language         string        `json:"language"`
-	Module           string        `json:"module,omitempty"`
-	Manifests        []string      `json:"manifests,omitempty"`
-	FilesScanned     int           `json:"files_scanned"`
-	DurationMS       float64       `json:"duration_ms"`
-	RecommendedMode  string        `json:"recommended_mode"` // "driver" or "scoped"
-	Drivers          []Driver      `json:"drivers"`
-	InitSites        []CallSite    `json:"init_sites"`
+	Dir                string        `json:"dir"`
+	Service            string        `json:"service"`
+	Language           string        `json:"language"`
+	Module             string        `json:"module,omitempty"`
+	Manifests          []string      `json:"manifests,omitempty"`
+	FilesScanned       int           `json:"files_scanned"`
+	DurationMS         float64       `json:"duration_ms"`
+	RecommendedMode    string        `json:"recommended_mode"` // "driver" or "scoped"
+	Drivers            []Driver      `json:"drivers"`
+	InitSites          []CallSite    `json:"init_sites"`
 	ClockCalls         []CallSite    `json:"clock_calls"`
 	RandCalls          []CallSite    `json:"rand_calls"`
 	DetachedContexts   []CallSite    `json:"detached_contexts"`
 	ConcurrencyHazards []CallSite    `json:"concurrency_hazards"`
 	Handlers           []HandlerSite `json:"handlers"`
-	Topics           []string      `json:"topics,omitempty"`
-	Routes           []string      `json:"routes,omitempty"`
-	SuggestedSnippet string        `json:"suggested_snippet"`
-	Warnings         []string      `json:"warnings,omitempty"`
+	Topics             []string      `json:"topics,omitempty"`
+	Routes             []string      `json:"routes,omitempty"`
+	SuggestedSnippet   string        `json:"suggested_snippet"`
+	Warnings           []string      `json:"warnings,omitempty"`
 }
 
 type driverInitMatcher struct {
@@ -170,13 +170,13 @@ func ScanRepo(dir string) (*DoctorReport, error) {
 	}
 
 	rep := &DoctorReport{
-		Dir:              det.Dir,
-		Service:          det.Service,
-		Language:         det.Language,
-		Module:           det.Module,
-		Manifests:        det.Manifests,
-		Drivers:          []Driver{},
-		InitSites:        []CallSite{},
+		Dir:                det.Dir,
+		Service:            det.Service,
+		Language:           det.Language,
+		Module:             det.Module,
+		Manifests:          det.Manifests,
+		Drivers:            []Driver{},
+		InitSites:          []CallSite{},
 		ClockCalls:         []CallSite{},
 		RandCalls:          []CallSite{},
 		DetachedContexts:   []CallSite{},

@@ -254,11 +254,11 @@ func TestReadSpanBarrierCrossingNegative(t *testing.T) {
 
 	t.Run("pre-barrier-read-cannot-match-after-same-driver-barrier", func(t *testing.T) {
 		for _, tc := range []struct {
-			name     string
-			readGW   string
-			readReq  string
-			barGW    string
-			barReq   string
+			name    string
+			readGW  string
+			readReq string
+			barGW   string
+			barReq  string
 		}{
 			{
 				name:    "pg-select-vs-update",

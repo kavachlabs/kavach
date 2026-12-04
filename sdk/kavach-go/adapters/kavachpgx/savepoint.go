@@ -458,15 +458,15 @@ type capturedTable struct {
 // SeedCollector captures schema metadata (schema_hash + DDL) and minimal touched
 // row pre-images (~10-50 rows per capsule) during recording.
 type SeedCollector struct {
-	mu            sync.Mutex
-	cfg           SeedCollectorConfig
-	source        QueryExecer
-	schemaHash    string
-	schemaDDL     string
-	metas         map[string]*TableMeta
-	tables        map[string]*capturedTable
-	totalRows     int
-	introspected  bool
+	mu           sync.Mutex
+	cfg          SeedCollectorConfig
+	source       QueryExecer
+	schemaHash   string
+	schemaDDL    string
+	metas        map[string]*TableMeta
+	tables       map[string]*capturedTable
+	totalRows    int
+	introspected bool
 }
 
 // NewSeedCollector constructs a SeedCollector with bounded capsule row capture (default 50).

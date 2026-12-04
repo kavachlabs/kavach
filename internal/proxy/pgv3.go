@@ -189,11 +189,11 @@ steadyState:
 	go func() {
 		defer wg.Done()
 		var (
-			lastFields      []pgFieldDesc
-			skipUntilSync   bool
-			localInjectErr  bool
-			pendingErr      string
-			curTxStatus     = txStatus
+			lastFields     []pgFieldDesc
+			skipUntilSync  bool
+			localInjectErr bool
+			pendingErr     string
+			curTxStatus    = txStatus
 		)
 
 		nextBackend := func() (byte, []byte, []byte, error) {
