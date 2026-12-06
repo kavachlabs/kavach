@@ -108,9 +108,10 @@ Explore multi-arm coding agent runs on real open-source incidents at [benchmark.
 | `kavach report <json>` | Renders `kavach explore`, `diff --json`, or `compose explore --json` output into Markdown/PR/issue reports (`--format md\|pr\|issue\|json`) |
 | `kavach compose [init\|run\|explore]` | Black-box Docker Compose fault exploration (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export) |
 | `kavach map [--auto] [--open]` | Generates & opens a standalone interactive HTML flow canvas (`--watch DIR` serves live updates over SSE) |
+| `kavach atlas [dir]` | Extracts a read-only Visual Invariant Atlas (`AtlasBundleV2`, supports `--tarball -`, `--json`, `--html`) |
 | `kavach replay <fixture> --bin <cmd>` | Deterministically replays a `.kavach` capsule offline (supports `--invariants`, `--rebase-timestamps`, `--until`, `--probe`, `--hold`, and `clock_rot_warning` detection) |
 | `kavach diff <fixture>... --old <cmd> --new <cmd>` | Proves a fix across mutated retry, gateway fault-injection, `batch_commit_advance`, clock-shift, and regression variants (supports `--strict-effect-order` for `reordered_effects`, `--rebase-timestamps`, and `--without`) |
-| `kavach skills` / `kavach install-mcp` | 1-command Agent Skills & MCP server setup for Claude Code, Cursor, Codex, and Antigravity |
+| `kavach skills` / `kavach install-mcp` | 1-command Agent Skills & MCP server setup (`--atlas` registers `https://mcp.kavachlabs.dev/mcp`) |
 
 ## Install CLI
 
@@ -176,10 +177,26 @@ See [MAP.md](MAP.md) for the `map.json` schema, live `--watch` mode, replay/inva
 
 ## With an AI agent
 
-`kavach mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server with ten tools (`kavach_list_incidents`, `kavach_replay`, `kavach_time_travel`, `kavach_diff`, `kavach_contract_show`, `kavach_contract_check`, `kavach_map`, `kavach_explore`, `kavach_shrink`, and `kavach_rules_check`):
+### Visual Invariant Atlas & Zero-Auth Public MCP
+
+Swap `github.com/<owner>/<repo>` for `https://kavachlabs.dev/<owner>/<repo>` to inspect any public stateful repo's state map, SQL/state/transport invariants, and guided flows—or connect your coding agent directly to our hosted **Streamable HTTP MCP server** (`https://mcp.kavachlabs.dev/mcp`, exposing `atlas_list_invariants`, `atlas_trace_invariant`, and `atlas_export_contract`):
+
+[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_MCP-7855FA?style=flat-square)](https://cursor.com/en/install-mcp?name=kavach-atlas&config=eyJ1cmwiOiJodHRwczovL21jcC5rYXZhY2hsYWJzLmRldi9tY3AifQ==)
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF?style=flat-square&logo=visualstudiocode&logoColor=ffffff)](https://vscode.dev/redirect/mcp/install?name=kavach-atlas&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fmcp.kavachlabs.dev%2Fmcp%22%7D)
 
 ```bash
-kavach install-mcp          # configures .mcp.json (or --target claude | cursor)
+claude mcp add --transport http kavach-atlas https://mcp.kavachlabs.dev/mcp
+codex mcp add kavach-atlas --url https://mcp.kavachlabs.dev/mcp
+# or configure .mcp.json / cursor / vscode / antigravity via CLI:
+kavach install-mcp --atlas --target cursor
+```
+
+### Local `kavach mcp` (Private Repos & Replay)
+
+`kavach mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io) server with thirteen tools (`kavach_list_incidents`, `kavach_replay`, `kavach_time_travel`, `kavach_diff`, `kavach_contract_show`, `kavach_contract_check`, `kavach_map`, `kavach_explore`, `kavach_shrink`, `kavach_rules_check`, and `atlas_{list_invariants,trace_invariant,export_contract}`):
+
+```bash
+kavach install-mcp          # configures .mcp.json (or --target claude | cursor | vscode | antigravity)
 kavach skills               # installs all 5 Agent Skills (or: npx skills@latest add kavachlabs/kavach)
 ```
 

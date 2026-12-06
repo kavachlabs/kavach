@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.kavachlabs/kavach",
+  "title": "Kavach Visual Invariant Atlas",
+  "description": "AST-verified state maps, system invariants, causal traces, and contracts for GitHub repositories.",
+  "version": "2.0.0",
+  "websiteUrl": "https://www.thekavachlabs.com/oss",
+  "repository": {
+    "url": "https://github.com/kavachlabs/kavach",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.kavachlabs.dev/mcp"
+    }
+  ]
+}
