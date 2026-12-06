@@ -1,12 +1,10 @@
-package onboard
+package core
 
 import (
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
+	"path"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -76,41 +74,15 @@ func isTSSourceFile(name string) bool {
 	return false
 }
 
-func collectTSSourceFiles(root string) ([]string, error) {
-	var files []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if path == root {
-				return walkErr
-			}
-			return nil
-		}
-		if d.IsDir() {
-			if path != root && shouldSkipDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if isTSSourceFile(d.Name()) {
-			files = append(files, path)
-		}
-		return nil
-	})
-	sort.Strings(files)
-	return files, err
-}
-
-func scanTSRepo(
-	root string,
+func scanTSFilesFS(
+	fsys fs.FS,
+	files []string,
 	seenDrivers map[string]Driver,
 	rep *DoctorReport,
 	topicSet map[string]bool,
 	routeSet map[string]bool,
+	summaryOnly bool,
 ) error {
-	files, err := collectTSSourceFiles(root)
-	if err != nil {
-		return err
-	}
 	if len(files) == 0 {
 		return nil
 	}
@@ -118,19 +90,13 @@ func scanTSRepo(
 		rep.Language = LangTypeScript
 	}
 
-	for _, fullPath := range files {
-		raw, err := os.ReadFile(fullPath)
+	for _, rel := range files {
+		raw, err := fs.ReadFile(fsys, rel)
 		if err != nil {
 			continue
 		}
 		rep.FilesScanned++
-		rel, err := filepath.Rel(root, fullPath)
-		if err != nil {
-			rel = filepath.Base(fullPath)
-		}
-		rel = filepath.ToSlash(rel)
-
-		scanTSFile(string(raw), rel, seenDrivers, rep, topicSet, routeSet)
+		scanTSFile(string(raw), rel, seenDrivers, rep, topicSet, routeSet, summaryOnly)
 	}
 	return nil
 }
@@ -141,15 +107,20 @@ func scanTSFile(
 	rep *DoctorReport,
 	topicSet map[string]bool,
 	routeSet map[string]bool,
+	summaryOnly bool,
 ) {
 	cleaned := stripJSCommentsPreserveLines(src)
 
 	imported := map[string]bool{}
-	for _, m := range reTSImportFrom.FindAllStringSubmatch(cleaned, -1) {
-		registerTSImport(m[1], imported, seenDrivers)
+	if strings.Contains(cleaned, "from") {
+		for _, m := range reTSImportFrom.FindAllStringSubmatch(cleaned, -1) {
+			registerTSImport(m[1], imported, seenDrivers)
+		}
 	}
-	for _, m := range reTSRequire.FindAllStringSubmatch(cleaned, -1) {
-		registerTSImport(m[1], imported, seenDrivers)
+	if strings.Contains(cleaned, "require") {
+		for _, m := range reTSRequire.FindAllStringSubmatch(cleaned, -1) {
+			registerTSImport(m[1], imported, seenDrivers)
+		}
 	}
 
 	hasPG := imported["pg"] || imported["@kavachlabs/pg"]
@@ -167,7 +138,9 @@ func scanTSFile(
 	nextAppRoute, isNextApp := nextAppRoutePath(relPath)
 	nextPagesRoute, isNextPages := nextPagesAPIRoutePath(relPath)
 
-	lintTSConcurrency(cleaned, relPath, imported, rep)
+	if !summaryOnly {
+		lintTSConcurrency(cleaned, relPath, imported, rep)
+	}
 
 	lines := strings.Split(cleaned, "\n")
 	curFunc := ""
@@ -180,116 +153,128 @@ func scanTSFile(
 		}
 
 		// Track enclosing function name heuristically for clearer diagnostics.
-		if m := reTSFuncDecl.FindStringSubmatch(line); m != nil {
-			curFunc = m[1]
-		} else if m := reTSArrowDecl.FindStringSubmatch(line); m != nil {
-			curFunc = m[1]
-		} else if m := reTSMethodDec.FindStringSubmatch(line); m != nil && !isJSKeyword(m[1]) {
-			curFunc = m[1]
+		if !summaryOnly {
+			if strings.Contains(line, "function") {
+				if m := reTSFuncDecl.FindStringSubmatch(line); m != nil {
+					curFunc = m[1]
+				}
+			} else if strings.Contains(line, "=") && strings.Contains(line, "(") {
+				if m := reTSArrowDecl.FindStringSubmatch(line); m != nil {
+					curFunc = m[1]
+				}
+			} else if strings.Contains(line, "{") && strings.Contains(line, "(") {
+				if m := reTSMethodDec.FindStringSubmatch(line); m != nil && !isJSKeyword(m[1]) {
+					curFunc = m[1]
+				}
+			}
 		}
 
 		// 1. Driver init sites.
-		if (hasPG || strings.Contains(line, "pg.Pool")) && reTSNewPool.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Pool",
-				Category: "pg", Adapter: "@kavachlabs/pg",
-			})
-		}
-		if (hasPG || strings.Contains(line, "pg.Client")) && reTSNewPGClient.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Client",
-				Category: "pg", Adapter: "@kavachlabs/pg",
-			})
-		}
-		if (hasPrisma || strings.Contains(line, "PrismaClient")) && reTSNewPrisma.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "new PrismaClient",
-				Category: "prisma", Adapter: "@kavachlabs/pg",
-			})
-		}
-		if hasDrizzle && reTSDrizzleInit.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "drizzle",
-				Category: "drizzle-orm", Adapter: "@kavachlabs/pg",
-			})
-		}
-		if (hasIORedis || strings.Contains(line, "IORedis")) && reTSNewRedis.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Redis",
-				Category: "ioredis", Adapter: "@kavachlabs/ioredis",
-			})
-		}
-		if hasNodeRedis && reTSCreateRedis.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "redis.createClient",
-				Category: "redis", Adapter: "@kavachlabs/ioredis",
-			})
-		}
-		if (hasKafkaJS || strings.Contains(line, "new Kafka")) && reTSNewKafka.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Kafka",
-				Category: "kafkajs", Adapter: "@kavachlabs/kafkajs",
-			})
-		}
-		if hasKafkaJS && reTSKafkaProducer.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "kafka.producer",
-				Category: "kafkajs", Adapter: "@kavachlabs/kafkajs",
-			})
-		}
-		if hasKafkaJS && reTSKafkaConsumer.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "kafka.consumer",
-				Category: "kafkajs", Adapter: "@kavachlabs/kafkajs",
-			})
-		}
-		if hasExpress && reTSExpressInit.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "express()",
-				Category: "express", Adapter: "@kavachlabs/http",
-			})
-		}
-		if hasFastify && reTSFastifyInit.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "fastify()",
-				Category: "fastify", Adapter: "@kavachlabs/http",
-			})
-		}
-		if (hasHono || strings.Contains(line, "new Hono")) && reTSHonoInit.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Hono()",
-				Category: "hono", Adapter: "@kavachlabs/http",
-			})
-		}
-		if hasHTTP && reTSHTTPCreateSrv.MatchString(line) {
-			rep.InitSites = append(rep.InitSites, CallSite{
-				File: relPath, Line: lineNum, Func: curFunc, Symbol: "http.createServer",
-				Category: "node:http", Adapter: "@kavachlabs/http",
-			})
-		}
-
-		// 2. Routes & handler entrypoints.
-		if m := reTSRouteReg.FindStringSubmatch(line); m != nil {
-			recv := strings.ToLower(m[1])
-			if !strings.Contains(recv, "redis") && !strings.Contains(recv, "cache") && !strings.Contains(recv, "map") && !strings.Contains(recv, "headers") && !strings.Contains(recv, "params") {
-				method := strings.ToUpper(m[2])
-				if method == "ALL" || method == "ROUTE" {
-					method = "ANY"
-				}
-				routePath := m[3]
-				routeSet[method+" "+routePath] = true
-				hName := m[4]
-				if hName == "" || isJSKeyword(hName) || hName == "async" {
-					hName = method + " " + routePath
-				}
-				rep.Handlers = append(rep.Handlers, HandlerSite{
-					File: relPath, Line: lineNum, Name: hName, Kind: "http",
-					Route: routePath, Method: method,
+		if !summaryOnly && strings.Contains(line, "(") {
+			if (hasPG || strings.Contains(line, "pg.Pool")) && reTSNewPool.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Pool",
+					Category: "pg", Adapter: "@kavachlabs/pg",
+				})
+			}
+			if (hasPG || strings.Contains(line, "pg.Client")) && reTSNewPGClient.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Client",
+					Category: "pg", Adapter: "@kavachlabs/pg",
+				})
+			}
+			if (hasPrisma || strings.Contains(line, "PrismaClient")) && reTSNewPrisma.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "new PrismaClient",
+					Category: "prisma", Adapter: "@kavachlabs/pg",
+				})
+			}
+			if hasDrizzle && strings.Contains(line, "drizzle") && reTSDrizzleInit.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "drizzle",
+					Category: "drizzle-orm", Adapter: "@kavachlabs/pg",
+				})
+			}
+			if (hasIORedis || strings.Contains(line, "IORedis")) && reTSNewRedis.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Redis",
+					Category: "ioredis", Adapter: "@kavachlabs/ioredis",
+				})
+			}
+			if hasNodeRedis && strings.Contains(line, "createClient") && reTSCreateRedis.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "redis.createClient",
+					Category: "redis", Adapter: "@kavachlabs/ioredis",
+				})
+			}
+			if (hasKafkaJS || strings.Contains(line, "new Kafka")) && reTSNewKafka.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Kafka",
+					Category: "kafkajs", Adapter: "@kavachlabs/kafkajs",
+				})
+			}
+			if hasKafkaJS && strings.Contains(line, "producer") && reTSKafkaProducer.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "kafka.producer",
+					Category: "kafkajs", Adapter: "@kavachlabs/kafkajs",
+				})
+			}
+			if hasKafkaJS && strings.Contains(line, "consumer") && reTSKafkaConsumer.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "kafka.consumer",
+					Category: "kafkajs", Adapter: "@kavachlabs/kafkajs",
+				})
+			}
+			if hasExpress && strings.Contains(line, "express") && reTSExpressInit.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "express()",
+					Category: "express", Adapter: "@kavachlabs/http",
+				})
+			}
+			if hasFastify && (strings.Contains(line, "fastify") || strings.Contains(line, "Fastify")) && reTSFastifyInit.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "fastify()",
+					Category: "fastify", Adapter: "@kavachlabs/http",
+				})
+			}
+			if (hasHono || strings.Contains(line, "new Hono")) && reTSHonoInit.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Hono()",
+					Category: "hono", Adapter: "@kavachlabs/http",
+				})
+			}
+			if hasHTTP && (strings.Contains(line, "createServer") || strings.Contains(line, "wrapHandler")) && reTSHTTPCreateSrv.MatchString(line) {
+				rep.InitSites = append(rep.InitSites, CallSite{
+					File: relPath, Line: lineNum, Func: curFunc, Symbol: "http.createServer",
+					Category: "node:http", Adapter: "@kavachlabs/http",
 				})
 			}
 		}
 
-		if isNextApp {
+		// 2. Routes & handler entrypoints.
+		if strings.Contains(line, ".") && strings.Contains(line, "/") {
+			if m := reTSRouteReg.FindStringSubmatch(line); m != nil {
+				recv := strings.ToLower(m[1])
+				if !strings.Contains(recv, "redis") && !strings.Contains(recv, "cache") && !strings.Contains(recv, "map") && !strings.Contains(recv, "headers") && !strings.Contains(recv, "params") {
+					method := strings.ToUpper(m[2])
+					if method == "ALL" || method == "ROUTE" {
+						method = "ANY"
+					}
+					routePath := m[3]
+					routeSet[method+" "+routePath] = true
+					hName := m[4]
+					if hName == "" || isJSKeyword(hName) || hName == "async" {
+						hName = method + " " + routePath
+					}
+					rep.Handlers = append(rep.Handlers, HandlerSite{
+						File: relPath, Line: lineNum, Name: hName, Kind: "http",
+						Route: routePath, Method: method,
+					})
+				}
+			}
+		}
+
+		if isNextApp && strings.Contains(line, "export") {
 			if m := reTSNextAppHandler.FindStringSubmatch(line); m != nil {
 				method := m[1]
 				routeSet[method+" "+nextAppRoute] = true
@@ -307,7 +292,7 @@ func scanTSFile(
 			}
 		}
 
-		if isNextPages {
+		if isNextPages && strings.Contains(line, "export") {
 			if m := reTSNextPagesExport.FindStringSubmatch(line); m != nil {
 				name := m[1]
 				if name == "" {
@@ -321,7 +306,7 @@ func scanTSFile(
 			}
 		}
 
-		if reTSKafkaRun.MatchString(line) {
+		if (strings.Contains(line, "eachMessage") || strings.Contains(line, "eachBatch")) && reTSKafkaRun.MatchString(line) {
 			name := "eachMessage"
 			if strings.Contains(line, "eachBatch") {
 				name = "eachBatch"
@@ -331,39 +316,49 @@ func scanTSFile(
 			})
 		}
 
-		// Extract Kafka topic literals & env defaults.
-		for _, m := range reTSKafkaTopicProp.FindAllStringSubmatch(line, -1) {
-			if looksLikeTopicName(m[1]) {
-				topicSet[m[1]] = true
-			}
+		if summaryOnly {
+			continue
 		}
-		for _, m := range reTSKafkaTopicsArr.FindAllStringSubmatch(line, -1) {
-			for _, sm := range reTSStringLiteral.FindAllStringSubmatch(m[1], -1) {
-				if looksLikeTopicName(sm[1]) {
-					topicSet[sm[1]] = true
+
+		// Extract Kafka topic literals & env defaults.
+		if strings.Contains(line, "topic") {
+			for _, m := range reTSKafkaTopicProp.FindAllStringSubmatch(line, -1) {
+				if looksLikeTopicName(m[1]) {
+					topicSet[m[1]] = true
 				}
 			}
 		}
-		for _, m := range reTSEnvTopicDef.FindAllStringSubmatch(line, -1) {
-			if looksLikeTopicName(m[1]) {
-				topicSet[m[1]] = true
+		if strings.Contains(line, "topics") {
+			for _, m := range reTSKafkaTopicsArr.FindAllStringSubmatch(line, -1) {
+				for _, sm := range reTSStringLiteral.FindAllStringSubmatch(m[1], -1) {
+					if looksLikeTopicName(sm[1]) {
+						topicSet[sm[1]] = true
+					}
+				}
+			}
+		}
+		if strings.Contains(line, "TOPIC") {
+			for _, m := range reTSEnvTopicDef.FindAllStringSubmatch(line, -1) {
+				if looksLikeTopicName(m[1]) {
+					topicSet[m[1]] = true
+				}
 			}
 		}
 
 		// 3. Bare clock calls.
-		if reTSDateNow.MatchString(line) {
+		if strings.Contains(line, "Date.now") && reTSDateNow.MatchString(line) {
 			rep.ClockCalls = append(rep.ClockCalls, CallSite{
 				File: relPath, Line: lineNum, Func: curFunc, Symbol: "Date.now()",
 				Category: "clock", Detail: "Replace with kv.now().getTime() for deterministic replay",
 			})
 		}
-		if reTSNewDateEmpty.MatchString(line) {
+		if strings.Contains(line, "Date") && reTSNewDateEmpty.MatchString(line) {
 			rep.ClockCalls = append(rep.ClockCalls, CallSite{
 				File: relPath, Line: lineNum, Func: curFunc, Symbol: "new Date()",
 				Category: "clock", Detail: "Replace with kv.now() for deterministic replay",
 			})
 		}
-		if reTSPerfNow.MatchString(line) {
+		if strings.Contains(line, "performance.now") && reTSPerfNow.MatchString(line) {
 			rep.ClockCalls = append(rep.ClockCalls, CallSite{
 				File: relPath, Line: lineNum, Func: curFunc, Symbol: "performance.now()",
 				Category: "clock", Detail: "Replace with kv.now() for deterministic replay",
@@ -371,19 +366,19 @@ func scanTSFile(
 		}
 
 		// 4. Bare rand / UUID calls.
-		if reTSMathRandom.MatchString(line) {
+		if strings.Contains(line, "Math.random") && reTSMathRandom.MatchString(line) {
 			rep.RandCalls = append(rep.RandCalls, CallSite{
 				File: relPath, Line: lineNum, Func: curFunc, Symbol: "Math.random()",
 				Category: "rand", Detail: "Replace with kv.rand() for deterministic replay",
 			})
 		}
-		if reTSRandomUUID.MatchString(line) {
+		if strings.Contains(line, "randomUUID") && reTSRandomUUID.MatchString(line) {
 			rep.RandCalls = append(rep.RandCalls, CallSite{
 				File: relPath, Line: lineNum, Func: curFunc, Symbol: "crypto.randomUUID()",
 				Category: "uuid", Detail: "Generate via kv.rand() for deterministic replay",
 			})
 		}
-		if (hasCrypto || strings.Contains(line, "crypto.randomBytes")) && reTSRandomBytes.MatchString(line) {
+		if (hasCrypto || strings.Contains(line, "crypto.randomBytes")) && strings.Contains(line, "randomBytes") && reTSRandomBytes.MatchString(line) {
 			rep.RandCalls = append(rep.RandCalls, CallSite{
 				File: relPath, Line: lineNum, Func: curFunc, Symbol: "crypto.randomBytes()",
 				Category: "rand", Detail: "Replace with kv.rand() for deterministic replay",
@@ -434,15 +429,15 @@ func hasPrefixKey(m map[string]bool, prefix string) bool {
 }
 
 func nextAppRoutePath(relPath string) (string, bool) {
-	p := filepath.ToSlash(relPath)
-	base := filepath.Base(p)
+	p := strings.TrimPrefix(path.Clean(strings.ReplaceAll(relPath, "\\", "/")), "./")
+	base := path.Base(p)
 	if !strings.HasPrefix(base, "route.") {
 		return "", false
 	}
 	for _, marker := range []string{"src/app/", "app/"} {
 		if idx := strings.Index(p, marker); idx >= 0 {
 			sub := strings.TrimPrefix(p[idx+len(marker):], "/")
-			dir := filepath.Dir(sub)
+			dir := path.Dir(sub)
 			if dir == "." || dir == "" {
 				return "/", true
 			}
@@ -465,11 +460,11 @@ func nextAppRoutePath(relPath string) (string, bool) {
 }
 
 func nextPagesAPIRoutePath(relPath string) (string, bool) {
-	p := filepath.ToSlash(relPath)
+	p := strings.TrimPrefix(path.Clean(strings.ReplaceAll(relPath, "\\", "/")), "./")
 	for _, marker := range []string{"src/pages/api/", "pages/api/"} {
 		if idx := strings.Index(p, marker); idx >= 0 {
 			sub := p[idx+len(marker):]
-			ext := filepath.Ext(sub)
+			ext := path.Ext(sub)
 			sub = strings.TrimSuffix(sub, ext)
 			sub = strings.TrimSuffix(sub, "/index")
 			if sub == "" || sub == "index" {
@@ -550,9 +545,15 @@ func isJSKeyword(s string) bool {
 }
 
 func buildTypeScriptSnippet(rep *DoctorReport) string {
+	supportedTS := map[string]bool{
+		"@kavachlabs/http":    true,
+		"@kavachlabs/pg":      true,
+		"@kavachlabs/ioredis": true,
+		"@kavachlabs/kafkajs": true,
+	}
 	adapters := map[string]bool{}
 	for _, d := range rep.Drivers {
-		if d.Language == LangTypeScript && d.Adapter != "" {
+		if d.Language == LangTypeScript && supportedTS[d.Adapter] {
 			adapters[d.Adapter] = true
 		}
 	}

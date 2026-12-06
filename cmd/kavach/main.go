@@ -54,6 +54,7 @@ Usage:
   kavach compose     init|run|explore ...
   kavach contract    init|show|approve|check ...
   kavach map         [map.json] [fixture.kavach]... [--auto] [--open] [--dir DIR] [--bin H] [--new H] [--diff D.json]... [--overlay O.json]... [--source [GROUP=]DIR]... [--patch P.diff]... [--watch DIR]... [--listen ADDR] [--interval D] [-o out.html] [--json] [--max-data N]
+  kavach atlas       [dir] [--tarball -|FILE] [--subpath REL] [--repo owner/repo] [--sha COMMIT] [--json] [--html FILE]
   kavach mcp
   kavach version
 
@@ -157,6 +158,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdContract(u, args, os.Stdin, stdout, stderr)
 	case "map":
 		return cmdMap(u, args, stdout, stderr)
+	case "atlas":
+		return cmdAtlas(u, args, os.Stdin, stdout, stderr)
 	case "mcp":
 		return cmdMCP(args, os.Stdin, stdout, stderr)
 	case "version", "--version", "-version", "-v":

@@ -70,7 +70,7 @@ func TestMCPProtocol(t *testing.T) {
 			mapTool = tm
 		}
 	}
-	if strings.Join(names, ",") != "kavach_list_incidents,kavach_replay,kavach_time_travel,kavach_diff,kavach_contract_show,kavach_contract_check,kavach_map,kavach_explore,kavach_shrink,kavach_rules_check" {
+	if strings.Join(names, ",") != "kavach_list_incidents,kavach_replay,kavach_time_travel,kavach_diff,kavach_contract_show,kavach_contract_check,kavach_map,kavach_explore,kavach_shrink,kavach_rules_check,atlas_list_invariants,atlas_trace_invariant,atlas_export_contract" {
 		t.Fatalf("tools: %v", names)
 	}
 	props := mapTool["inputSchema"].(map[string]any)["properties"].(map[string]any)
@@ -312,5 +312,72 @@ func TestMCPMap(t *testing.T) {
 		if !errFlag || !strings.Contains(errText, want) {
 			t.Fatalf("call %d: isError=%v %q, want %q", i+1, errFlag, errText, want)
 		}
+	}
+}
+
+func TestMCPAtlasTools(t *testing.T) {
+	dir := makeSampleGoRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "schema.sql"), []byte("CREATE TABLE accounts (id TEXT PRIMARY KEY, balance_cents BIGINT CHECK (balance_cents >= 0));\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mustJSON := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	resps := mcpSession(t,
+		call(1, "atlas_list_invariants", mustJSON(map[string]any{"repo": dir})),
+		call(2, "atlas_export_contract", mustJSON(map[string]any{"repo": dir})),
+		call(3, "atlas_trace_invariant", mustJSON(map[string]any{"repo": dir, "invariant_id": "nonexistent_inv"})),
+		call(4, "atlas_list_invariants", mustJSON(map[string]any{"repo": filepath.Join(dir, "does-not-exist")})),
+	)
+
+	listSC, listText, listErr := toolOutput(t, resps[0])
+	if listErr {
+		t.Fatalf("atlas_list_invariants failed: %s", listText)
+	}
+	if listSC["stateful_supported"] != true {
+		t.Fatalf("expected stateful_supported=true, got %v", listSC)
+	}
+	invs, _ := listSC["invariants"].([]any)
+	if len(invs) == 0 {
+		t.Fatalf("expected extracted invariants, got %s", listText)
+	}
+	firstInvID := invs[0].(map[string]any)["id"].(string)
+
+	traceResps := mcpSession(t,
+		call(10, "atlas_trace_invariant", mustJSON(map[string]any{"repo": dir, "invariant_id": firstInvID})),
+		call(11, "atlas_export_contract", mustJSON(map[string]any{"repo": dir, "invariant_ids": []string{firstInvID}})),
+	)
+	traceSC, traceText, traceErr := toolOutput(t, traceResps[0])
+	if traceErr {
+		t.Fatalf("atlas_trace_invariant failed: %s", traceText)
+	}
+	if nodes, _ := traceSC["nodes"].([]any); len(nodes) == 0 {
+		t.Fatalf("expected non-empty trace nodes: %s", traceText)
+	}
+
+	expSubsetSC, expSubsetText, expSubsetErr := toolOutput(t, traceResps[1])
+	if expSubsetErr {
+		t.Fatalf("atlas_export_contract subset failed: %s", expSubsetText)
+	}
+	if expSubsetSC["invariants_count"] != 1.0 || !strings.Contains(expSubsetSC["invariants_yaml"].(string), "invariants:") {
+		t.Fatalf("unexpected subset export: %s", expSubsetText)
+	}
+
+	expSC, expText, expErr := toolOutput(t, resps[1])
+	if expErr || !strings.Contains(expSC["invariants_yaml"].(string), "invariants:") || expSC["suggested_snippet"] == "" {
+		t.Fatalf("atlas_export_contract failed: err=%v %s", expErr, expText)
+	}
+
+	if _, errText, isErr := toolOutput(t, resps[2]); !isErr || !strings.Contains(errText, "not found") {
+		t.Fatalf("expected unknown invariant error, got err=%v %s", isErr, errText)
+	}
+	if _, errText, isErr := toolOutput(t, resps[3]); !isErr || errText == "" {
+		t.Fatalf("expected missing repo error, got err=%v %s", isErr, errText)
 	}
 }

@@ -9,9 +9,16 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kavachlabs/kavach/internal/kmap/core"
 	"github.com/kavachlabs/kavach/journal"
 	"github.com/kavachlabs/kavach/replay"
 )
+
+// StaticInput configures BuildStatic for building a replay-free Model.
+type StaticInput = core.StaticInput
+
+// BuildStatic constructs a static Model without invoking replay.
+var BuildStatic = core.BuildStatic
 
 // Input configures building a Model.
 type Input struct {
@@ -34,108 +41,31 @@ type Input struct {
 
 // Model is the unified data/call/invariant/overlay JSON structure embedded in
 // the generated HTML or printed by `kavach map --json`.
-type Model struct {
-	Version   int                   `json:"kavach_map_model"`
-	Generator string                `json:"generator"`
-	Title     string                `json:"title"`
-	Summary   string                `json:"summary,omitempty"`
-	Groups    []Group               `json:"groups"`
-	Nodes     []Node                `json:"nodes"`
-	Edges     []Edge                `json:"edges"`
-	Flows     []Flow                `json:"flows,omitempty"`
-	Fixtures  []Fixture             `json:"fixtures,omitempty"`
-	Overlays  []Overlay             `json:"overlays,omitempty"`
-	Stats     map[string]*NodeStats `json:"stats"`
-	Warnings  []string              `json:"warnings,omitempty"`
-
-	Money     *Money                       `json:"money,omitempty"`
-	StepNames map[string]map[string]string `json:"step_names,omitempty"`
-	// Evidence is source excerpts and patch hunks per node id.
-	Evidence map[string]*NodeEvidence `json:"evidence,omitempty"`
-	Hunks    []Hunk                   `json:"hunks,omitempty"`
-}
+type Model = core.Model
 
 // Fixture is one recorded .kavach incident or baseline journal plus its runs and diff.
-type Fixture struct {
-	ID       string       `json:"id"`
-	Label    string       `json:"label"`
-	Path     string       `json:"path"`
-	Service  string       `json:"service,omitempty"`
-	Origin   string       `json:"origin"` // "arg" | "overlay"
-	Recorded *Failure     `json:"recorded,omitempty"`
-	Runs     []Run        `json:"runs"`
-	Diff     *DiffSummary `json:"diff,omitempty"`
-}
+type Fixture = core.Fixture
 
 // Failure summarizes the failure marker recorded in a fixture.
-type Failure struct {
-	Seq     uint64 `json:"seq"`
-	Kind    string `json:"kind"`
-	Message string `json:"message"`
-}
+type Failure = core.Failure
 
 // Run is one execution trace (recorded or replayed) over a fixture.
-type Run struct {
-	ID         string             `json:"id"`
-	Mode       string             `json:"mode"`            // "recorded" | "replay"
-	Build      string             `json:"build,omitempty"` // "" | "old" | "new"
-	Bin        string             `json:"bin,omitempty"`
-	Verdict    string             `json:"verdict"`
-	Status     string             `json:"status"`
-	Detail     string             `json:"detail,omitempty"`
-	Seq        *uint64            `json:"seq,omitempty"`
-	Invariants []string           `json:"invariants,omitempty"`
-	Declared   []string           `json:"declared,omitempty"`
-	Steps      []Step             `json:"steps"`
-	Divergence *replay.Divergence `json:"divergence,omitempty"`
-	Error      string             `json:"error,omitempty"`
-}
+type Run = core.Run
 
 // Step is one input step in a run.
-type Step struct {
-	Seq            uint64            `json:"seq"`
-	Source         string            `json:"source"`
-	Position       string            `json:"position"`
-	Input          string            `json:"input"`
-	InputTruncated bool              `json:"input_truncated,omitempty"`
-	Omitted        bool              `json:"omitted,omitempty"`
-	Outputs        []Out             `json:"outputs,omitempty"`
-	Reads          map[string]int    `json:"reads,omitempty"`
-	Outcome        string            `json:"outcome"`
-	Message        string            `json:"message,omitempty"`
-	Hits           []Hit             `json:"hits,omitempty"`
-	Invariants     map[string]string `json:"invariants,omitempty"`
-	Detected       []string          `json:"detected,omitempty"`
-}
+type Step = core.Step
 
 // Out is one emitted output in a step.
-type Out struct {
-	Sink      string `json:"sink"`
-	Data      string `json:"data"`
-	Truncated bool   `json:"truncated,omitempty"`
-}
+type Out = core.Out
 
 // Hit links a step (or specific output) to a map node.
-type Hit struct {
-	Node   string `json:"node"`
-	Role   string `json:"role"`   // "input" | "output" | "failure"
-	Output int    `json:"output"` // >=0 for output, -1 otherwise
-}
+type Hit = core.Hit
 
 // NodeStats aggregates hits and invariant violations per node.
-type NodeStats struct {
-	Hits        []StatRef `json:"hits,omitempty"`
-	Violations  []StatRef `json:"violations,omitempty"`
-	VariantsOld int       `json:"variants_old,omitempty"`
-	VariantsNew int       `json:"variants_new,omitempty"`
-}
+type NodeStats = core.NodeStats
 
 // StatRef identifies a step inside a fixture run.
-type StatRef struct {
-	Fixture string `json:"fixture"`
-	Run     string `json:"run"`
-	Seq     uint64 `json:"seq"`
-}
+type StatRef = core.StatRef
 
 type rawOut struct {
 	Sink string
@@ -512,49 +442,6 @@ func Build(in Input) (*Model, error) {
 	return m, nil
 }
 
-func cloneSpec(s *Spec) *Spec {
-	cp := *s
-	cp.Groups = append([]Group(nil), s.Groups...)
-	cp.Nodes = make([]Node, len(s.Nodes))
-	for i, n := range s.Nodes {
-		n.Code = append([]string(nil), n.Code...)
-		n.Links = append([]CodeLink(nil), n.Links...)
-		n.Match = append([]Rule(nil), n.Match...)
-		for j := range n.Match {
-			if len(n.Match[j].JSON) > 0 {
-				jm := make(map[string]any, len(n.Match[j].JSON))
-				for k, v := range n.Match[j].JSON {
-					jm[k] = v
-				}
-				n.Match[j].JSON = jm
-			}
-		}
-		cp.Nodes[i] = n
-	}
-	cp.Edges = append([]Edge(nil), s.Edges...)
-	if s.Money != nil {
-		mo := *s.Money
-		mo.Fields = append([]string(nil), s.Money.Fields...)
-		cp.Money = &mo
-	}
-	if s.StepNames != nil {
-		cp.StepNames = make(map[string]map[string]string, len(s.StepNames))
-		for k, v := range s.StepNames {
-			inner := make(map[string]string, len(v))
-			for sk, sv := range v {
-				inner[sk] = sv
-			}
-			cp.StepNames[k] = inner
-		}
-	}
-	cp.Flows = make([]Flow, len(s.Flows))
-	for i, f := range s.Flows {
-		f.Steps = append([]FlowStep(nil), f.Steps...)
-		cp.Flows[i] = f
-	}
-	return &cp
-}
-
 func relPath(absBase, target string) string {
 	abs, err := filepath.Abs(target)
 	if err == nil {
@@ -781,6 +668,10 @@ func buildReplayRun(id, build, bin string, recSteps []rawStep, res *replay.Resul
 		}
 	}
 
+	var divAny any
+	if div != nil {
+		divAny = div
+	}
 	declared := append([]string(nil), res.Invariants...)
 	r := Run{
 		ID:         id,
@@ -793,7 +684,7 @@ func buildReplayRun(id, build, bin string, recSteps []rawStep, res *replay.Resul
 		Seq:        res.Seq,
 		Declared:   declared,
 		Steps:      steps,
-		Divergence: div,
+		Divergence: divAny,
 	}
 	return rawRunData{
 		run:          r,
@@ -887,15 +778,15 @@ func evalNodeRules(nodes []Node, fixtures []*fixtureData) {
 					n := &nodes[ni]
 					for mi := range n.Match {
 						r := &n.Match[mi]
-						if r.matchInput(st.Source, st.Position, rawIn) {
+						if r.MatchInput(st.Source, st.Position, rawIn) {
 							addHit(n.ID, "input", -1)
 						}
 						for oi, ro := range rawOuts {
-							if r.matchOutput(ro.Sink, ro.Data) {
+							if r.MatchOutput(ro.Sink, ro.Data) {
 								addHit(n.ID, "output", oi)
 							}
 						}
-						if isFailureOutcome(st.Outcome) && r.matchFailure(st.Outcome, st.Message) {
+						if isFailureOutcome(st.Outcome) && r.MatchFailure(st.Outcome, st.Message) {
 							addHit(n.ID, "failure", -1)
 						}
 					}
@@ -1067,7 +958,7 @@ func synthesizeUnmapped(m *Model, noSpec bool, fixtures []*fixtureData) {
 					Position: sp.position,
 					JSON:     map[string]any{kv.field: kv.val},
 				}
-				_ = r.prepare()
+				_ = r.Prepare()
 				synth = append(synth, Node{
 					ID:    id,
 					Group: groupFor("inputs"),
@@ -1081,7 +972,7 @@ func synthesizeUnmapped(m *Model, noSpec bool, fixtures []*fixtureData) {
 			if splits[splitInfo{"", ""}] {
 				id := uniqueNodeID("in:" + posLabel)
 				r := Rule{On: "input", Source: sp.source, Position: sp.position}
-				_ = r.prepare()
+				_ = r.Prepare()
 				synth = append(synth, Node{
 					ID:    id,
 					Group: groupFor("inputs"),
@@ -1095,9 +986,9 @@ func synthesizeUnmapped(m *Model, noSpec bool, fixtures []*fixtureData) {
 		} else {
 			id := uniqueNodeID("in:" + posLabel)
 			r := Rule{On: "input", Source: sp.source, Position: sp.position}
-			_ = r.prepare()
+			_ = r.Prepare()
 			title := posLabel
-			if len(nonEmpty) == 1 && sp.position != "" && !isDigits(sp.position) {
+			if len(nonEmpty) == 1 && sp.position != "" && !core.IsDigits(sp.position) {
 				title = posLabel + " · " + nonEmpty[0].val
 			}
 			synth = append(synth, Node{
@@ -1116,7 +1007,7 @@ func synthesizeUnmapped(m *Model, noSpec bool, fixtures []*fixtureData) {
 	for _, sink := range sinkOrder {
 		id := uniqueNodeID("out:" + sink)
 		r := Rule{On: "output", Sink: sink}
-		_ = r.prepare()
+		_ = r.Prepare()
 		synth = append(synth, Node{
 			ID:    id,
 			Group: groupFor("outputs"),
@@ -1146,7 +1037,7 @@ func synthesizeUnmapped(m *Model, noSpec bool, fixtures []*fixtureData) {
 	for _, kind := range failOrder {
 		id := uniqueNodeID("fail:" + kind)
 		r := Rule{On: "failure", Kind: kind}
-		_ = r.prepare()
+		_ = r.Prepare()
 		synth = append(synth, Node{
 			ID:    id,
 			Group: groupFor("failures"),
@@ -1198,7 +1089,7 @@ func synthesizeUnmapped(m *Model, noSpec bool, fixtures []*fixtureData) {
 }
 
 func extractOpOrType(data []byte) (field, val string) {
-	obj, ok := parseJSONObject(data)
+	obj, ok := core.ParseJSONObject(data)
 	if !ok {
 		return "", ""
 	}
@@ -1434,15 +1325,15 @@ func nodeMatchesStep(n *Node, st *Step, rawIn []byte, rawOuts []rawOut) bool {
 	}
 	for mi := range n.Match {
 		r := &n.Match[mi]
-		if r.matchInput(st.Source, st.Position, rawIn) {
+		if r.MatchInput(st.Source, st.Position, rawIn) {
 			return true
 		}
 		for _, ro := range rawOuts {
-			if r.matchOutput(ro.Sink, ro.Data) {
+			if r.MatchOutput(ro.Sink, ro.Data) {
 				return true
 			}
 		}
-		if isFailureOutcome(st.Outcome) && r.matchFailure(st.Outcome, st.Message) {
+		if isFailureOutcome(st.Outcome) && r.MatchFailure(st.Outcome, st.Message) {
 			return true
 		}
 	}
@@ -1533,7 +1424,7 @@ func resolveSinkNodes(nodes []Node, sink, text string) []string {
 			r := &n.Match[i]
 			if r.On == "output" && r.Sink == sink {
 				hasSink = true
-				if text != "" && r.matchOutput(sink, textBytes) {
+				if text != "" && r.MatchOutput(sink, textBytes) {
 					hasData = true
 				}
 			}

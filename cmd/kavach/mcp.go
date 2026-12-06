@@ -13,7 +13,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/kavachlabs/kavach/contract"
+	"github.com/kavachlabs/kavach/internal/atlas"
 	"github.com/kavachlabs/kavach/internal/kmap"
+	kmapcore "github.com/kavachlabs/kavach/internal/kmap/core"
 	"github.com/kavachlabs/kavach/replay"
 	kavach "github.com/kavachlabs/kavach/sdk/go"
 )
@@ -30,7 +32,8 @@ const mcpInstructions = `Kavach reproduces production bugs that won't reproduce 
 Workflow: kavach_list_incidents to find fixtures; kavach_replay with the current build to reproduce (expect still_failing@N) before changing code; kavach_time_travel to replay up to a step N and send probe inputs to inspect live state before or at the failure; fix the handler, never the fixture; build old and new; kavach_diff to verify. A fix counts only when kavach_diff's verdict is "fixed". Report verdicts exactly as returned.
 Building a feature against a contract (a contract/ directory from kavach contract init): kavach_contract_show shows it; a person approves it, never you; kavach_contract_check checks a build. Only "pass" passes. regression@N: a step outside the feature changed. changed steps: read each against the spec. Stop and report after the same outcome three rounds in a row (streak 3). Never edit the contract to make a check pass.
 Proactive exploration & invariant verification: kavach_explore probes a single build across faults, clocks, reorderings, and boundary mutations (saving shrunk findings and integrating known-findings.yaml); kavach_shrink minimizes any failing fixture with ddmin; kavach_rules_check validates .kavach/invariants.yaml rules for vacuity and mutation sensitivity.
-Visualizing data/call/invariant maps: kavach_map builds an interactive map (and optional self-contained HTML via out) from a map.json spec, *.kavach fixtures, optional replay builds, diff reports, or stage overlays.`
+Visualizing data/call/invariant maps: kavach_map builds an interactive map (and optional self-contained HTML via out) from a map.json spec, *.kavach fixtures, optional replay builds, diff reports, or stage overlays.
+Extracting visual invariants without executing code: atlas_list_invariants lists AST/schema/state/transport/clock invariants and drivers; atlas_trace_invariant returns the causal subgraph, guided flow, and source excerpts for one invariant; atlas_export_contract exports executable .kavach/invariants.yaml and driver-wrap snippets.`
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -363,6 +366,42 @@ var mcpTools = []map[string]any{
 		}, "fixtures"),
 		"annotations": map[string]any{"readOnlyHint": true},
 	},
+	{
+		"name":        "atlas_list_invariants",
+		"title":       "List AST & schema invariants",
+		"description": "List all AST-, schema-, state-, transport-, and clock-extracted system invariants and detected drivers for a local repository without executing code.",
+		"inputSchema": obj(map[string]any{
+			"repo":    str("local repository directory path; defaults to the server's working directory"),
+			"service": str("optional monorepo subservice path (e.g., events-processor)"),
+		}),
+		"annotations": map[string]any{"readOnlyHint": true},
+	},
+	{
+		"name":        "atlas_trace_invariant",
+		"title":       "Trace causal subgraph for an invariant",
+		"description": "Trace the exact causal subgraph (Entry -> Handler -> State/Gateway -> Sink -> Invariant), guided flow steps, and bounded inline Model.Evidence source excerpts for a single invariant.",
+		"inputSchema": obj(map[string]any{
+			"repo":         str("local repository directory path; defaults to the server's working directory"),
+			"invariant_id": str("invariant node ID or invariant name from atlas_list_invariants"),
+			"service":      str("optional monorepo subservice path"),
+		}, "invariant_id"),
+		"annotations": map[string]any{"readOnlyHint": true},
+	},
+	{
+		"name":        "atlas_export_contract",
+		"title":       "Export starter .kavach/invariants.yaml contract",
+		"description": "Export executable .kavach/invariants.yaml and the detected driver-wrap snippet for a local repository so an agent can wire and run kavach explore immediately.",
+		"inputSchema": obj(map[string]any{
+			"repo": str("local repository directory path; defaults to the server's working directory"),
+			"invariant_ids": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "optional subset of invariant IDs or names to include",
+			},
+			"service": str("optional monorepo subservice path"),
+		}),
+		"annotations": map[string]any{"readOnlyHint": true},
+	},
 }
 
 var mcpHandlers = map[string]func(json.RawMessage) (map[string]any, error){
@@ -376,6 +415,9 @@ var mcpHandlers = map[string]func(json.RawMessage) (map[string]any, error){
 	"kavach_explore":        mcpExplore,
 	"kavach_shrink":         mcpShrink,
 	"kavach_rules_check":    mcpRulesCheck,
+	"atlas_list_invariants": mcpAtlasListInvariants,
+	"atlas_trace_invariant": mcpAtlasTraceInvariant,
+	"atlas_export_contract": mcpAtlasExportContract,
 }
 
 func decodeArgs(raw json.RawMessage, v any) error {
@@ -1014,4 +1056,115 @@ func mcpRulesCheck(raw json.RawMessage) (map[string]any, error) {
 		out["lint_warnings"] = rep.LintWarnings
 	}
 	return out, nil
+}
+
+func analyzeLocalAtlas(repo, service string) (*atlas.BundleV2, *kmapcore.Model, error) {
+	if repo == "" {
+		repo = "."
+	}
+	bundle, err := atlas.AnalyzeDir(repo, atlas.AnalyzeOptions{
+		Subpath: service,
+		Version: version,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	model, _ := bundle.MapModel.(*kmapcore.Model)
+	if model == nil {
+		return nil, nil, errors.New("atlas map_model is empty")
+	}
+	return bundle, model, nil
+}
+
+func mcpAtlasListInvariants(raw json.RawMessage) (map[string]any, error) {
+	var a struct {
+		Repo    string `json:"repo"`
+		Service string `json:"service"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return nil, err
+	}
+	bundle, model, err := analyzeLocalAtlas(a.Repo, a.Service)
+	if err != nil {
+		return nil, err
+	}
+	repoLabel := bundle.Repo.Name
+	if bundle.Repo.Owner != "" {
+		repoLabel = bundle.Repo.Owner + "/" + bundle.Repo.Name
+	}
+	return map[string]any{
+		"repo":               repoLabel,
+		"selected_subpath":   bundle.SelectedSubpath,
+		"services":           bundle.Services,
+		"stateful_supported": bundle.StatefulSupported,
+		"proof_tier":         bundle.ProofTier,
+		"drivers":            bundle.Summary.Drivers,
+		"invariants":         atlas.ListInvariants(model),
+	}, nil
+}
+
+func mcpAtlasTraceInvariant(raw json.RawMessage) (map[string]any, error) {
+	var a struct {
+		Repo        string `json:"repo"`
+		InvariantID string `json:"invariant_id"`
+		Service     string `json:"service"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return nil, err
+	}
+	if a.InvariantID == "" {
+		return nil, errors.New("invariant_id is required")
+	}
+	bundle, model, err := analyzeLocalAtlas(a.Repo, a.Service)
+	if err != nil {
+		return nil, err
+	}
+	trace, err := atlas.TraceInvariantSubgraph(model, a.InvariantID)
+	if err != nil {
+		return nil, err
+	}
+	repoLabel := bundle.Repo.Name
+	if bundle.Repo.Owner != "" {
+		repoLabel = bundle.Repo.Owner + "/" + bundle.Repo.Name
+	}
+	return map[string]any{
+		"repo":             repoLabel,
+		"selected_subpath": bundle.SelectedSubpath,
+		"invariant":        trace.Invariant,
+		"nodes":            trace.Nodes,
+		"edges":            trace.Edges,
+		"flows":            trace.Flows,
+		"evidence":         trace.Evidence,
+	}, nil
+}
+
+func mcpAtlasExportContract(raw json.RawMessage) (map[string]any, error) {
+	var a struct {
+		Repo         string   `json:"repo"`
+		InvariantIDs []string `json:"invariant_ids"`
+		Service      string   `json:"service"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return nil, err
+	}
+	bundle, _, err := analyzeLocalAtlas(a.Repo, a.Service)
+	if err != nil {
+		return nil, err
+	}
+	yamlText, count, err := atlas.ExportContract(bundle, a.InvariantIDs)
+	if err != nil {
+		return nil, err
+	}
+	repoLabel := bundle.Repo.Name
+	if bundle.Repo.Owner != "" {
+		repoLabel = bundle.Repo.Owner + "/" + bundle.Repo.Name
+	}
+	return map[string]any{
+		"repo":               repoLabel,
+		"selected_subpath":   bundle.SelectedSubpath,
+		"invariants_count":   count,
+		"invariants_yaml":    yamlText,
+		"suggested_snippet":  bundle.SuggestedSnippet,
+		"agent_setup_prompt": bundle.AgentSetupPrompt,
+	}, nil
 }
