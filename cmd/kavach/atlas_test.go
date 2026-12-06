@@ -112,3 +112,57 @@ func TestCmdMapAutoExtractsVisualInvariants(t *testing.T) {
 		t.Fatalf("expected kavach map --auto to attach inline Model.Evidence")
 	}
 }
+
+func TestCmdInstallMCPAtlasTargets(t *testing.T) {
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	t.Setenv("HOME", tmp)
+
+	cases := []struct {
+		target   string
+		path     string
+		rootKey  string
+		urlField string
+	}{
+		{target: ".mcp.json", path: filepath.Join(tmp, ".mcp.json"), rootKey: "mcpServers", urlField: "url"},
+		{target: "cursor", path: filepath.Join(tmp, ".cursor", "mcp.json"), rootKey: "mcpServers", urlField: "url"},
+		{target: "vscode", path: filepath.Join(tmp, ".vscode", "mcp.json"), rootKey: "servers", urlField: "url"},
+		{target: "antigravity", path: filepath.Join(tmp, ".gemini", "config", "mcp_config.json"), rootKey: "mcpServers", urlField: "serverUrl"},
+	}
+
+	for _, tc := range cases {
+		var stdout, stderr bytes.Buffer
+		u := newUI(&stdout, true)
+		code := cmdInstallMCP(u, []string{"--atlas", "--target", tc.target, "--json"}, &stdout, &stderr)
+		if code != exitPass {
+			t.Fatalf("install-mcp --atlas --target %s exit %d stderr=%s", tc.target, code, stderr.String())
+		}
+		raw, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.path, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("parse %s: %v", tc.path, err)
+		}
+		servers, ok := doc[tc.rootKey].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing root key %q: %s", tc.path, tc.rootKey, string(raw))
+		}
+		entry, ok := servers["kavach-atlas"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing kavach-atlas entry: %s", tc.path, string(raw))
+		}
+		if got, _ := entry[tc.urlField].(string); got != "https://mcp.kavachlabs.dev/mcp" {
+			t.Fatalf("%s %s = %q, want https://mcp.kavachlabs.dev/mcp", tc.target, tc.urlField, got)
+		}
+	}
+}

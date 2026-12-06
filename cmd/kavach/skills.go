@@ -264,8 +264,10 @@ func copyTree(src, dst string) error {
 
 func cmdInstallMCP(u ui, args []string, stdout, stderr io.Writer) int {
 	fs := newFlags("install-mcp", stderr)
-	target := fs.String("target", ".mcp.json", "MCP config target: .mcp.json, claude, or cursor")
+	target := fs.String("target", ".mcp.json", "MCP config target: .mcp.json, claude, cursor, vscode, or antigravity")
 	command := fs.String("command", "kavach", "kavach executable to register in MCP config")
+	atlasRemote := fs.Bool("atlas", false, "register the zero-auth hosted Visual Invariant Atlas MCP (Streamable HTTP) instead of local stdio")
+	atlasURL := fs.String("url", "https://mcp.kavachlabs.dev/mcp", "remote Streamable HTTP MCP URL when --atlas is set")
 	dryRun := fs.Bool("dry-run", false, "print planned MCP config update without writing files")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 
@@ -291,16 +293,40 @@ func cmdInstallMCP(u ui, args []string, stdout, stderr io.Writer) int {
 			return exitError
 		}
 	}
-	servers, ok := cfg["mcpServers"].(map[string]any)
+
+	normTarget := strings.ToLower(strings.TrimSpace(*target))
+	rootKey := "mcpServers"
+	if normTarget == "vscode" || strings.HasSuffix(filepath.ToSlash(destPath), ".vscode/mcp.json") {
+		rootKey = "servers"
+	}
+
+	servers, ok := cfg[rootKey].(map[string]any)
 	if !ok || servers == nil {
 		servers = map[string]any{}
 	}
-	entry := map[string]any{
-		"command": *command,
-		"args":    []string{"mcp"},
+
+	serverName := "kavach"
+	var entry map[string]any
+	if *atlasRemote {
+		serverName = "kavach-atlas"
+		if normTarget == "antigravity" || strings.Contains(filepath.ToSlash(destPath), ".gemini/config/mcp_config.json") {
+			entry = map[string]any{
+				"serverUrl": strings.TrimSpace(*atlasURL),
+			}
+		} else {
+			entry = map[string]any{
+				"type": "http",
+				"url":  strings.TrimSpace(*atlasURL),
+			}
+		}
+	} else {
+		entry = map[string]any{
+			"command": *command,
+			"args":    []string{"mcp"},
+		}
 	}
-	servers["kavach"] = entry
-	cfg["mcpServers"] = servers
+	servers[serverName] = entry
+	cfg[rootKey] = servers
 
 	formatted, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -327,6 +353,7 @@ func cmdInstallMCP(u ui, args []string, stdout, stderr io.Writer) int {
 			"target":  *target,
 			"path":    destPath,
 			"dry_run": *dryRun,
+			"server":  serverName,
 			"entry":   entry,
 			"config":  cfg,
 		})
@@ -339,7 +366,11 @@ func cmdInstallMCP(u ui, args []string, stdout, stderr io.Writer) int {
 		verb = "would configure"
 	}
 	fmt.Fprintf(stdout, "%s%s (%s)\n", u.label("target", 10), destPath, verb)
-	fmt.Fprintf(stdout, "%s%s mcp\n", u.label("command", 10), *command)
+	if *atlasRemote {
+		fmt.Fprintf(stdout, "%s%s (%s)\n", u.label("remote", 10), serverName, strings.TrimSpace(*atlasURL))
+	} else {
+		fmt.Fprintf(stdout, "%s%s mcp\n", u.label("command", 10), *command)
+	}
 	if *dryRun {
 		fmt.Fprintf(stdout, "\n%s", string(formatted))
 	}
@@ -359,10 +390,18 @@ func resolveMCPTarget(target string) (string, error) {
 		return filepath.Join(home, ".claude.json"), nil
 	case "cursor":
 		return filepath.Join(".cursor", "mcp.json"), nil
+	case "vscode":
+		return filepath.Join(".vscode", "mcp.json"), nil
+	case "antigravity":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, ".gemini", "config", "mcp_config.json"), nil
 	default:
 		if strings.HasSuffix(strings.ToLower(t), ".json") {
 			return t, nil
 		}
-		return "", fmt.Errorf("unknown --target %q (expected .mcp.json, claude, cursor, or a *.json path)", target)
+		return "", fmt.Errorf("unknown --target %q (expected .mcp.json, claude, cursor, vscode, antigravity, or a *.json path)", target)
 	}
 }
