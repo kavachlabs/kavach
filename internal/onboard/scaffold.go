@@ -67,7 +67,7 @@ func Init(opts InitOptions) (*InitResult, error) {
 		service = rep.Service
 	}
 	rep.Service = service
-	rep.SuggestedSnippet = buildSuggestedSnippet(rep)
+	rep.SuggestedSnippet = BuildSuggestedSnippet(rep)
 
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	switch mode {

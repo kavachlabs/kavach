@@ -17,6 +17,7 @@ import (
 
 	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/internal/kmap"
+	"github.com/kavachlabs/kavach/internal/onboard"
 	"github.com/kavachlabs/kavach/replay"
 )
 
@@ -80,19 +81,60 @@ func cmdMapWithContext(ctx context.Context, u ui, args []string, stdout, stderr 
 	}
 
 	usedKavachDefaults := false
+	var autoDir string
 	if *autoGen {
 		absDir, err := filepath.Abs(*scanDir)
 		if err != nil {
 			fmt.Fprintf(stderr, "kavach map: %v\n", err)
 			return exitError
 		}
+		autoDir = absDir
 		if specPath == "" {
 			specPath = filepath.Join(absDir, kconfig.DefaultMapJSONFile)
 		}
 		invPath := kconfig.FindInvariantsFile(absDir)
+		var extDrivers []kmap.ExtractedDriver
+		var serviceName string
+		if rep, rerr := onboard.ScanRepo(absDir); rerr == nil && rep != nil {
+			serviceName = rep.Service
+			for _, d := range rep.Drivers {
+				extDrivers = append(extDrivers, kmap.ExtractedDriver{
+					Name:     d.Name,
+					Language: d.Language,
+					Category: d.Category,
+					Adapter:  d.Adapter,
+				})
+			}
+		}
+		var extFindings []kmap.ExtractedFinding
+		mapRuleKinds := []string{
+			onboard.RuleKindSchema,
+			onboard.RuleKindState,
+			onboard.RuleKindWrites,
+			onboard.RuleKindTransport,
+			onboard.RuleKindClock,
+			onboard.RuleKindTests,
+		}
+		if rulesRep, rerr := onboard.ScanRules(absDir, mapRuleKinds); rerr == nil && rulesRep != nil {
+			for _, f := range rulesRep.Findings {
+				extFindings = append(extFindings, kmap.ExtractedFinding{
+					Kind:          f.Kind,
+					RuleID:        f.RuleID,
+					File:          f.File,
+					Line:          f.Line,
+					Confidence:    f.Confidence,
+					Summary:       f.Summary,
+					Quote:         f.Quote,
+					SuggestedRule: f.SuggestedRule,
+				})
+			}
+		}
 		autoSpec, err := kmap.AutoSpecFromDir(absDir, kmap.AutoOptions{
+			Service:        serviceName,
 			Title:          *title,
 			InvariantsPath: invPath,
+			Findings:       extFindings,
+			Drivers:        extDrivers,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "kavach map --auto: %v\n", err)
@@ -212,6 +254,9 @@ func cmdMapWithContext(ctx context.Context, u ui, args []string, stdout, stderr 
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach map: %v\n", err)
 		return exitUsage
+	}
+	if len(roots) == 0 && autoDir != "" {
+		roots = []kmap.SourceRoot{{Dir: autoDir}}
 	}
 
 	m, err := kmap.Build(kmap.Input{

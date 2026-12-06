@@ -1,9 +1,8 @@
-package onboard
+package core
 
 import (
 	"go/ast"
 	"go/token"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -34,28 +33,13 @@ type funcScopeTypes struct {
 	funcLits map[string]*ast.FuncLit
 }
 
-func lintGoRepoConcurrency(files []parsedGoFile, rep *DoctorReport) {
-	if len(files) == 0 {
+func lintGoPackageConcurrency(pkgFiles []parsedGoFile, rep *DoctorReport, seen map[string]bool) {
+	if len(pkgFiles) == 0 {
 		return
 	}
-	byPkg := make(map[string][]parsedGoFile)
-	var dirs []string
-	for _, f := range files {
-		dir := filepath.Dir(f.relPath)
-		if _, exists := byPkg[dir]; !exists {
-			dirs = append(dirs, dir)
-		}
-		byPkg[dir] = append(byPkg[dir], f)
-	}
-	sort.Strings(dirs)
-
-	seen := make(map[string]bool)
-	for _, dir := range dirs {
-		pkgFiles := byPkg[dir]
-		idx := buildPkgTypeIndex(pkgFiles)
-		for _, pf := range pkgFiles {
-			lintGoFileConcurrency(pf, idx, rep, seen)
-		}
+	idx := buildPkgTypeIndex(pkgFiles)
+	for _, pf := range pkgFiles {
+		lintGoFileConcurrency(pf, idx, rep, seen)
 	}
 }
 

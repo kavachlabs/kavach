@@ -118,19 +118,19 @@ func TestRuleMatchingAndOnInference(t *testing.T) {
 	}
 
 	payload := []byte(`{"amount":150.0,"desc":"hotel","meta":{"kind":"commit"}}`)
-	if !s.Nodes[0].Match[0].matchInput("http", "PUT /tx/123", payload) {
+	if !s.Nodes[0].Match[0].MatchInput("http", "PUT /tx/123", payload) {
 		t.Error("expected input rule to match")
 	}
-	if s.Nodes[0].Match[0].matchInput("http", "POST /tx/123", payload) {
+	if s.Nodes[0].Match[0].MatchInput("http", "POST /tx/123", payload) {
 		t.Error("expected non-matching position to fail")
 	}
-	if s.Nodes[0].Match[0].matchInput("http", "PUT /tx/123", []byte(`{"amount":151,"desc":"hotel","meta":{"kind":"commit"}}`)) {
+	if s.Nodes[0].Match[0].MatchInput("http", "PUT /tx/123", []byte(`{"amount":151,"desc":"hotel","meta":{"kind":"commit"}}`)) {
 		t.Error("expected mismatched json number to fail")
 	}
-	if !s.Nodes[1].Match[0].matchOutput("ledger", []byte("status=APPLIED")) {
+	if !s.Nodes[1].Match[0].MatchOutput("ledger", []byte("status=APPLIED")) {
 		t.Error("expected output rule to match")
 	}
-	if !s.Nodes[2].Match[0].matchFailure("error", "insufficient funds in balance") {
+	if !s.Nodes[2].Match[0].MatchFailure("error", "insufficient funds in balance") {
 		t.Error("expected failure rule to match")
 	}
 }

@@ -240,8 +240,13 @@
     showWarnings: false,
     showFlowsMenu: false,
     selectedNodeId: null,
+    selectedInvariantId: null,
     activeFlowId: null,
     flowStepIdx: 0,
+    inspectorTab: "evidence",
+    railCollapsed: false,
+    yamlCopied: false,
+    checkedInvariantIds: new Set(),
     searchQuery: "",
     replayFixtureId: fixtures[0] ? fixtures[0].id : null,
     replayRunId: null,
@@ -254,6 +259,19 @@
     overlayLaneId: null,
     overlayStageId: null,
   };
+
+  function initCheckedInvariants() {
+    const invNodes = nodes.filter((n) => n.kind === "invariant");
+    const next = new Set();
+    const hasDefaults = invNodes.some((n) => Boolean(n.default_selected));
+    for (const n of invNodes) {
+      if (!hasDefaults || n.default_selected) {
+        next.add(n.id);
+      }
+    }
+    state.checkedInvariantIds = next;
+  }
+  initCheckedInvariants();
 
   function getCompareRuns(f) {
     if (!f || !f.runs || !f.runs.length) return { oldRun: null, newRun: null, hasCompare: false };
@@ -558,14 +576,16 @@
         if (n.kind === "bug") {
           tagEl = el("span", { className: "card-tag bug" }, el("span", { className: "card-tag-dot" }), "Bug");
         } else if (n.kind === "invariant") {
-          tagEl = el("span", { className: "card-tag invariant" }, el("span", { className: "card-tag-dot" }), "Invariant");
+          const ps = n.proof_state || "enforced";
+          const psLabel = ps === "verified" ? "Verified" : ps === "implied" ? "Exposed" : "Enforced";
+          tagEl = el("span", { className: "card-tag invariant proof-" + ps }, el("span", { className: "card-tag-dot" }), psLabel);
         }
 
         const card = el(
           "div",
           {
             className: cls.join(" "),
-            dataset: { kind: n.kind, nodeId: n.id },
+            dataset: { kind: n.kind, nodeId: n.id, proof: n.proof_state || "" },
             on: {
               click: (e) => {
                 e.stopPropagation();
@@ -1022,47 +1042,302 @@
     );
   }
 
+  function proofStateLabel(ps) {
+    if (ps === "verified") return "Replay-Verified";
+    if (ps === "implied") return "Implied (Exposed)";
+    return "Enforced";
+  }
+
+  function proofStatePillClass(ps) {
+    if (ps === "verified") return "pass";
+    if (ps === "implied") return "orange";
+    return "purple";
+  }
+
+  function buildInvariantsYAML() {
+    const svc = (model && model.service) || (model && model.title ? String(model.title).toLowerCase().replace(/[^a-z0-9_-]+/g, "-") : "service");
+    const checked = nodes.filter((n) => n.kind === "invariant" && state.checkedInvariantIds.has(n.id));
+    const lines = ["service: " + svc, "invariants:"];
+    if (!checked.length) {
+      lines.push("  # Select one or more invariants in the left rail to export rules.");
+      return lines.join("\n") + "\n";
+    }
+    for (const n of checked) {
+      if (n.yaml_rule && String(n.yaml_rule).trim()) {
+        lines.push(String(n.yaml_rule).replace(/\s+$/, ""));
+      } else {
+        const name = n.invariant || String(n.title || n.id).toLowerCase().replace(/[^a-z0-9_]+/g, "_");
+        const kind = n.rule_kind || "anti_lobotomy";
+        lines.push("  - name: " + name);
+        lines.push("    kind: " + kind);
+      }
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  function findFlowForInvariant(invId) {
+    if (!invId) return null;
+    const direct = flows.find((f) => f.id === "flow_" + invId);
+    if (direct) return direct;
+    return flows.find((f) => (f.steps || []).some((st) => st.node === invId)) || null;
+  }
+
+  function computeInvariantSlice(invId) {
+    const sliceNodes = new Set();
+    const sliceEdges = new Set();
+    if (!invId || !nodeMap.has(invId)) return { sliceNodes, sliceEdges };
+    sliceNodes.add(invId);
+    const revAdj = new Map();
+    edges.forEach((e, idx) => {
+      if (!revAdj.has(e.to)) revAdj.set(e.to, []);
+      revAdj.get(e.to).push({ from: e.from, edgeIdx: idx });
+    });
+    const q = [invId];
+    while (q.length) {
+      const cur = q.shift();
+      for (const inc of revAdj.get(cur) || []) {
+        sliceEdges.add(inc.edgeIdx);
+        if (!sliceNodes.has(inc.from)) {
+          sliceNodes.add(inc.from);
+          q.push(inc.from);
+        }
+      }
+    }
+    const flow = findFlowForInvariant(invId);
+    if (flow && flow.steps) {
+      for (const st of flow.steps) sliceNodes.add(st.node);
+      edges.forEach((e, idx) => {
+        if (sliceNodes.has(e.from) && sliceNodes.has(e.to)) sliceEdges.add(idx);
+      });
+    }
+    return { sliceNodes, sliceEdges };
+  }
+
+  function selectInvariant(invId) {
+    if (state.selectedInvariantId === invId) {
+      state.selectedInvariantId = null;
+      state.selectedNodeId = null;
+      state.activeFlowId = null;
+      state.flowStepIdx = 0;
+      mapViewState.initialized = false;
+      render();
+      return;
+    }
+    state.showFlowsMenu = false;
+    state.selectedInvariantId = invId;
+    state.selectedNodeId = invId;
+    state.inspectorTab = "evidence";
+    const flow = findFlowForInvariant(invId);
+    if (flow) {
+      state.activeFlowId = flow.id;
+      state.flowStepIdx = 0;
+    } else {
+      state.activeFlowId = null;
+      state.flowStepIdx = 0;
+    }
+    mapViewState.initialized = false;
+    render();
+  }
+
+  function renderEvidenceSection(nodeId, nodeGroup) {
+    const ev = model && model.evidence && model.evidence[nodeId];
+    if (!ev || !ev.excerpts || !ev.excerpts.length) return null;
+    const gInfo = groupIndex.get(nodeGroup);
+    const base = gInfo && gInfo.group ? gInfo.group.code_base || "" : "";
+    const wrap = el("div", { className: "insp-section" }, el("h4", { text: "Source evidence" }));
+    for (const ex of ev.excerpts) {
+      const range = ex.hl_start + (ex.hl_end > ex.hl_start ? "-" + ex.hl_end : "");
+      const url = base ? base + ex.path + "#L" + ex.hl_start + (ex.hl_end > ex.hl_start ? "-L" + ex.hl_end : "") : "";
+      const pre = el("pre", { className: "kd-lines" });
+      (ex.lines || []).forEach((lineText, idx) => {
+        const lineNum = ex.start + idx;
+        const isHL = lineNum >= ex.hl_start && lineNum <= ex.hl_end;
+        pre.appendChild(
+          el(
+            "span",
+            { className: isHL ? "hl" : "" },
+            el("i", { text: String(lineNum) }),
+            lineText
+          )
+        );
+      });
+      wrap.appendChild(
+        el(
+          "div",
+          { className: "kd-src", style: "margin-bottom:10px;" },
+          el("h4", null, safeLink(url, ex.path + ":" + range, "kd-ref")),
+          pre
+        )
+      );
+    }
+    return wrap;
+  }
+
   function renderNodeInspector(nodeId) {
     const n = nodeMap.get(nodeId);
-    if (!n) return null;
-    const gInfo = groupIndex.get(n.group);
-    const st = stats[n.id] || {};
-    const incoming = edges.filter((e) => e.to === n.id);
-    const outgoing = edges.filter((e) => e.from === n.id);
+    const hasInvariants = nodes.some((x) => x.kind === "invariant");
+    if (!n && !(hasInvariants && state.inspectorTab === "yaml")) return null;
+    const gInfo = n ? groupIndex.get(n.group) : null;
+    const st = n ? stats[n.id] || {} : {};
+    const incoming = n ? edges.filter((e) => e.to === n.id) : [];
+    const outgoing = n ? edges.filter((e) => e.from === n.id) : [];
 
     const insp = el("aside", { className: "inspector", on: { click: (e) => e.stopPropagation() } });
-    insp.appendChild(
-      el(
-        "div",
-        { className: "inspector-head" },
+
+    if (hasInvariants) {
+      insp.appendChild(
+        el(
+          "div",
+          { className: "insp-tabs" },
+          el("button", {
+            className: "insp-tab" + (state.inspectorTab !== "yaml" ? " active" : ""),
+            text: "Inspector",
+            on: {
+              click: () => {
+                state.inspectorTab = "evidence";
+                render();
+              },
+            },
+          }),
+          el("button", {
+            className: "insp-tab" + (state.inspectorTab === "yaml" ? " active" : ""),
+            text: "Export YAML (" + state.checkedInvariantIds.size + ")",
+            on: {
+              click: () => {
+                state.inspectorTab = "yaml";
+                render();
+              },
+            },
+          }),
+          el("button", {
+            className: "icon-btn",
+            style: "margin-left:auto;",
+            text: "✕",
+            title: "Close",
+            on: {
+              click: () => {
+                state.selectedNodeId = null;
+                state.inspectorTab = "evidence";
+                render();
+              },
+            },
+          })
+        )
+      );
+    }
+
+    if (hasInvariants && state.inspectorTab === "yaml") {
+      const yamlText = buildInvariantsYAML();
+      insp.appendChild(
         el(
           "div",
           null,
-          el("h3", { text: n.title || n.id }),
-          el(
-            "div",
-            { className: "insp-meta" },
-            el("span", { className: "pill", text: n.kind }),
-            gInfo ? el("span", { className: "pill", text: gInfo.group.title }) : null,
-            n.auto ? el("span", { className: "pill info", text: "auto" }) : null
-          )
-        ),
-        el("button", {
-          className: "icon-btn",
-          text: "✕",
-          title: "Close",
-          on: {
-            click: () => {
-              state.selectedNodeId = null;
-              render();
+          el("h3", { text: ".kavach/invariants.yaml" }),
+          el("div", { className: "sub-text", style: "margin-top:4px;", text: "Live contract compiled from " + state.checkedInvariantIds.size + " checked invariant(s)." })
+        )
+      );
+      insp.appendChild(el("pre", { className: "code-block", style: "max-height:360px;", text: yamlText }));
+      insp.appendChild(
+        el(
+          "div",
+          { style: "display:flex;gap:8px;flex-wrap:wrap;" },
+          el("button", {
+            className: "btn primary",
+            text: state.yamlCopied ? "Copied ✓" : "Copy YAML",
+            on: {
+              click: () => {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  navigator.clipboard.writeText(yamlText).catch(() => {});
+                }
+                state.yamlCopied = true;
+                render();
+                setTimeout(() => {
+                  state.yamlCopied = false;
+                  render();
+                }, 1600);
+              },
             },
-          },
-        })
-      )
+          }),
+          el("button", {
+            className: "btn",
+            text: "Download",
+            on: {
+              click: () => {
+                const blob = new Blob([yamlText], { type: "text/yaml;charset=utf-8" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "invariants.yaml";
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+              },
+            },
+          })
+        )
+      );
+      return insp;
+    }
+
+    const headRow = el(
+      "div",
+      { className: "inspector-head" },
+      el(
+        "div",
+        null,
+        el("h3", { text: n.title || n.id }),
+        el(
+          "div",
+          { className: "insp-meta" },
+          el("span", { className: "pill", text: n.kind }),
+          gInfo ? el("span", { className: "pill", text: gInfo.group.title }) : null,
+          n.kind === "invariant" && n.proof_state ? el("span", { className: "pill " + proofStatePillClass(n.proof_state), text: proofStateLabel(n.proof_state) }) : null,
+          n.category ? el("span", { className: "pill mono", text: n.category }) : null,
+          n.auto ? el("span", { className: "pill info", text: "auto" }) : null
+        )
+      ),
+      hasInvariants
+        ? null
+        : el("button", {
+            className: "icon-btn",
+            text: "✕",
+            title: "Close",
+            on: {
+              click: () => {
+                state.selectedNodeId = null;
+                render();
+              },
+            },
+          })
     );
+    insp.appendChild(headRow);
 
     if (n.plain) insp.appendChild(el("div", { text: n.plain }));
     if (n.detail) insp.appendChild(el("div", { className: "sub-text", text: n.detail }));
+
+    if (n.fault_hypothesis) {
+      insp.appendChild(
+        el(
+          "div",
+          { className: "fault-hypothesis-box" },
+          el("div", { className: "fault-hypothesis-title", text: "Fault hypothesis" }),
+          el("div", { text: n.fault_hypothesis })
+        )
+      );
+    }
+
+    const evSection = renderEvidenceSection(n.id, n.group);
+    if (evSection) insp.appendChild(evSection);
+
+    if (n.kind === "invariant" && n.yaml_rule) {
+      insp.appendChild(
+        el(
+          "div",
+          { className: "insp-section" },
+          el("h4", { text: "Contract rule" }),
+          el("pre", { className: "code-block", text: n.yaml_rule })
+        )
+      );
+    }
 
     if (n.links && n.links.length) {
       insp.appendChild(
@@ -1092,7 +1367,7 @@
               },
             },
             el("span", { text: "From " + (other ? other.title : e.from) }),
-            el("span", { className: "pill mono", text: e.label || e.kind || "flows" })
+            el("span", { className: "pill mono" + (e.kind === "exposed" ? " orange" : ""), text: e.label || e.kind || "flows" })
           )
         );
       }
@@ -1105,13 +1380,16 @@
               className: "row-btn",
               on: {
                 click: () => {
-                  state.selectedNodeId = e.to;
-                  render();
+                  if (other && other.kind === "invariant") selectInvariant(other.id);
+                  else {
+                    state.selectedNodeId = e.to;
+                    render();
+                  }
                 },
               },
             },
             el("span", { text: "To " + (other ? other.title : e.to) }),
-            el("span", { className: "pill mono", text: e.label || e.kind || "flows" })
+            el("span", { className: "pill mono" + (e.kind === "exposed" ? " orange" : ""), text: e.label || e.kind || "flows" })
           )
         );
       }
@@ -1165,7 +1443,112 @@
     return insp;
   }
 
+  function renderInvariantRail(invNodes) {
+    const rail = el("aside", { className: "inv-rail" + (state.railCollapsed ? " collapsed" : "") });
+    rail.appendChild(
+      el(
+        "div",
+        { className: "inv-rail-head" },
+        el("span", { className: "inv-rail-title", text: "INVARIANTS (" + invNodes.length + ")" }),
+        el("button", {
+          className: "icon-btn",
+          text: state.railCollapsed ? "»" : "«",
+          title: state.railCollapsed ? "Expand invariants rail" : "Collapse invariants rail",
+          on: {
+            click: () => {
+              state.railCollapsed = !state.railCollapsed;
+              render();
+            },
+          },
+        })
+      )
+    );
+    if (state.railCollapsed) return rail;
+
+    const groupsList = [
+      { key: "verified", label: "Replay-Verified", nodes: [] },
+      { key: "implied", label: "Implied — Exposed to Faults", nodes: [] },
+      { key: "enforced", label: "Enforced in Schema / Code", nodes: [] },
+    ];
+    for (const n of invNodes) {
+      const ps = n.proof_state || "enforced";
+      if (ps === "verified") groupsList[0].nodes.push(n);
+      else if (ps === "implied") groupsList[1].nodes.push(n);
+      else groupsList[2].nodes.push(n);
+    }
+
+    const body = el("div", { className: "inv-rail-body" });
+    for (const grp of groupsList) {
+      if (!grp.nodes.length) continue;
+      body.appendChild(el("div", { className: "inv-rail-group-label", text: grp.label }));
+      for (const n of grp.nodes) {
+        const isSel = state.selectedInvariantId === n.id;
+        const isChecked = state.checkedInvariantIds.has(n.id);
+        const cb = el("input", {
+          type: "checkbox",
+          className: "inv-check",
+          on: {
+            click: (e) => e.stopPropagation(),
+            change: (e) => {
+              if (e.target.checked) state.checkedInvariantIds.add(n.id);
+              else state.checkedInvariantIds.delete(n.id);
+              render();
+            },
+          },
+        });
+        cb.checked = isChecked;
+
+        const codeHint = (n.code && n.code[0]) || "";
+        const card = el(
+          "div",
+          {
+            className: "inv-rail-card" + (isSel ? " active" : ""),
+            on: {
+              click: () => selectInvariant(n.id),
+            },
+          },
+          el(
+            "div",
+            { className: "inv-rail-card-top" },
+            cb,
+            el("span", { className: "inv-rail-card-title", text: n.title || n.id }),
+            el("span", { className: "pill " + proofStatePillClass(n.proof_state || "enforced"), text: n.proof_state === "implied" ? "!" : "✓" })
+          ),
+          el(
+            "div",
+            { className: "inv-rail-card-sub" },
+            n.category ? el("span", { className: "mono", text: n.category }) : null,
+            codeHint ? el("span", { className: "mono inv-rail-code", text: codeHint }) : null
+          )
+        );
+        body.appendChild(card);
+      }
+    }
+    rail.appendChild(body);
+
+    rail.appendChild(
+      el(
+        "div",
+        { className: "inv-rail-foot" },
+        el("button", {
+          className: "btn primary",
+          style: "width:100%;justify-content:center;",
+          text: "Export YAML (" + state.checkedInvariantIds.size + ")",
+          on: {
+            click: () => {
+              state.inspectorTab = "yaml";
+              if (!state.selectedNodeId && invNodes.length) state.selectedNodeId = invNodes[0].id;
+              render();
+            },
+          },
+        })
+      )
+    );
+    return rail;
+  }
+
   function renderMapTab() {
+    const invNodes = nodes.filter((n) => n.kind === "invariant");
     const activeFlow = flows.find((f) => f.id === state.activeFlowId) || null;
     const flowNodes = new Set();
     const flowEdges = new Set();
@@ -1188,27 +1571,44 @@
       });
     }
 
+    let hlNodes = activeFlow ? flowNodes : null;
+    let hlEdges = activeFlow ? flowEdges : null;
+    if (state.selectedInvariantId) {
+      const sl = computeInvariantSlice(state.selectedInvariantId);
+      hlNodes = sl.sliceNodes;
+      hlEdges = sl.sliceEdges;
+    }
+
     const caption = activeFlow
       ? { title: activeFlow.title, sub: activeFlow.plain || "" }
       : null;
 
     const canvas = buildMapCanvas({
       caption: caption,
-      highlightNodes: activeFlow ? flowNodes : null,
-      highlightEdges: activeFlow ? flowEdges : null,
+      highlightNodes: hlNodes,
+      highlightEdges: hlEdges,
       flowStepsByNode: activeFlow ? flowStepsByNode : null,
       flowActiveNodeId: flowActiveNodeId,
       selectedNodeId: state.selectedNodeId,
       searchQuery: state.searchQuery,
       viewState: mapViewState,
       onSelectNode: (nid) => {
+        const clicked = nodeMap.get(nid);
+        if (clicked && clicked.kind === "invariant") {
+          selectInvariant(nid);
+          return;
+        }
         state.showFlowsMenu = false;
+        state.inspectorTab = "evidence";
         state.selectedNodeId = state.selectedNodeId === nid ? null : nid;
         render();
       },
       onBackgroundClick: () => {
-        if (state.selectedNodeId || state.showFlowsMenu) {
+        if (state.selectedNodeId || state.showFlowsMenu || state.selectedInvariantId) {
           state.selectedNodeId = null;
+          state.selectedInvariantId = null;
+          state.activeFlowId = null;
+          state.flowStepIdx = 0;
           state.showFlowsMenu = false;
           render();
         }
@@ -1278,6 +1678,7 @@
                 on: {
                   click: () => {
                     state.activeFlowId = null;
+                    state.selectedInvariantId = null;
                     state.flowStepIdx = 0;
                     mapViewState.initialized = false;
                     render();
@@ -1300,6 +1701,10 @@
                 on: {
                   click: () => {
                     state.flowStepIdx = Math.max(0, state.flowStepIdx - 1);
+                    if (activeFlow.steps[state.flowStepIdx]) {
+                      state.selectedNodeId = activeFlow.steps[state.flowStepIdx].node;
+                      state.inspectorTab = "evidence";
+                    }
                     render();
                   },
                 },
@@ -1311,6 +1716,10 @@
                 on: {
                   click: () => {
                     state.flowStepIdx = Math.min(activeFlow.steps.length - 1, state.flowStepIdx + 1);
+                    if (activeFlow.steps[state.flowStepIdx]) {
+                      state.selectedNodeId = activeFlow.steps[state.flowStepIdx].node;
+                      state.inspectorTab = "evidence";
+                    }
                     render();
                   },
                 },
@@ -1333,11 +1742,14 @@
       );
     }
 
-    if (state.selectedNodeId) {
+    if (state.selectedNodeId || (invNodes.length && state.inspectorTab === "yaml")) {
       const insp = renderNodeInspector(state.selectedNodeId);
       if (insp) canvas.appendChild(insp);
     }
 
+    if (invNodes.length) {
+      return el("div", { className: "map-explorer-layout" }, renderInvariantRail(invNodes), canvas);
+    }
     return canvas;
   }
 
@@ -1857,6 +2269,7 @@
 
   function applyLiveModel(nextModel) {
     rebuildIndexes(nextModel);
+    initCheckedInvariants();
 
     if (state.selectedNodeId && !nodeMap.has(state.selectedNodeId)) {
       state.selectedNodeId = null;
