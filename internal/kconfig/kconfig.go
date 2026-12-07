@@ -26,17 +26,43 @@ const (
 
 // Supported declarative invariant kinds in .kavach/invariants.yaml.
 const (
-	KindAtMostOnceEmit  = "at_most_once_emit"
-	KindAtLeastOnceEmit = "at_least_once_emit"
-	KindAntiLobotomy    = "anti_lobotomy"
-	KindNonNegative     = "non_negative"
-	KindConservation    = "conservation"
-	KindSometimes       = "sometimes"
-	KindEventually      = "eventually"
-	KindValueKeep       = "value_keep"
-	KindCausalOrder     = "causal_order"
-	KindOffsetSafety    = "offset_safety"
+	KindAtMostOnceEmit             = "at_most_once_emit"
+	KindAtLeastOnceEmit            = "at_least_once_emit"
+	KindAntiLobotomy               = "anti_lobotomy"
+	KindNonNegative                = "non_negative"
+	KindConservation               = "conservation"
+	KindSometimes                  = "sometimes"
+	KindEventually                 = "eventually"
+	KindValueKeep                  = "value_keep"
+	KindCausalOrder                = "causal_order"
+	KindOffsetSafety               = "offset_safety"
+	KindBatchFramingEquivalence    = "batch_framing_equivalence"
+	KindFaultAbsorptionEquivalence = "fault_absorption_equivalence"
 )
+
+// IsMetamorphicKind reports whether kind is a multi-run metamorphic oracle
+// evaluated by comparing a transformed replay against baseline sink effects.
+func IsMetamorphicKind(kind string) bool {
+	return kind == KindBatchFramingEquivalence || kind == KindFaultAbsorptionEquivalence
+}
+
+// KafkaTopicFromSource extracts the topic name from a "kafka:<topic>" or
+// "kafka-batch:<topic>" source string (excluding "kafka:control").
+func KafkaTopicFromSource(source string) (string, bool) {
+	s := strings.TrimSpace(source)
+	if s == "" || s == "kafka:control" {
+		return "", false
+	}
+	if topic, ok := strings.CutPrefix(s, "kafka-batch:"); ok {
+		topic = strings.TrimSpace(topic)
+		return topic, topic != ""
+	}
+	if topic, ok := strings.CutPrefix(s, "kafka:"); ok {
+		topic = strings.TrimSpace(topic)
+		return topic, topic != ""
+	}
+	return "", false
+}
 
 // Supported sink delivery semantics in .kavach/invariants.yaml (sinks:).
 const (
@@ -144,9 +170,12 @@ type InvariantRule struct {
 	// at_most_once_emit retry domain scope.
 	RetryScope string `yaml:"retry_scope,omitempty" json:"retry_scope,omitempty"` // "in_process" | "rebalance" | "all"
 
-	// at_least_once_emit fields.
+	// at_least_once_emit and metamorphic fields.
 	ConsistentPayloadOnRetry bool     `yaml:"consistent_payload_on_retry,omitempty" json:"consistent_payload_on_retry,omitempty"`
 	IgnoreFields             []string `yaml:"ignore_fields,omitempty" json:"ignore_fields,omitempty"`
+
+	// fault_absorption_equivalence fields.
+	Gateways []string `yaml:"gateways,omitempty" json:"gateways,omitempty"`
 }
 
 // KnownFinding records a suppressed or acknowledged finding in
@@ -478,10 +507,50 @@ func (r InvariantRule) Validate() error {
 		default:
 			return fmt.Errorf("invariant %q: offset_safety unsupported retry_containment %q (want rewind, pause, or rewind_or_pause)", r.Name, r.RetryContainment)
 		}
+	case KindBatchFramingEquivalence:
+		src := strings.TrimSpace(r.Source)
+		if src == "" {
+			return fmt.Errorf("invariant %q: batch_framing_equivalence requires source (e.g. kafka:events)", r.Name)
+		}
+		if _, ok := KafkaTopicFromSource(src); !ok {
+			return fmt.Errorf("invariant %q: batch_framing_equivalence source %q must be kafka:<topic> or kafka-batch:<topic>", r.Name, r.Source)
+		}
+		if err := validateOptionalMetamorphicFields(r); err != nil {
+			return err
+		}
+	case KindFaultAbsorptionEquivalence:
+		if err := validateOptionalMetamorphicFields(r); err != nil {
+			return err
+		}
+		for _, g := range r.Gateways {
+			if strings.TrimSpace(g) == "" {
+				return fmt.Errorf("invariant %q: fault_absorption_equivalence gateways entry must not be empty", r.Name)
+			}
+		}
 	case "":
 		return fmt.Errorf("invariant %q is missing kind", r.Name)
 	default:
 		return fmt.Errorf("invariant %q has unsupported kind %q", r.Name, r.Kind)
+	}
+	return nil
+}
+
+func validateOptionalMetamorphicFields(r InvariantRule) error {
+	if r.Sink != "" && strings.TrimSpace(r.Sink) == "" {
+		return fmt.Errorf("invariant %q: %s sink must not be empty", r.Name, r.Kind)
+	}
+	for _, s := range r.Sinks {
+		if strings.TrimSpace(s) == "" {
+			return fmt.Errorf("invariant %q: %s sinks entry must not be empty", r.Name, r.Kind)
+		}
+	}
+	for _, f := range r.IgnoreFields {
+		if strings.TrimSpace(f) == "" {
+			return fmt.Errorf("invariant %q: %s ignore_fields entry must not be empty", r.Name, r.Kind)
+		}
+	}
+	if r.CommitSink != "" && strings.TrimSpace(r.CommitSink) == "" {
+		return fmt.Errorf("invariant %q: %s commit_sink must not be empty", r.Name, r.Kind)
 	}
 	return nil
 }
@@ -806,6 +875,10 @@ func decodeInvariantRule(n *yamlNode) (InvariantRule, error) {
 			if r.IgnoreFields, err = v.asStringSlice(); err != nil {
 				return r, fmt.Errorf("ignore_fields: %w", err)
 			}
+		case "gateways":
+			if r.Gateways, err = v.asStringSlice(); err != nil {
+				return r, fmt.Errorf("gateways: %w", err)
+			}
 		}
 	}
 	return r, nil
@@ -942,6 +1015,9 @@ func MarshalInvariants(inv *InvariantsFile) ([]byte, error) {
 		}
 		if len(r.IgnoreFields) > 0 {
 			b.WriteString("    ignore_fields: " + formatInlineList(r.IgnoreFields) + "\n")
+		}
+		if len(r.Gateways) > 0 {
+			b.WriteString("    gateways: " + formatInlineList(r.Gateways) + "\n")
 		}
 	}
 	return []byte(b.String()), nil

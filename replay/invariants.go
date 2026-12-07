@@ -23,6 +23,7 @@ const (
 	InvariantStatusVacuous      = "vacuous"
 	InvariantStatusViolated     = "violated"
 	InvariantStatusNotExercised = "not_exercised"
+	InvariantStatusSkipped      = "skipped"
 )
 
 // Retry fault domains distinguishing in-process retries from rebalance
@@ -372,6 +373,9 @@ func (ev *declarativeEvaluator) stats() []InvariantStat {
 		if ev.ruleStatus[i] == InvariantStatusViolated {
 			st.Status = InvariantStatusViolated
 			st.Detail = ev.ruleDetail[i]
+		} else if kconfig.IsMetamorphicKind(r.Kind) {
+			st.Status = InvariantStatusSkipped
+			st.Detail = "metamorphic rule evaluated across transformed runs"
 		} else if r.Kind == kconfig.KindSometimes {
 			if ev.ruleCases[i] > 0 {
 				st.Status = InvariantStatusHolds
