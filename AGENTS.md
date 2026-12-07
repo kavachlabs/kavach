@@ -110,11 +110,11 @@ walks through this loop.
 - `kavach proxy` runs a zero-code local wire-protocol capture proxy for Postgres v3, Redis RESP2/3, and HTTP/1.1 emitting `KVRING02` / `.kavach` capsules.
 - `kavach promote <capsule|bundle.kar>... [-o OUT]` promotes `.kavach` capsules or `.kar` bundles into deterministic regression fixtures with invariant verification.
 - `kavach contract link` pipes Producer A's replayed outputs into Consumer B's replay to catch cross-service contract breaks.
-- `kavach shrink <fixture> --bin <host> [--shrink-fields] [--rebase-timestamps] -o minimal.kavach` delta-debugs (`ddmin`) a failing capsule to the smallest reproducing step/record prefix.
+- `kavach shrink <fixture> --bin <host> [--shrink-fields] -o minimal.kavach` delta-debugs (`ddmin`) a failing capsule to the smallest reproducing step/record prefix.
 - `kavach findings list` / `kavach findings accept <signature> --reason "<why>"` records acknowledged baseline issues in `.kavach/known-findings.yaml`.
 - `kavach report <exploration-or-diff.json> [--format md|pr|issue|json] [-o FILE]` renders Markdown/PR/issue summaries from `explore --json`, `diff --json`, or `compose explore --json`.
 - `kavach compose init|run|explore` orchestrates black-box Docker Compose fault injection (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export).
-- `kavach replay`, `kavach diff`, `kavach explore`, `kavach shrink`, and `kavach contract check` support `--rebase-timestamps` to neutralize stale-capsule TTL rot (`clock_rot_warning`); `kavach diff` and `kavach contract check` also support `--strict-effect-order` to reject patches that swap intra-step gateway/output effect ordering (`reordered_effects@N`).
+- `kavach replay`, `kavach diff`, `kavach explore`, and `kavach contract check` support `--rebase-timestamps` to neutralize stale-capsule TTL rot (`clock_rot_warning`); `kavach diff` and `kavach contract check` also support `--strict-effect-order` to reject patches that swap intra-step gateway/output effect ordering (`reordered_effects@N`).
 - Both `kavach diff` and `kavach explore` accept `--without <kind,...>` (e.g. `--without clock,batch_commit_advance`) to skip specific perturbation classes when debugging or isolating regressions.
 - For Go `franz-go` Kafka consumers, use `kavachkgo.WrapCommitLoop` / `kavachkgo.WrapPollClient` backed by `kavachkgo.PartitionLedger` so real fetch-cursor, commit, seek, pause/resume, and rebalance semantics execute offline during replay.
 

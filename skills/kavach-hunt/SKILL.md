@@ -123,7 +123,7 @@ Seed quality rules:
      ```bash
      kavach explore .kavach/capsules/*.kavach --bin /tmp/svc-cover --climb --target novelty --cover go --out .kavach/explore-cover --json
      ```
-   - **Causal prefix localization (`--causality`)** to pinpoint the step (`Jump.Seq`) where failure probability jumps:
+   - **Causal prefix localization (`--causality`)** to pinpoint the step (`causality.jump.seq`) where failure probability jumps:
      ```bash
      kavach explore .kavach/capsules/*.kavach --bin /tmp/svc --climb --causality --out .kavach/explore-causal --json
      ```
@@ -141,14 +141,14 @@ Never report raw `kavach explore` findings unvetted. Classify **every** finding 
 | --- | --- | --- |
 | `real_bug` | Input is valid per docs/schema, external callers can reach it, and the result contradicts a quotable doc sentence, code assertion, or validated invariant. | Minimize with `kavach shrink` (`kavach_shrink`), verify replay on unpatched code, preserve the shrunk `.kavach` capsule (`kavach promote <capsule> -o testdata/`), and report with citation + repro command. |
 | `rule_bug` | The invariant YAML, `sinks:` metadata (`delivery`, `idempotent`, `dedup_key`), `retry_scope`, `ignore_fields`, or JSONPath misstates the real contract. | Fix `.kavach/invariants.yaml`, re-verify with `kavach rules check --mutate --strict-vacuous`, and re-run `kavach explore`. |
-| `intended` | Docs, spec comments, or existing tests explicitly require or allow this error/drop/retry behaviour. | Acknowledge narrowly with `kavach findings accept "<signature>" --reason "<doc or test citation>"` so future runs mark it `pre_existing`. |
+| `intended` | Docs, spec comments, or existing tests explicitly require or allow this error/drop/retry behaviour. | Acknowledge narrowly with `kavach findings accept "<signature>" --reason "<doc or test citation>"` so future runs mark it `pre-existing`. |
 | `env/clock_rot` | Triggered by `clock_rot_warning`, stale capsule timestamps, missing external tool, or an internal-helper harness lacking caller pre-seeding. | Rerun with `--rebase-timestamps` (for clock rot) or fix the harness/environment; do **not** report as a service bug. |
 
 **Mandatory audit heuristic:**
 > **If a newly written rule fails on more than 10% of schedules or on baseline traffic, audit the rule before blaming the service.** Re-read the docs and downstream sink semantics before assuming the handler is broken.
 
 Before reporting any `real_bug`:
-- Check `status` (`new` vs `pre_existing`) against `.kavach/known-findings.yaml` (`kavach findings list`).
+- Check `status` (`new` vs `pre-existing`) against `.kavach/known-findings.yaml` (`kavach findings list`).
 - Search the project's existing open and closed issues (and recent commits) to confirm it is not already tracked or fixed on `main`.
 - Ensure the failing capsule is minimized cleanly:
   ```bash
@@ -180,6 +180,6 @@ End every hunting campaign with a structured report containing:
 
 1. **Properties Written & Sources:** Each rule in `.kavach/invariants.yaml`, its exact `file:line` or doc quote, and its `kavach rules check --mutate` status.
 2. **Schedules & Coverage:** Seed capsules used, `schedules_run` (standard + `--climb` modes if supported), coverage summary / top `uncovered_handlers`, and any health `warnings` resolved.
-3. **Findings, Verdicts & Triage Bucket:** Every unique finding (`signature`, `kind`, `retry_domain`, `hops` / `jump.seq` if present, `new` vs `pre_existing`), its assigned triage bucket (`real_bug`, `rule_bug`, `intended`, `env/clock_rot`), and issue-search status.
+3. **Findings, Verdicts & Triage Bucket:** Every unique finding (`signature`, `kind`, `retry_domain`, `hops` / `causality.jump.seq` if present, `new` vs `pre-existing`), its assigned triage bucket (`real_bug`, `rule_bug`, `intended`, `env/clock_rot`), and issue-search status.
 4. **Reproducers:** Exact shrunk `.kavach` capsule paths (or `testdata/*.antibody.kavach` from `kavach promote`) and `kavach replay <capsule> --bin <host-cmd>` commands.
 5. **What to Hunt Next:** Uncovered handlers, unexercised rules, or adjacent subsystems to target next.

@@ -148,7 +148,7 @@ kavach explore <capsule>... --bin <host-command> [--invariants FILE] [--budget N
                [--out DIR] [--no-shrink] [--shrink-fields] [--md FILE] [--json]
 ```
 
-Perturbs one or more capsules against a single build across gateway faults, `schrodinger` pre/post-commit outbound faults, `batch_commit_advance`, clock shifts, drops, duplicates, reorderings, and field mutations. Deduplicates by normalized failure signature, classifies `new` vs `pre_existing` against `.kavach/known-findings.yaml`, and auto-shrinks unique findings.
+Perturbs one or more capsules against a single build across gateway faults, `schrodinger` pre/post-commit outbound faults, `batch_commit_advance`, clock shifts, drops, duplicates, reorderings, and field mutations. Deduplicates by normalized failure signature, classifies `new` vs `pre-existing` against `.kavach/known-findings.yaml`, and auto-shrinks unique findings.
 
 ### `kavach shrink`
 

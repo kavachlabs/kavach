@@ -62,7 +62,7 @@ and re-run `kavach explore`.
 - The docs, error comments, OpenAPI spec, or an existing test explicitly state that the observed rejection, status code, error, or drop is intended (for example, rejecting invalid combinations with an explicit domain error, or dropping expired messages past a documented SLA window).
 
 **Actions:**
-1. Record the finding in `.kavach/known-findings.yaml` with an explicit citation so future `kavach explore` runs classify it as `pre_existing` instead of failing CI:
+1. Record the finding in `.kavach/known-findings.yaml` with an explicit citation so future `kavach explore` runs classify it as `pre-existing` instead of failing CI:
    ```bash
    kavach findings accept "<exact-signature>" --reason "Intended per <doc/file:line or test name>"
    ```
@@ -78,14 +78,14 @@ and re-run `kavach explore`.
 - The harness wrapped an internal function without caller-enforced setup, creating impossible states (e.g., nil maps or uninitialized structs that external callers always populate).
 
 **Actions:**
-- **Clock rot:** Rerun with `--rebase-timestamps` (`kavach explore ... --rebase-timestamps`, `kavach shrink ... --rebase-timestamps`, `kavach replay ... --rebase-timestamps`) or virtualize the clock call flagged by `kavach doctor` / `kavach rules scan --kinds clock` through `env.Now()`.
+- **Clock rot:** Rerun with `--rebase-timestamps` (`kavach explore ... --rebase-timestamps`, `kavach replay ... --rebase-timestamps`) or virtualize the clock call flagged by `kavach doctor` / `kavach rules scan --kinds clock` through `env.Now()`.
 - **Harness / environment issue:** Fix the harness boundary or local tooling and rerun. Never report `env/clock_rot` findings as bugs in the service.
 
 ---
 
 ## 2. New vs Pre-Existing & Upstream Issue Check
 
-1. **Local history check:** Check `findings[].status` (`new` vs `pre_existing`) in `kavach explore --json` output and inspect `kavach findings list --json`.
+1. **Local history check:** Check `findings[].status` (`new` vs `pre-existing`) in `kavach explore --json` output and inspect `kavach findings list --json`.
 2. **Repository & issue check:** Before reporting a `real_bug` as newly discovered:
    - Check `git log -n 30 --oneline` to confirm the code under test is current `main` / target commit.
    - Search open and closed upstream issues for the failing symbol, error string, or mechanism:
