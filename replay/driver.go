@@ -97,6 +97,10 @@ func RunHost(j *journal.Journal, command string) (*Result, error) {
 
 // RunHostWith is RunHost with options.
 func RunHostWith(j *journal.Journal, command string, opts Options) (*Result, error) {
+	return runHostWithEnv(j, command, opts, nil)
+}
+
+func runHostWithEnv(j *journal.Journal, command string, opts Options, extraEnv []string) (*Result, error) {
 	words, err := SplitCommand(command)
 	if err != nil {
 		return nil, err
@@ -106,7 +110,7 @@ func RunHostWith(j *journal.Journal, command string, opts Options) (*Result, err
 		opts.RebaseTimestamps = false
 	}
 	genesis := extractGenesis(j)
-	env := hostEnviron(genesis)
+	env := mergeHostEnv(hostEnviron(genesis), extraEnv)
 	return runWithRepeat(opts.Repeat, func(iter int) (*Result, error) {
 		iterOpts := opts
 		if iter > 0 {
@@ -120,6 +124,43 @@ func RunHostWith(j *journal.Journal, command string, opts Options) (*Result, err
 			func(h *host) { h.close() },
 		)
 	})
+}
+
+func mergeHostEnv(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	overrides := make(map[string]string, len(extra))
+	var order []string
+	for _, kv := range extra {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if _, exists := overrides[k]; !exists {
+			order = append(order, k)
+		}
+		overrides[k] = kv
+	}
+	out := make([]string, 0, len(base)+len(order))
+	seen := make(map[string]bool, len(order))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if replacement, ok := overrides[k]; ok {
+			if !seen[k] {
+				out = append(out, replacement)
+				seen[k] = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, k := range order {
+		if !seen[k] {
+			out = append(out, overrides[k])
+		}
+	}
+	return out
 }
 
 // HostPool reuses warm host processes across replay runs that share the same
