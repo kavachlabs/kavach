@@ -16,11 +16,11 @@ import (
 
 // Streaming safety bounds from §8.3.
 const (
-	DefaultMaxCompressedBytes   int64         = 40 << 20 // 40 MiB
+	DefaultMaxCompressedBytes   int64         = 64 << 20 // 64 MiB
 	DefaultMaxUncompressedBytes int64         = 30 << 20 // 30 MiB
 	DefaultMaxFiles                           = 5000
 	DefaultMaxFileBytes         int64         = 1 << 20 // 1 MiB
-	DefaultTarballTimeout       time.Duration = 8 * time.Second
+	DefaultTarballTimeout       time.Duration = 14 * time.Second
 )
 
 var (
@@ -197,6 +197,10 @@ func ReadTarball(ctx context.Context, r io.Reader, opts TarballOptions) (*Tarbal
 			break
 		}
 		if err != nil {
+			if errors.Is(err, ErrCompressedLimitExceeded) && len(entries) > 0 {
+				res.Truncated = true
+				break
+			}
 			if errors.Is(tctx.Err(), context.DeadlineExceeded) {
 				return nil, fmt.Errorf("%w: %v", ErrTarballTimeout, err)
 			}
@@ -263,6 +267,10 @@ func ReadTarball(ctx context.Context, r io.Reader, opts TarballOptions) (*Tarbal
 
 		data, tooBig, err := readBoundedFile(tctx, tr, opts.MaxFileBytes)
 		if err != nil {
+			if errors.Is(err, ErrCompressedLimitExceeded) && len(entries) > 0 {
+				res.Truncated = true
+				break
+			}
 			return nil, err
 		}
 		if tooBig {
