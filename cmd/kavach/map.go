@@ -342,7 +342,11 @@ func cmdMapWithContext(ctx context.Context, u ui, args []string, stdout, stderr 
 			fmt.Fprintf(stdout, "%s%s · %s\n", u.label("fixture", 10), fx.Label, strings.Join(parts, " · "))
 		}
 		for _, ov := range m.Overlays {
-			fmt.Fprintf(stdout, "%s%s · %d lanes\n", u.label("overlays", 10), ov.Mode, len(ov.Lanes))
+			line := fmt.Sprintf("%s · %d lanes", ov.Mode, len(ov.Lanes))
+			if rc := overlayRootCauseLabel(ov); rc != "" {
+				line += " · " + rc
+			}
+			fmt.Fprintf(stdout, "%s%s\n", u.label("overlays", 10), line)
 		}
 		if len(m.Warnings) > 0 {
 			for _, w := range m.Warnings {
@@ -391,4 +395,41 @@ func openInBrowser(target string) error {
 		cmd = exec.Command("xdg-open", target)
 	}
 	return cmd.Start()
+}
+
+func overlayRootCauseLabel(ov kmap.Overlay) string {
+	for _, lane := range ov.Lanes {
+		for _, st := range lane.Stages {
+			isRC := strings.EqualFold(st.Status, "fail")
+			if !isRC && st.Metrics != nil {
+				if b, ok := st.Metrics["root_cause"].(bool); ok && b {
+					isRC = true
+				}
+			}
+			if !isRC {
+				continue
+			}
+			var seqVal any
+			if st.Metrics != nil {
+				if v, ok := st.Metrics["fixture_seq"]; ok {
+					seqVal = v
+				} else if v, ok := st.Metrics["seq"]; ok {
+					seqVal = v
+				}
+			}
+			if seqVal != nil {
+				if st.Verdict != "" {
+					return fmt.Sprintf("root-cause seq %v (%s)", seqVal, st.Verdict)
+				}
+				return fmt.Sprintf("root-cause seq %v", seqVal)
+			}
+			if st.Verdict != "" {
+				return fmt.Sprintf("root-cause %s (%s)", st.Title, st.Verdict)
+			}
+			if st.Title != "" {
+				return fmt.Sprintf("root-cause %s", st.Title)
+			}
+		}
+	}
+	return ""
 }

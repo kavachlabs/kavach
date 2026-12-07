@@ -2,10 +2,12 @@ package kmap
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -388,7 +390,17 @@ func Build(in Input) (*Model, error) {
 					st.Nodes = kept
 				} else if len(st.Runs) > 0 {
 					if f := fixByID[st.Runs[0]]; f != nil {
-						st.Nodes = fallbackStageNodes(f)
+						if ov.Mode == "causality" {
+							if targetSeq, ok := overlayStageTargetSeq(st); ok {
+								if targetSeq > 0 {
+									st.Nodes = stageNodesForSeq(f, targetSeq)
+								}
+							} else {
+								st.Nodes = fallbackStageNodes(f)
+							}
+						} else {
+							st.Nodes = fallbackStageNodes(f)
+						}
 					}
 				}
 				for ii := range st.Items {
@@ -1381,6 +1393,78 @@ func computeNodeStats(m *Model) {
 			}
 		}
 	}
+}
+
+func overlayStageTargetSeq(st *Stage) (uint64, bool) {
+	if st == nil || len(st.Metrics) == 0 {
+		return 0, false
+	}
+	for _, key := range []string{"fixture_seq", "seq"} {
+		raw, ok := st.Metrics[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n >= 0 {
+				return uint64(n), true
+			}
+		case uint64:
+			return v, true
+		case int:
+			if v >= 0 {
+				return uint64(v), true
+			}
+		case int64:
+			if v >= 0 {
+				return uint64(v), true
+			}
+		case float64:
+			if v >= 0 {
+				return uint64(v), true
+			}
+		case string:
+			if n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func stageNodesForSeq(f *Fixture, seq uint64) []string {
+	if f == nil || seq == 0 {
+		return nil
+	}
+	var ordered []Run
+	for _, want := range []string{"recorded", "old", "new"} {
+		for _, r := range f.Runs {
+			if r.Mode == want || r.Build == want {
+				ordered = append(ordered, r)
+			}
+		}
+	}
+	for _, r := range f.Runs {
+		ordered = append(ordered, r)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range ordered {
+		for _, st := range r.Steps {
+			if st.Seq == seq {
+				for _, h := range st.Hits {
+					if !seen[h.Node] {
+						seen[h.Node] = true
+						out = append(out, h.Node)
+					}
+				}
+				if len(out) > 0 {
+					return out
+				}
+			}
+		}
+	}
+	return out
 }
 
 func fallbackStageNodes(f *Fixture) []string {
