@@ -481,7 +481,7 @@ def render_trophies_svg(projects: list[ProjectRecord], site_url: str, with_ages:
     row_step = 34
     grid_top = 98
     grid_bottom = grid_top + len(ordered) * row_step + 12
-    height = grid_bottom + 66
+    height = grid_bottom + 84
 
     plot_x0 = 214.0
     plot_x1 = 696.0
@@ -677,16 +677,21 @@ def render_trophies_svg(projects: list[ProjectRecord], site_url: str, with_ages:
             )
 
     if with_ages:
-        footnote = (
-            "Bug age = oldest line in code_ref (git blame at head_sha) to head_sha commit date. "
-            "Not yet reported upstream; maintainers have not confirmed them."
+        footnote_lines = (
+            "Bug age = oldest line in code_ref (git blame at head_sha) to head_sha commit date.",
+            "Not yet reported upstream; maintainers have not confirmed them.",
         )
     else:
-        footnote = (
-            "Project lifetime and git-blame ages unavailable (clone/blame skipped or timed out). "
-            "Not yet reported upstream; maintainers have not confirmed them."
+        footnote_lines = (
+            "Project lifetime and git-blame ages unavailable (clone/blame skipped or timed out).",
+            "Not yet reported upstream; maintainers have not confirmed them.",
         )
-    parts.append(f'<text x="380" y="{height - 12}" class="footnote middle">{html.escape(footnote)}</text>')
+    parts.append(
+        f'<text x="380" y="{grid_bottom + 54}" class="footnote middle">{html.escape(footnote_lines[0])}</text>'
+    )
+    parts.append(
+        f'<text x="380" y="{grid_bottom + 70}" class="footnote middle">{html.escape(footnote_lines[1])}</text>'
+    )
     parts.append("</g></g></g></g></g></svg>\n")
     return "\n".join(parts)
 
