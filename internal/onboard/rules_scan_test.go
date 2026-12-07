@@ -1730,3 +1730,106 @@ def telemetry_only():
 		t.Errorf("expected 2 wall_clock_expiry_condition findings in py/records.py, got %d (%+v)", pyExpiryCount, rep.Findings)
 	}
 }
+
+func TestScanRulesBatchFramingEquivalenceTransportSuggestion(t *testing.T) {
+	dir := t.TempDir()
+
+	writeFixtureFile(t, dir, "go_batch/consumer.go", `package kafka
+
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func consumeBatch(ctx context.Context, cl *kgo.Client) {
+	fetches := cl.PollFetches(ctx)
+	fetches.EachRecord(func(r *kgo.Record) {
+		_ = r.Value
+	})
+}
+`)
+	writeFixtureFile(t, dir, "go_batch/consumer_test.go", `package kafka
+
+import "github.com/twmb/franz-go/pkg/kgo"
+
+func TestBatchHelper(recs []*kgo.Record) {
+	_ = len(recs)
+}
+`)
+	writeFixtureFile(t, dir, "go_single/consumer.go", `package kafka
+
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func handleSingle(ctx context.Context, r *kgo.Record) error {
+	_ = ctx
+	return nil
+}
+`)
+	writeFixtureFile(t, dir, "ts_batch/consumer.ts", `import { Kafka } from "kafkajs";
+
+export async function run(consumer: any) {
+  await consumer.run({
+    eachBatch: async ({ batch }: any) => {
+      for (const msg of batch.messages) {
+        void msg;
+      }
+    },
+  });
+}
+`)
+	writeFixtureFile(t, dir, "ts_single/consumer.ts", `import { Kafka } from "kafkajs";
+
+export async function run(consumer: any) {
+  await consumer.run({
+    eachMessage: async ({ message }: any) => {
+      void message;
+    },
+  });
+}
+`)
+	writeFixtureFile(t, dir, "rust_batch/consumer.rs", `use rdkafka::consumer::Consumer;
+use rdkafka::message::BorrowedMessage;
+
+pub fn handle_batch(msgs: Vec<BorrowedMessage<'_>>) {
+    let _ = msgs.len();
+}
+`)
+	writeFixtureFile(t, dir, "py_batch/consumer.py", `from confluent_kafka import Consumer
+
+def poll_batch(c: Consumer):
+    msgs = c.consume(num_messages=50, timeout=1.0)
+    return msgs
+`)
+
+	rep, err := ScanRules(dir, []string{RuleKindTransport})
+	if err != nil {
+		t.Fatalf("ScanRules transport: %v", err)
+	}
+	assertValidFindings(t, rep)
+
+	for _, want := range []string{
+		"go_batch/consumer.go",
+		"ts_batch/consumer.ts",
+		"rust_batch/consumer.rs",
+		"py_batch/consumer.py",
+	} {
+		f := hasRuleFinding(rep, RuleKindTransport, RuleIDBatchFramingEquivalence, want)
+		if f == nil {
+			t.Errorf("expected %s suggestion in %s, got findings: %+v", RuleIDBatchFramingEquivalence, want, rep.Findings)
+		} else if !strings.Contains(f.SuggestedRule, "batch_framing_equivalence") {
+			t.Errorf("expected suggested contract to mention batch_framing_equivalence, got %+v", f)
+		}
+	}
+	for _, unwanted := range []string{
+		"go_batch/consumer_test.go",
+		"go_single/consumer.go",
+		"ts_single/consumer.ts",
+	} {
+		if f := hasRuleFinding(rep, RuleKindTransport, RuleIDBatchFramingEquivalence, unwanted); f != nil {
+			t.Errorf("unexpected %s suggestion in %s: %+v", RuleIDBatchFramingEquivalence, unwanted, f)
+		}
+	}
+}

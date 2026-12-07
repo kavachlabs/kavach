@@ -140,7 +140,7 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	rep, err := runRulesCheck(capsules, *bin, invPath, *mutate, *strictVacuous)
+	rep, inconclusive, err := runRulesCheckWithMeta(capsules, *bin, invPath, *mutate, *strictVacuous)
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach rules check: %v\n", err)
 		return exitError
@@ -153,6 +153,9 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 			"passed":          rep.Passed,
 			"summary":         rep.Summary,
 			"rules":           rep.Rules,
+		}
+		if len(inconclusive) > 0 {
+			out["inconclusive"] = inconclusive
 		}
 		if len(rep.LintWarnings) > 0 {
 			out["lint_warnings"] = rep.LintWarnings
@@ -196,6 +199,17 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stdout, "         %s\n", u.paint(r.MutationDetail, ansiRed))
 			}
 		}
+		if len(inconclusive) > 0 {
+			fmt.Fprintln(stdout)
+			fmt.Fprintf(stdout, "%s%s\n", u.label("inconclusive", 12), u.paint(fmt.Sprintf("%d metamorphic check(s) inconclusive", len(inconclusive)), ansiBold, ansiYellow))
+			for _, inc := range inconclusive {
+				target := inc.Rule
+				if inc.Fixture != "" {
+					target += " (" + inc.Fixture + ")"
+				}
+				fmt.Fprintf(stdout, "  %s %s: %s\n", u.paint("["+inc.Code+"]", ansiBold, ansiYellow), u.paint(target, ansiBold), inc.Message)
+			}
+		}
 		if len(rep.LintWarnings) > 0 {
 			fmt.Fprintln(stdout)
 			fmt.Fprintf(stdout, "%s%s\n", u.label("lint", 12), u.paint(fmt.Sprintf("%d consistency warning(s)", len(rep.LintWarnings)), ansiBold, ansiYellow))
@@ -224,28 +238,181 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 }
 
 func runRulesCheck(capsules []string, bin, invPath string, mutate, strictVacuous bool) (*replay.RuleCheckReport, error) {
+	rep, _, err := runRulesCheckWithMeta(capsules, bin, invPath, mutate, strictVacuous)
+	return rep, err
+}
+
+func runRulesCheckWithMeta(capsules []string, bin, invPath string, mutate, strictVacuous bool) (*replay.RuleCheckReport, []replay.InformationalFinding, error) {
 	invFile, err := kconfig.LoadInvariants(invPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	journals := make([]*journal.Journal, len(capsules))
 	for i, c := range capsules {
 		j, err := journal.ReadFile(c)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		journals[i] = j
 	}
 	pool, err := replay.NewHostPool(bin)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer pool.Close()
-	return replay.CheckRules(journals, invFile.Invariants, pool.Run, replay.RuleCheckOptions{
-		Mutate:        mutate,
-		StrictVacuous: strictVacuous,
-		Sinks:         invFile.Sinks,
-	})
+
+	var stdRules, metaRules []kconfig.InvariantRule
+	var stdIndices, metaIndices []int
+	for i, r := range invFile.Invariants {
+		if kconfig.IsMetamorphicKind(r.Kind) {
+			metaRules = append(metaRules, r)
+			metaIndices = append(metaIndices, i)
+		} else {
+			stdRules = append(stdRules, r)
+			stdIndices = append(stdIndices, i)
+		}
+	}
+
+	if len(metaRules) == 0 {
+		rep, err := replay.CheckRules(journals, invFile.Invariants, pool.Run, replay.RuleCheckOptions{
+			Mutate:        mutate,
+			StrictVacuous: strictVacuous,
+			Sinks:         invFile.Sinks,
+		})
+		return rep, nil, err
+	}
+
+	origSet := make(map[*journal.Journal]bool, len(journals))
+	for _, j := range journals {
+		origSet[j] = true
+	}
+	baseCache := make(map[*journal.Journal]*replay.Result, len(journals))
+	memoReplay := func(j *journal.Journal) (*replay.Result, error) {
+		if origSet[j] {
+			if cached, ok := baseCache[j]; ok {
+				return cached, nil
+			}
+		}
+		res, err := pool.Run(j)
+		if err != nil || res == nil {
+			return res, err
+		}
+		if origSet[j] {
+			baseCache[j] = res
+		}
+		return res, nil
+	}
+
+	merged := make([]replay.RuleCheckResult, len(invFile.Invariants))
+	if len(stdRules) > 0 {
+		stdRep, err := replay.CheckRules(journals, stdRules, memoReplay, replay.RuleCheckOptions{
+			Mutate:        mutate,
+			StrictVacuous: strictVacuous,
+			Sinks:         invFile.Sinks,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		for i, rr := range stdRep.Rules {
+			merged[stdIndices[i]] = rr
+		}
+	}
+
+	var allInconclusive []replay.InformationalFinding
+	for mi, r := range metaRules {
+		mrep, err := replay.CheckMetamorphic(journals, capsules, memoReplay, []kconfig.InvariantRule{r})
+		if err != nil {
+			return nil, nil, err
+		}
+		rr := metamorphicRuleCheckResult(r, mrep, len(capsules), mutate, strictVacuous)
+		merged[metaIndices[mi]] = rr
+		allInconclusive = append(allInconclusive, mrep.Inconclusive...)
+	}
+
+	report := &replay.RuleCheckReport{
+		Passed:       true,
+		Rules:        merged,
+		LintWarnings: replay.LintRules(invFile.Sinks, invFile.Invariants),
+	}
+	var holdsCount, vacuousCount, failCleanCount, blindCount int
+	for _, rr := range merged {
+		if !rr.Passed {
+			report.Passed = false
+		}
+		switch rr.Status {
+		case replay.InvariantStatusHolds:
+			holdsCount++
+		case replay.InvariantStatusVacuous, replay.InvariantStatusNotExercised:
+			vacuousCount++
+		case replay.InvariantStatusViolated, "fails-clean", "unevaluated":
+			failCleanCount++
+		}
+		if mutate && rr.MutationStatus == "blind" {
+			blindCount++
+		}
+	}
+	report.Summary = fmt.Sprintf("%d rule(s): %d holds, %d vacuous/not_exercised, %d fails-clean",
+		len(merged), holdsCount, vacuousCount, failCleanCount)
+	if mutate {
+		report.Summary += fmt.Sprintf(", %d blind", blindCount)
+	}
+	if len(allInconclusive) > 0 {
+		report.Summary += fmt.Sprintf(", %d inconclusive", len(allInconclusive))
+	}
+	if len(report.LintWarnings) > 0 {
+		report.Summary += fmt.Sprintf(", %d lint warning(s)", len(report.LintWarnings))
+	}
+	return report, allInconclusive, nil
+}
+
+func metamorphicRuleCheckResult(r kconfig.InvariantRule, mrep *replay.MetamorphicReport, capsuleCount int, mutate, strictVacuous bool) replay.RuleCheckResult {
+	rr := replay.RuleCheckResult{
+		Name:  r.Name,
+		Kind:  r.Kind,
+		Cases: mrep.Checked,
+	}
+	switch {
+	case len(mrep.Violations) > 0:
+		rr.Status = replay.InvariantStatusViolated
+		rr.Passed = false
+		first := mrep.Violations[0]
+		rr.Detail = fmt.Sprintf("[%s] %s: %s", first.Transform, first.Sink, first.Detail)
+		if len(mrep.Violations) > 1 {
+			rr.Detail += fmt.Sprintf(" (+%d more violation(s))", len(mrep.Violations)-1)
+		}
+	case mrep.Checked == 0 && len(mrep.Inconclusive) == 0:
+		rr.Status = replay.InvariantStatusVacuous
+		rr.Passed = !strictVacuous
+		rr.Detail = fmt.Sprintf("rule evaluated 0 applicable inputs across %d capsule(s)", capsuleCount)
+	default:
+		rr.Status = replay.InvariantStatusHolds
+		rr.Passed = true
+		if len(mrep.Inconclusive) > 0 {
+			rr.Detail = formatMetamorphicInconclusiveDetail(mrep.Inconclusive)
+		}
+	}
+	if mutate {
+		rr.MutationStatus = "skipped"
+		rr.MutationDetail = "metamorphic rule evaluates transformed executions directly"
+	}
+	return rr
+}
+
+func formatMetamorphicInconclusiveDetail(items []replay.InformationalFinding) string {
+	total := 0
+	for _, it := range items {
+		c := it.Count
+		if c <= 0 {
+			c = 1
+		}
+		total += c
+	}
+	first := items[0]
+	suffix := ""
+	if len(items) > 1 {
+		suffix = fmt.Sprintf(" (+%d more group(s))", len(items)-1)
+	}
+	return fmt.Sprintf("inconclusive (%d case(s)): %s on %s%s", total, first.Code, first.Sink, suffix)
 }
 
 func splitCommaFlags(vals []string) []string {
