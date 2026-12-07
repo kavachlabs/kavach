@@ -240,7 +240,7 @@ No SDK for your language? Speak the host & recorder wire protocols directly via 
 `kavach init` generates a ready-to-commit `.github/workflows/kavach.yml` (Go or Node 22), or use the composite action directly:
 
 ```yaml
-- uses: kavachlabs/kavach@v0.6.0
+- uses: kavachlabs/kavach@v0.7.0
   with:
     fixtures: .kavach/capsules/*.kavach
     old: ./bin/service-base
