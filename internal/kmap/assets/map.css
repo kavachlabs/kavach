@@ -597,6 +597,16 @@ button, input, select { font: inherit; color: inherit; }
 .card.path-active {
   border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
 }
+.card.root-cause {
+  border-color: var(--c-bug);
+  box-shadow: 0 0 0 3px var(--fail-bg), var(--shadow-card);
+}
+.root-cause-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
 
 .card-head {
   display: flex;
@@ -1244,6 +1254,10 @@ table.data-table th { color: var(--text-2); font-size: 12px; font-weight: 600; }
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
+.stage-card.root-cause {
+  border-color: var(--fail);
+  box-shadow: 0 0 0 2px var(--fail-bg);
+}
 .stage-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
 .stage-title { font-weight: 600; font-size: 12px; line-height: 1.3; }
 .stage-verdict {
@@ -1542,8 +1556,10 @@ table.kd-wt td.d { color: var(--kd-old); font-weight: 600; }
 .kd-cols.ruler span { font-size: 11px; color: var(--kd-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-left: 3px; cursor: pointer; }
 .kd-cols.ruler span b { font-family: var(--font-mono); font-weight: 500; margin-right: 4px; }
 .kd-cols.ruler span.div { color: var(--kd-old); }
+.kd-cols.ruler span.root-cause { color: var(--kd-old); font-weight: 700; text-decoration: underline; }
 .kd-cols.ruler span.cur { color: var(--kd-fg); }
 .kd-cell { height: 28px; border-radius: 5px; background: var(--kd-raise); border: 0; padding: 0 7px; cursor: pointer; position: relative; overflow: hidden; display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--kd-muted); white-space: nowrap; min-width: 0; }
+.kd-cell.root-cause { box-shadow: inset 0 -3px 0 var(--kd-old), inset 0 0 0 1px color-mix(in srgb, var(--kd-old) 45%, transparent); }
 .kd-cell .kd-dotm { width: 5px; height: 5px; border-radius: 50%; background: var(--kd-faint); flex: none; }
 .kd-cell.past .kd-dotm { background: var(--kd-muted); }
 .kd-cell.colcur { box-shadow: inset 0 0 0 1px var(--kd-line-2); background: color-mix(in srgb, var(--kd-raise) 60%, var(--kd-panel)); }

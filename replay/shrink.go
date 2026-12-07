@@ -32,6 +32,10 @@ type ShrinkOptions struct {
 	// TargetFailure overrides the failure string matched by failureMatches.
 	// When empty, it is derived from the initial replay of j.
 	TargetFailure string
+	// Causality enables prefix causality analysis on the shrunk journal.
+	Causality bool
+	// CausalityOptions configures AnalyzeCausality when Causality is true.
+	CausalityOptions CausalityOptions
 }
 
 // ShrinkResult summarizes a deterministic ddmin shrink run.
@@ -49,6 +53,7 @@ type ShrinkResult struct {
 	MinimizedFaults       bool             `json:"minimized_faults"`
 	MinimizedClocks       bool             `json:"minimized_clocks"`
 	MinimizedFields       bool             `json:"minimized_fields"`
+	Causality             *CausalityResult `json:"causality,omitempty"`
 }
 
 type shrinkStep struct {
@@ -253,6 +258,33 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 		return ok, cj, res, nil
 	}
 
+	computeCausality := func(shrunkJ *journal.Journal, cur []shrinkStep) (*CausalityResult, error) {
+		if !opts.Causality || shrunkJ == nil {
+			return nil, nil
+		}
+		cOpts := opts.CausalityOptions
+		if cOpts.InvariantsPath == "" && opts.InvariantsPath != "" {
+			cOpts.InvariantsPath = opts.InvariantsPath
+		}
+		if len(cOpts.Invariants) == 0 && len(opts.Invariants) > 0 {
+			cOpts.Invariants = append([]kconfig.InvariantRule(nil), opts.Invariants...)
+		}
+		causalReplayFn := replayFn
+		if antiLobotomyTarget || opts.BaselineOutputs != nil {
+			if base := baselineFor(cur); len(base) > 0 {
+				causalReplayFn = func(cj *journal.Journal) (*Result, error) {
+					r, err := replayFn(cj)
+					if err != nil || r == nil {
+						return r, err
+					}
+					applyDeclarativeInvariantsWithJournal(r, declRules, base, cj)
+					return r, nil
+				}
+			}
+		}
+		return AnalyzeCausality(shrunkJ, causalReplayFn, cOpts)
+	}
+
 	// Ensure our baseline shrink representation reproduces on the replay function
 	// (if the original journal was recorded with outputs/markers, verify our
 	// stripped variant representation still triggers the same failure).
@@ -264,6 +296,10 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 	} else {
 		// Cannot safely strip recorded outputs/markers without changing replay;
 		// return original journal as minimal.
+		causalRes, err := computeCausality(j, current)
+		if err != nil {
+			return nil, err
+		}
 		return &ShrinkResult{
 			Shrunk:          j,
 			Result:          initRes,
@@ -273,6 +309,7 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 			OriginalRecords: len(j.Records),
 			ShrunkRecords:   len(j.Records),
 			Evaluations:     evalCount,
+			Causality:       causalRes,
 		}, nil
 	}
 
@@ -648,6 +685,11 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 		bestJ = buildCandidateJournal(current, mutationDesc)
 	}
 
+	causalRes, err := computeCausality(bestJ, current)
+	if err != nil {
+		return nil, err
+	}
+
 	return &ShrinkResult{
 		Shrunk:                bestJ,
 		Result:                bestRes,
@@ -662,6 +704,7 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 		MinimizedFaults:       minimizedFaults,
 		MinimizedClocks:       minimizedClocks,
 		MinimizedFields:       minimizedFields,
+		Causality:             causalRes,
 	}, nil
 }
 

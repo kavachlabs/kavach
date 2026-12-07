@@ -510,3 +510,95 @@ func TestAutoSpecWithoutSpecFile(t *testing.T) {
 		t.Error("expected auto edges")
 	}
 }
+
+func TestCausalityOverlayNodeResolutionAndRootCauseHTML(t *testing.T) {
+	dir := t.TempDir()
+	srcFix := filepath.Join("..", "..", "examples", "ledger", "testdata", "null-amount.kavach")
+	fixBytes, err := os.ReadFile(srcFix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixPath := filepath.Join(dir, "null-amount.kavach")
+	if err := os.WriteFile(fixPath, fixBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ovPath := filepath.Join(dir, "causality.overlay.json")
+	ovJSON := `{
+  "kavach_map_overlay": 1,
+  "mode": "causality",
+  "title": "Prefix Causality",
+  "summary": "Jump to failure at seq 32",
+  "source": "kavach shrink --causality",
+  "lanes": [
+    {
+      "id": "causality",
+      "title": "Prefix causality",
+      "stages": [
+        {
+          "id": "prefix-0",
+          "title": "p0",
+          "status": "info",
+          "fixture": "null-amount.kavach",
+          "metrics": {"prefix": 0, "seq": 0, "rate": 0.25, "runs": 16, "failures": 4}
+        },
+        {
+          "id": "prefix-8",
+          "title": "p8 @32",
+          "status": "fail",
+          "verdict": "root_cause",
+          "fixture": "null-amount.kavach",
+          "metrics": {
+            "prefix": 8,
+            "seq": 8,
+            "fixture_seq": 32,
+            "rate": 1.0,
+            "rate_before": 0.25,
+            "rate_after": 1.0,
+            "root_cause": true
+          }
+        }
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(ovPath, []byte(ovJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := Build(Input{
+		Fixtures: []string{fixPath},
+		Overlays: []string{ovPath},
+		MaxData:  128,
+		BaseDir:  dir,
+	})
+	if err != nil {
+		t.Fatalf("Build with causality overlay: %v", err)
+	}
+	if len(m.Overlays) != 1 {
+		t.Fatalf("overlays = %d, want 1", len(m.Overlays))
+	}
+	stages := m.Overlays[0].Lanes[0].Stages
+	if len(stages) != 2 {
+		t.Fatalf("stages = %d, want 2", len(stages))
+	}
+	if len(stages[0].Nodes) != 0 {
+		t.Errorf("prefix-0 should not resolve step nodes, got %v", stages[0].Nodes)
+	}
+	if len(stages[1].Nodes) == 0 {
+		t.Errorf("expected root-cause stage prefix-8 (fixture_seq=32) to resolve stage Nodes automatically, got empty")
+	}
+	if len(m.Warnings) != 0 {
+		t.Errorf("unexpected warnings: %v", m.Warnings)
+	}
+
+	var buf bytes.Buffer
+	if err := RenderHTML(&buf, m); err != nil {
+		t.Fatalf("RenderHTML: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{"root-cause", "root_cause", "Prefix Causality", "fixture_seq"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("rendered HTML missing %q", want)
+		}
+	}
+}
