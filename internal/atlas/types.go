@@ -3,7 +3,7 @@ package atlas
 // Bundle schema & analyzer versions from §5.5.
 const (
 	SchemaVersion   = "2.0"
-	AnalyzerVersion = "atlas-ast-2026.12.2"
+	AnalyzerVersion = "atlas-ast-2026.12.3"
 )
 
 // ProofTier values for BundleV2.ProofTier.

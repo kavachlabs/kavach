@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io/fs"
 	"strings"
@@ -199,6 +201,33 @@ func TestReadTarball_BoundsAndTruncation(t *testing.T) {
 		})
 		if !errors.Is(err, ErrCompressedLimitExceeded) {
 			t.Fatalf("got err=%v, want ErrCompressedLimitExceeded", err)
+		}
+	})
+
+	t.Run("truncates cleanly when compressed stream exceeds MaxCompressedBytes after loading files", func(t *testing.T) {
+		// Build a 256 KiB incompressible payload deterministically so gzip cannot shrink it.
+		var noise bytes.Buffer
+		var counter [8]byte
+		for i := uint64(0); noise.Len() < 256*1024; i++ {
+			binary.LittleEndian.PutUint64(counter[:], i)
+			sum := sha256.Sum256(counter[:])
+			noise.Write(sum[:])
+		}
+		raw := buildTestTarGz(t, []tarSpecEntry{
+			{name: "repo/a.go", body: "package main\nfunc main() {}\n"},
+			{name: "repo/blob.bin", body: noise.String()},
+		})
+		res, err := ReadTarball(context.Background(), bytes.NewReader(raw), TarballOptions{
+			MaxCompressedBytes: int64(len(raw) / 2),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Truncated || res.FilesLoaded < 1 {
+			t.Fatalf("expected clean truncation with >= 1 loaded file, got %+v", res)
+		}
+		if _, err := fs.Stat(res.FS, "a.go"); err != nil {
+			t.Fatalf("expected a.go in truncated MapFS: %v", err)
 		}
 	})
 
