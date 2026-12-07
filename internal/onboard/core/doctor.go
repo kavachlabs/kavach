@@ -237,7 +237,7 @@ func scanRepoFS(fsys fs.FS, rootLabel string, det *Detection, opts scanRepoOptio
 			return nil
 		}
 		name := d.Name()
-		if !opts.skipGo && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+		if !opts.skipGo && strings.HasSuffix(name, ".go") && !isGoTestHelperFile(name) {
 			goFiles = append(goFiles, p)
 		} else if !opts.skipTS && isTSSourceFile(name) {
 			tsFiles = append(tsFiles, p)
@@ -388,6 +388,7 @@ func scanGoFile(
 	}
 
 	fileInHandlerPkg := pathLooksLikeHandler(relPath)
+	hasStateful := hasStatefulDriverMap(seenDrivers)
 
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -399,8 +400,12 @@ func scanGoFile(
 		fnEnd := fset.Position(fn.End()).Line
 
 		// Check whether this function declaration is a handler/processor entrypoint.
-		if kind := classifyHandlerFunc(fn, imports, fileInHandlerPkg); kind != "" {
-			rep.Handlers = append(rep.Handlers, HandlerSite{
+		kind := classifyHandlerFunc(fn, imports, fileInHandlerPkg)
+		if kind == "" {
+			kind = classifyContextQueueOrDBHandler(fn, relPath, hasStateful)
+		}
+		if kind != "" {
+			appendHandler(rep, HandlerSite{
 				File:    relPath,
 				Line:    fnLine,
 				EndLine: fnEnd,
@@ -417,7 +422,7 @@ func scanGoFile(
 			continue
 		}
 
-		isHandlerContext := fn.Name.Name != "main" && fn.Name.Name != "init" &&
+		isHandlerContext := fn.Name.Name != "main" && fn.Name.Name != "init" && !isTestHandlerSymbol(fnName) &&
 			(funcAcceptsContext(fn) || classifyHandlerFunc(fn, imports, fileInHandlerPkg) != "" || fileInHandlerPkg)
 
 		walkFuncBody(fset, fn.Body, fnName, relPath, imports, isHandlerContext, 0, rep, topicSet, routeSet)
@@ -448,16 +453,17 @@ func walkFuncBodySummary(
 		line := fset.Position(call.Pos()).Line
 		if id, ok := sel.X.(*ast.Ident); ok && imports[id.Name] == "net/http" && (method == "HandleFunc" || method == "Handle") && len(call.Args) >= 1 {
 			if pattern, ok := stringLit(call.Args[0]); ok && strings.HasPrefix(pattern, "/") {
-				route := "ANY " + pattern
-				routeSet[route] = true
-				rep.Handlers = append(rep.Handlers, HandlerSite{
+				hName := handlerArgName(call.Args, pattern)
+				if appendHandler(rep, HandlerSite{
 					File:   relPath,
 					Line:   line,
-					Name:   handlerArgName(call.Args, pattern),
+					Name:   hName,
 					Kind:   "http",
 					Route:  pattern,
 					Method: "ANY",
-				})
+				}) {
+					routeSet["ANY "+pattern] = true
+				}
 				return true
 			}
 		}
@@ -466,20 +472,21 @@ func walkFuncBodySummary(
 				return true
 			}
 			if pattern, ok := stringLit(call.Args[0]); ok && strings.HasPrefix(pattern, "/") {
-				route := httpMethod + " " + pattern
-				routeSet[route] = true
-				rep.Handlers = append(rep.Handlers, HandlerSite{
+				hName := handlerArgName(call.Args, pattern)
+				if appendHandler(rep, HandlerSite{
 					File:   relPath,
 					Line:   line,
-					Name:   handlerArgName(call.Args, pattern),
+					Name:   hName,
 					Kind:   "http",
 					Route:  pattern,
 					Method: httpMethod,
-				})
+				}) {
+					routeSet[httpMethod+" "+pattern] = true
+				}
 			}
 		}
 		if strings.HasPrefix(method, "Register") && strings.HasSuffix(method, "Server") && len(call.Args) >= 2 {
-			rep.Handlers = append(rep.Handlers, HandlerSite{
+			appendHandler(rep, HandlerSite{
 				File: relPath,
 				Line: line,
 				Name: method,
@@ -656,16 +663,16 @@ func inspectPkgCall(
 	// 6. net/http top-level route registration.
 	if pkgPath == "net/http" && (method == "HandleFunc" || method == "Handle") && len(call.Args) >= 1 {
 		if pattern, ok := stringLit(call.Args[0]); ok && strings.HasPrefix(pattern, "/") {
-			route := "ANY " + pattern
-			routeSet[route] = true
-			rep.Handlers = append(rep.Handlers, HandlerSite{
+			if appendHandler(rep, HandlerSite{
 				File:   relPath,
 				Line:   line,
 				Name:   handlerArgName(call.Args, pattern),
 				Kind:   "http",
 				Route:  pattern,
 				Method: "ANY",
-			})
+			}) {
+				routeSet["ANY "+pattern] = true
+			}
 		}
 	}
 }
@@ -687,22 +694,22 @@ func inspectMethodCall(
 			return
 		}
 		if pattern, ok := stringLit(call.Args[0]); ok && strings.HasPrefix(pattern, "/") {
-			route := httpMethod + " " + pattern
-			routeSet[route] = true
-			rep.Handlers = append(rep.Handlers, HandlerSite{
+			if appendHandler(rep, HandlerSite{
 				File:   relPath,
 				Line:   line,
 				Name:   handlerArgName(call.Args, pattern),
 				Kind:   "http",
 				Route:  pattern,
 				Method: httpMethod,
-			})
+			}) {
+				routeSet[httpMethod+" "+pattern] = true
+			}
 		}
 	}
 
 	// gRPC service registration: pb.RegisterFooServer(srv, impl)
 	if strings.HasPrefix(method, "Register") && strings.HasSuffix(method, "Server") && len(call.Args) >= 2 {
-		rep.Handlers = append(rep.Handlers, HandlerSite{
+		appendHandler(rep, HandlerSite{
 			File: relPath,
 			Line: line,
 			Name: method,
@@ -720,8 +727,174 @@ func inspectMethodCall(
 	}
 }
 
+func isGoTestHelperFile(name string) bool {
+	lower := strings.ToLower(name)
+	if !strings.HasSuffix(lower, ".go") {
+		return false
+	}
+	return strings.HasSuffix(lower, "_test.go") ||
+		strings.HasPrefix(lower, "test_") ||
+		strings.HasSuffix(lower, "_mock.go") ||
+		strings.HasPrefix(lower, "mock_") ||
+		strings.HasSuffix(lower, "_fake.go") ||
+		strings.HasPrefix(lower, "fake_")
+}
+
+func isTestHandlerSymbol(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "testhandler") ||
+		strings.Contains(lower, "mockhandler") ||
+		strings.Contains(lower, "fakehandler") ||
+		strings.Contains(lower, "slogtest")
+}
+
+func appendHandler(rep *DoctorReport, h HandlerSite) bool {
+	if isTestHandlerSymbol(h.Name) || isTestHandlerSymbol(h.Route) ||
+		isGoTestHelperFile(path.Base(h.File)) || pathHasTestHelperDir(h.File) {
+		return false
+	}
+	rep.Handlers = append(rep.Handlers, h)
+	return true
+}
+
+func hasGoKafkaImport(imports map[string]string) bool {
+	for _, p := range imports {
+		lower := strings.ToLower(p)
+		if strings.Contains(lower, "franz-go") ||
+			strings.Contains(lower, "kafka-go") ||
+			strings.Contains(lower, "sarama") ||
+			strings.Contains(lower, "confluent-kafka-go") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStatefulDriverMap(seen map[string]Driver) bool {
+	for _, d := range seen {
+		if IsStatefulDriver(d) {
+			return true
+		}
+	}
+	return false
+}
+
+func isErrorHelperFile(relPath string) bool {
+	base := strings.ToLower(path.Base(relPath))
+	return base == "error.go" || base == "errors.go"
+}
+
+func isReadOnlyOrLifecycleHelperName(name string) bool {
+	switch name {
+	case "String", "Close", "Stop", "Shutdown", "Wait", "Subscribe", "Unsubscribe", "Watch":
+		return true
+	}
+	for _, prefix := range []string{
+		"Get", "List", "Find", "Fetch", "Read", "Load", "Lookup", "Existing",
+		"Check", "Validate", "Verify", "Is", "Has", "Can", "Should",
+		"Stop", "Close", "Shutdown", "Wait", "Subscribe", "Unsubscribe", "Watch",
+		"Register", "New", "With", "Set", "Remove", "Logger", "Config", "Stats", "Request",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isQueueOrDBHandlerName(name string) bool {
+	switch name {
+	case "Work", "Execute", "Migrate", "MigrateTx",
+		"Insert", "InsertTx", "InsertMany", "InsertManyTx", "InsertManyFast", "InsertManyFastTx",
+		"JobCancel", "JobCancelTx", "JobDelete", "JobDeleteTx", "JobDeleteMany", "JobDeleteManyTx",
+		"JobRetry", "JobRetryTx", "JobUpdate", "JobUpdateTx",
+		"JobSetStateIfRunning", "JobSetStateIfRunningMany", "JobRescueMany", "JobInsertFastMany", "JobCompleteMany":
+		return true
+	}
+	for _, prefix := range []string{"Handle", "Process", "Consume", "Enqueue", "Dispatch", "Complete", "Rescue"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCallInFuncBody(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*ast.CallExpr); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func funcBodyTouchesQueueOrDB(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "Exec", "ExecContext", "Query", "QueryContext", "QueryRow", "QueryRowContext",
+			"Begin", "BeginTx", "Commit", "Create", "Save", "Update", "Updates", "Delete",
+			"Insert", "InsertTx", "InsertMany", "InsertManyTx", "Enqueue", "Publish", "Produce", "ProduceSync",
+			"JobSetStateIfRunning", "JobSetStateIfRunningMany", "JobInsertFastMany", "JobRescueMany",
+			"JobCancel", "JobRetry", "JobDelete", "JobUpdate", "Migrate", "Execute", "Work",
+			"insertMany", "insertManyFast", "jobCancel", "jobDelete", "jobDeleteMany", "jobRetry", "jobUpdate",
+			"migrateUp", "migrateDown", "rescueMany", "handleBatch", "execute":
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func classifyContextQueueOrDBHandler(fn *ast.FuncDecl, relPath string, hasStateful bool) string {
+	if fn.Name == nil || !fn.Name.IsExported() || fn.Name.Name == "main" || fn.Name.Name == "init" || fn.Body == nil {
+		return ""
+	}
+	if isErrorHelperFile(relPath) || isTestHandlerSymbol(formatFuncName(fn)) {
+		return ""
+	}
+	if !funcAcceptsContext(fn) || isReadOnlyOrLifecycleHelperName(fn.Name.Name) {
+		return ""
+	}
+	hasRecv := fn.Recv != nil && len(fn.Recv.List) > 0
+	if !hasRecv && !isQueueOrDBHandlerName(fn.Name.Name) {
+		return ""
+	}
+	if !hasCallInFuncBody(fn.Body) {
+		return ""
+	}
+	if isQueueOrDBHandlerName(fn.Name.Name) || (hasStateful && hasRecv && funcBodyTouchesQueueOrDB(fn.Body)) {
+		return "handler"
+	}
+	return ""
+}
+
 func classifyHandlerFunc(fn *ast.FuncDecl, imports map[string]string, inHandlerPkg bool) string {
 	if fn.Name == nil || fn.Name.Name == "main" || fn.Name.Name == "init" {
+		return ""
+	}
+	if isTestHandlerSymbol(formatFuncName(fn)) {
 		return ""
 	}
 	if fn.Type != nil && fn.Type.Params != nil {
@@ -745,9 +918,10 @@ func classifyHandlerFunc(fn *ast.FuncDecl, imports map[string]string, inHandlerP
 	}
 	name := fn.Name.Name
 	if inHandlerPkg && fn.Name.IsExported() {
+		hasKafka := hasGoKafkaImport(imports)
 		for _, prefix := range []string{"Handle", "Process", "Consume", "StartProcessing", "Serve"} {
 			if strings.HasPrefix(name, prefix) {
-				if strings.Contains(strings.ToLower(name), "event") || strings.Contains(strings.ToLower(name), "consume") || strings.Contains(strings.ToLower(name), "process") {
+				if hasKafka && (strings.Contains(strings.ToLower(name), "event") || strings.Contains(strings.ToLower(name), "consume") || strings.Contains(strings.ToLower(name), "process")) {
 					return "kafka"
 				}
 				return "handler"
@@ -826,6 +1000,8 @@ func exprTypeString(e ast.Expr) string {
 	case *ast.ArrayType:
 		return "[]" + exprTypeString(x.Elt)
 	case *ast.IndexExpr:
+		return exprTypeString(x.X)
+	case *ast.IndexListExpr:
 		return exprTypeString(x.X)
 	default:
 		return ""

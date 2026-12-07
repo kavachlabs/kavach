@@ -130,6 +130,9 @@ func ScanRulesFS(fsys fs.FS, kinds []string) (*RulesScanReport, error) {
 		rep.Counts[k] = 0
 	}
 
+	col := newRuleCollector(active)
+	transport := newTransportTracker()
+
 	var files []string
 	err = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -139,7 +142,7 @@ func ScanRulesFS(fsys fs.FS, kinds []string) (*RulesScanReport, error) {
 			return nil
 		}
 		if d.IsDir() {
-			if p != "." && shouldSkipRulesDir(d.Name()) {
+			if p != "." && (shouldSkipRulesDir(d.Name()) || (!col.wants(RuleKindTests) && isTestSuiteDirName(d.Name()))) {
 				return fs.SkipDir
 			}
 			return nil
@@ -154,23 +157,29 @@ func ScanRulesFS(fsys fs.FS, kinds []string) (*RulesScanReport, error) {
 	}
 	sort.Strings(files)
 
-	col := newRuleCollector(active)
-	transport := newTransportTracker()
-
 	for _, rel := range files {
 		lowerName := strings.ToLower(path.Base(rel))
 		ext := strings.ToLower(path.Ext(lowerName))
 
-		if (ext == ".md" || ext == ".mdx") && !col.wants(RuleKindDocs) {
+		if isRulesTestHelperFile(lowerName, ext) || isTestFixturePath(rel) {
 			continue
 		}
-		if !col.wants(RuleKindTests) {
-			if (ext == ".go" && strings.HasSuffix(lowerName, "_test.go")) ||
-				(isTSRuleFile(lowerName) && isTSTestPath(rel)) ||
-				(ext == ".py" && isPythonTestPath(rel)) ||
-				(ext == ".rs" && isRustTestPath(rel)) {
+
+		isTestFile := (ext == ".go" && strings.HasSuffix(lowerName, "_test.go")) ||
+			(isTSRuleFile(lowerName) && isTSTestPath(rel)) ||
+			(ext == ".py" && isPythonTestPath(rel)) ||
+			(ext == ".rs" && isRustTestPath(rel))
+
+		if pathHasTestSuiteDir(rel) {
+			if !col.wants(RuleKindTests) || !isTestFile {
 				continue
 			}
+		} else if !col.wants(RuleKindTests) && isTestFile {
+			continue
+		}
+
+		if (ext == ".md" || ext == ".mdx") && !col.wants(RuleKindDocs) {
+			continue
 		}
 		if ext == ".json" {
 			switch lowerName {
@@ -289,12 +298,136 @@ func parseRuleKinds(kinds []string) (map[string]bool, []string, error) {
 }
 
 func shouldSkipRulesDir(name string) bool {
-	switch name {
+	switch strings.ToLower(name) {
 	case ".git", "node_modules", "vendor", "dist", "build", "target", ".kavach",
-		".next", ".nuxt", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache":
+		".next", ".nuxt", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
+		"testdata", "coverage", "__mocks__", "__snapshots__":
+		return true
+	}
+	// Keep pure test-suite directories ("test", "tests", "__tests__") walkable
+	// so ScanRulesFS can harvest RuleKindTests cases when requested, while
+	// excluding all test-helper/mock/fixture/e2e directories unconditionally.
+	if isTestHelperDirName(name) && !isTestSuiteDirName(name) {
 		return true
 	}
 	return false
+}
+
+func pathHasTestSuiteDir(relPath string) bool {
+	dir := path.Dir(path.Clean(strings.ReplaceAll(relPath, "\\", "/")))
+	if dir == "." || dir == "" {
+		return false
+	}
+	for _, seg := range strings.Split(dir, "/") {
+		if isTestSuiteDirName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRulesTestHelperFile(lowerName, ext string) bool {
+	if ext == ".go" {
+		return strings.HasPrefix(lowerName, "test_") ||
+			strings.HasSuffix(lowerName, "_mock.go") ||
+			strings.HasPrefix(lowerName, "mock_") ||
+			strings.HasSuffix(lowerName, "_fake.go") ||
+			strings.HasPrefix(lowerName, "fake_")
+	}
+	if isTSRuleFile(lowerName) {
+		stem := strings.TrimSuffix(lowerName, ext)
+		return strings.Contains(lowerName, ".mock.") ||
+			strings.Contains(lowerName, ".fake.") ||
+			strings.HasPrefix(lowerName, "test_") ||
+			strings.HasPrefix(lowerName, "mock_") ||
+			strings.HasPrefix(lowerName, "fake_") ||
+			strings.HasSuffix(stem, "_mock") ||
+			strings.HasSuffix(stem, "_fake")
+	}
+	return false
+}
+
+func isTestFixturePath(relPath string) bool {
+	norm := strings.ToLower(path.Clean(strings.ReplaceAll(relPath, "\\", "/")))
+	for _, prefix := range []string{
+		"rivermigrate/migration/commit_required/",
+		"rivermigrate/migration/alternate/",
+		"rivermigrate/migration/main/",
+	} {
+		if strings.HasPrefix(norm, prefix) || strings.Contains(norm, "/"+prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPlaceholderSQLIdentifier(ident string) bool {
+	s := strings.TrimSpace(ident)
+	if idx := strings.LastIndexByte(s, '.'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.ToLower(strings.Trim(s, `"`+"`"+`'`))
+	switch s {
+	case "foo", "bar", "foobar", "baz", "qux", "quux", "example":
+		return true
+	}
+	return strings.HasPrefix(s, "dummy") ||
+		strings.HasPrefix(s, "test_") ||
+		strings.HasSuffix(s, "_test")
+}
+
+func isTestOnlyStructName(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "testsignal") ||
+		strings.Contains(lower, "testonly") ||
+		strings.HasSuffix(lower, "testconfig") ||
+		strings.HasSuffix(lower, "testopts")
+}
+
+func isNonStateGoFieldName(name string) bool {
+	for _, suffix := range []string{"Mu", "Mutex", "Lock", "RWMutex", "Once", "WaitGroup", "Wg", "Cond"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonStateGoType(expr ast.Expr) bool {
+	for {
+		switch x := expr.(type) {
+		case *ast.StarExpr:
+			expr = x.X
+		case *ast.ArrayType:
+			expr = x.Elt
+		case *ast.ChanType, *ast.FuncType, *ast.MapType:
+			return true
+		default:
+			typeStr := strings.ToLower(strings.TrimSpace(exprTypeString(expr)))
+			if typeStr == "" {
+				return false
+			}
+			switch typeStr {
+			case "bool", "error", "any", "interface{}":
+				return true
+			case "context.context", "context.cancelfunc", "context.cancelcausefunc",
+				"time.time", "time.duration":
+				return true
+			}
+			if strings.HasPrefix(typeStr, "sync.") ||
+				strings.HasPrefix(typeStr, "atomic.") ||
+				strings.HasPrefix(typeStr, "testsignal.") ||
+				strings.HasPrefix(typeStr, "testutil.") ||
+				strings.HasPrefix(typeStr, "testing.") ||
+				strings.HasPrefix(typeStr, "chan ") ||
+				strings.HasPrefix(typeStr, "<-chan ") ||
+				strings.HasPrefix(typeStr, "chan<- ") ||
+				strings.HasPrefix(typeStr, "func(") {
+				return true
+			}
+			return false
+		}
+	}
 }
 
 func isRuleScannableFile(name string) bool {
@@ -610,7 +743,7 @@ func scanGoGenDecl(col *ruleCollector, fset *token.FileSet, decl *ast.GenDecl, r
 			}
 			line := fset.Position(ts.Pos()).Line
 			if col.wants(RuleKindState) && reStateName.MatchString(ts.Name.Name) {
-				if _, isStruct := ts.Type.(*ast.StructType); !isStruct {
+				if _, isStruct := ts.Type.(*ast.StructType); !isStruct && !isNonStateGoType(ts.Type) {
 					col.add(RuleKindState, relPath, line, ConfidenceHigh,
 						fmt.Sprintf("State/status enum type %s", ts.Name.Name),
 						lineAt(lines, line),
@@ -618,12 +751,12 @@ func scanGoGenDecl(col *ruleCollector, fset *token.FileSet, decl *ast.GenDecl, r
 					)
 				}
 			}
-			if st, isStruct := ts.Type.(*ast.StructType); isStruct && st.Fields != nil {
+			if st, isStruct := ts.Type.(*ast.StructType); isStruct && st.Fields != nil && !isTestOnlyStructName(ts.Name.Name) {
 				for _, field := range st.Fields.List {
 					fLine := fset.Position(field.Pos()).Line
-					if col.wants(RuleKindState) {
+					if col.wants(RuleKindState) && !isNonStateGoType(field.Type) {
 						for _, name := range field.Names {
-							if reStateName.MatchString(name.Name) {
+							if reStateName.MatchString(name.Name) && !isNonStateGoFieldName(name.Name) {
 								col.add(RuleKindState, relPath, fLine, ConfidenceMedium,
 									fmt.Sprintf("State field %s.%s (%s)", ts.Name.Name, name.Name, exprTypeString(field.Type)),
 									lineAt(lines, fLine),
@@ -1538,7 +1671,7 @@ func scanSQLRules(col *ruleCollector, relPath, src string) {
 			scanSQLStatementForSchema(col, relPath, st.startLine, st.text, lines)
 		}
 		if col.wants(RuleKindState) {
-			if m := reSQLCreateEnum.FindStringSubmatch(st.text); m != nil {
+			if m := reSQLCreateEnum.FindStringSubmatch(st.text); m != nil && !isPlaceholderSQLIdentifier(m[1]) {
 				col.add(RuleKindState, relPath, st.startLine, ConfidenceHigh,
 					fmt.Sprintf("SQL enum type %s", m[1]),
 					lineAt(lines, st.startLine),
@@ -1821,7 +1954,11 @@ func isTSTestPath(relPath string) bool {
 	return strings.Contains(lower, ".test.") ||
 		strings.Contains(lower, ".spec.") ||
 		strings.Contains(lower, "/__tests__/") ||
-		strings.HasPrefix(lower, "__tests__/")
+		strings.HasPrefix(lower, "__tests__/") ||
+		strings.Contains(lower, "/tests/") ||
+		strings.HasPrefix(lower, "tests/") ||
+		strings.Contains(lower, "/test/") ||
+		strings.HasPrefix(lower, "test/")
 }
 
 func scanTSRules(col *ruleCollector, relPath, src string) {

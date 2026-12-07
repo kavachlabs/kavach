@@ -61,6 +61,11 @@ func isTSSourceFile(name string) bool {
 	if strings.HasSuffix(lower, ".d.ts") ||
 		strings.Contains(lower, ".test.") ||
 		strings.Contains(lower, ".spec.") ||
+		strings.Contains(lower, ".mock.") ||
+		strings.Contains(lower, ".fake.") ||
+		strings.HasPrefix(lower, "test_") ||
+		strings.HasPrefix(lower, "mock_") ||
+		strings.HasPrefix(lower, "fake_") ||
 		strings.HasSuffix(lower, ".config.ts") ||
 		strings.HasSuffix(lower, ".config.js") ||
 		strings.HasSuffix(lower, ".config.mjs") {
@@ -68,6 +73,10 @@ func isTSSourceFile(name string) bool {
 	}
 	for _, ext := range []string{".ts", ".tsx", ".mts", ".js", ".mjs"} {
 		if strings.HasSuffix(lower, ext) {
+			stem := strings.TrimSuffix(lower, ext)
+			if strings.HasSuffix(stem, "_test") || strings.HasSuffix(stem, "_mock") || strings.HasSuffix(stem, "_fake") {
+				return false
+			}
 			return true
 		}
 	}
@@ -261,15 +270,16 @@ func scanTSFile(
 						method = "ANY"
 					}
 					routePath := m[3]
-					routeSet[method+" "+routePath] = true
 					hName := m[4]
 					if hName == "" || isJSKeyword(hName) || hName == "async" {
 						hName = method + " " + routePath
 					}
-					rep.Handlers = append(rep.Handlers, HandlerSite{
+					if appendHandler(rep, HandlerSite{
 						File: relPath, Line: lineNum, Name: hName, Kind: "http",
 						Route: routePath, Method: method,
-					})
+					}) {
+						routeSet[method+" "+routePath] = true
+					}
 				}
 			}
 		}
@@ -277,18 +287,20 @@ func scanTSFile(
 		if isNextApp && strings.Contains(line, "export") {
 			if m := reTSNextAppHandler.FindStringSubmatch(line); m != nil {
 				method := m[1]
-				routeSet[method+" "+nextAppRoute] = true
-				rep.Handlers = append(rep.Handlers, HandlerSite{
+				if appendHandler(rep, HandlerSite{
 					File: relPath, Line: lineNum, Name: method + " " + nextAppRoute, Kind: "http",
 					Route: nextAppRoute, Method: method,
-				})
+				}) {
+					routeSet[method+" "+nextAppRoute] = true
+				}
 			} else if m := reTSNextAppConst.FindStringSubmatch(line); m != nil {
 				method := m[1]
-				routeSet[method+" "+nextAppRoute] = true
-				rep.Handlers = append(rep.Handlers, HandlerSite{
+				if appendHandler(rep, HandlerSite{
 					File: relPath, Line: lineNum, Name: method + " " + nextAppRoute, Kind: "http",
 					Route: nextAppRoute, Method: method,
-				})
+				}) {
+					routeSet[method+" "+nextAppRoute] = true
+				}
 			}
 		}
 
@@ -298,11 +310,12 @@ func scanTSFile(
 				if name == "" {
 					name = "handler"
 				}
-				routeSet["ANY "+nextPagesRoute] = true
-				rep.Handlers = append(rep.Handlers, HandlerSite{
+				if appendHandler(rep, HandlerSite{
 					File: relPath, Line: lineNum, Name: name, Kind: "http",
 					Route: nextPagesRoute, Method: "ANY",
-				})
+				}) {
+					routeSet["ANY "+nextPagesRoute] = true
+				}
 			}
 		}
 
@@ -311,7 +324,7 @@ func scanTSFile(
 			if strings.Contains(line, "eachBatch") {
 				name = "eachBatch"
 			}
-			rep.Handlers = append(rep.Handlers, HandlerSite{
+			appendHandler(rep, HandlerSite{
 				File: relPath, Line: lineNum, Name: name, Kind: "kafka",
 			})
 		}
