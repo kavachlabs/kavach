@@ -30,6 +30,13 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 	outDir := fs.String("out", "", "directory to save shrunk finding .kavach files (default: temp dir when findings occur)")
 	noShrink := fs.Bool("no-shrink", false, "skip automatic ddmin shrinking of unique findings")
 	shrinkFields := fs.Bool("shrink-fields", false, "also minimize JSON payload fields when auto-shrinking")
+	climb := fs.Bool("climb", false, "enable Phase 2 SeedPool hill climbing over passing Phase 1 schedules")
+	climbBudget := fs.Int("climb-budget", 0, "maximum Phase 2 climb schedules to evaluate (default: --budget)")
+	target := fs.String("target", replay.TargetNovelty, "climb feedback target: novelty, margin, or amplification")
+	poolKind := fs.String("pool", replay.PoolHeap, "climb SeedPool strategy: heap or fifo")
+	maxAmplification := fs.Float64("max-amplification", 0, "fail with work_amplification when (gateway calls + emits)/baseline exceeds X (0 disables)")
+	coverMode := fs.String("cover", "", "collect subprocess coverage during exploration: go, node, or auto")
+	causality := fs.Bool("causality", false, "run prefix causality analysis on newly discovered findings")
 	mdOut := fs.String("md", "", "optional path to write a Markdown summary report")
 	asJSON := fs.Bool("json", false, "print exploration report as JSON")
 
@@ -47,6 +54,19 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 	}
 	if *budget < 1 {
 		fmt.Fprintln(stderr, "kavach explore: --budget must be >= 1")
+		return exitUsage
+	}
+	if *climbBudget < 0 {
+		fmt.Fprintln(stderr, "kavach explore: --climb-budget must be >= 0")
+		return exitUsage
+	}
+	if *maxAmplification < 0 {
+		fmt.Fprintln(stderr, "kavach explore: --max-amplification must be >= 0")
+		return exitUsage
+	}
+	normTarget, normPool, normCover, err := normalizeExploreModes(*target, *poolKind, *coverMode)
+	if err != nil {
+		fmt.Fprintf(stderr, "kavach explore: %v\n", err)
 		return exitUsage
 	}
 
@@ -73,6 +93,13 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 		OutDir:            *outDir,
 		NoShrink:          *noShrink,
 		ShrinkFields:      *shrinkFields,
+		Climb:             *climb,
+		ClimbBudget:       *climbBudget,
+		Target:            normTarget,
+		Pool:              normPool,
+		MaxAmplification:  *maxAmplification,
+		Cover:             normCover,
+		Causality:         *causality,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach explore: %v\n", err)
@@ -149,6 +176,11 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 			resLabel = u.paint("FAIL", ansiBold, ansiRed)
 		}
 		fmt.Fprintf(stdout, "%s%s  %s\n", u.label("result", 12), resLabel, rep.Summary)
+		if rep.Climb != nil {
+			fmt.Fprintf(stdout, "%starget=%s · rounds=%d · schedules=%d · seeds=%d · max_hops=%d · best_score=%.3f\n",
+				u.label("climb", 12), rep.Climb.Target, rep.Climb.Rounds, rep.Climb.Schedules,
+				rep.Climb.SeedsInvested, rep.Climb.MaxHopsReached, rep.Climb.BestScore)
+		}
 
 		for _, f := range rep.Findings {
 			col := ansiRed
@@ -163,14 +195,27 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 			if f.RetryDomain != "" {
 				kindDesc += " · " + f.RetryDomain
 			}
-			fmt.Fprintf(stdout, "\n  %s [%s] (%s · %s · hits=%d)\n",
-				u.paint(f.ID, ansiBold, col), u.paint(f.Status, col), kindDesc, stepsInfo, f.HitCount)
+			if f.Hops > 0 {
+				fmt.Fprintf(stdout, "\n  %s [%s] (%s · %s · hops=%d · hits=%d)\n",
+					u.paint(f.ID, ansiBold, col), u.paint(f.Status, col), kindDesc, stepsInfo, f.Hops, f.HitCount)
+			} else {
+				fmt.Fprintf(stdout, "\n  %s [%s] (%s · %s · hits=%d)\n",
+					u.paint(f.ID, ansiBold, col), u.paint(f.Status, col), kindDesc, stepsInfo, f.HitCount)
+			}
 			fmt.Fprintf(stdout, "    signature: %s\n", f.Signature)
 			if f.Mutation != "" {
 				fmt.Fprintf(stdout, "    trigger:   %s\n", f.Mutation)
 			}
 			if f.Reason != "" {
 				fmt.Fprintf(stdout, "    reason:    %s\n", f.Reason)
+			}
+			if f.Causality != nil {
+				if f.Causality.Jump != nil {
+					fmt.Fprintf(stdout, "    causality: jump at seq %d (prefix %d: %.0f%% -> %.0f%% across %d replays)\n",
+						f.Causality.Jump.Seq, f.Causality.Jump.Prefix, f.Causality.Jump.Before*100, f.Causality.Jump.After*100, f.Causality.Replays)
+				} else {
+					fmt.Fprintf(stdout, "    causality: %d point(s), %d replays\n", len(f.Causality.Points), f.Causality.Replays)
+				}
 			}
 			if f.SavedFile != "" {
 				fmt.Fprintf(stdout, "    replay:    kavach replay %s --bin %s\n", f.SavedFile, *bin)
@@ -214,6 +259,21 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout)
 			printInvariantStatsBlock(u, stdout, "invariants", rep.InvariantStats)
 		}
+		if rep.Coverage != nil {
+			fmt.Fprintln(stdout)
+			fmt.Fprintf(stdout, "%s%s · %d/%d blocks (%.1f%%)\n",
+				u.label("coverage", 12), rep.Coverage.Mode, rep.Coverage.BlocksCovered, rep.Coverage.BlocksTotal, rep.Coverage.Pct)
+		}
+		if len(rep.UncoveredHandlers) > 0 {
+			limit := len(rep.UncoveredHandlers)
+			if limit > 10 {
+				limit = 10
+			}
+			fmt.Fprintf(stdout, "%stop %d uncovered handler(s) (of %d)\n", u.label("uncovered", 12), limit, len(rep.UncoveredHandlers))
+			for _, uh := range rep.UncoveredHandlers[:limit] {
+				fmt.Fprintf(stdout, "  %-32s %s:%d (%d uncovered block(s))\n", uh.Func, uh.File, uh.Line, uh.Blocks)
+			}
+		}
 		fmt.Fprintf(stdout, "%s%s\n", u.label("wall", 12), u.paint(fmt.Sprintf("%.1f ms", ms(wall)), ansiYellow))
 	}
 
@@ -221,6 +281,28 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 		return exitPass
 	}
 	return exitFail
+}
+
+func normalizeExploreModes(target, poolKind, cover string) (string, string, string, error) {
+	normTarget := strings.ToLower(strings.TrimSpace(target))
+	switch normTarget {
+	case "", replay.TargetNovelty, replay.TargetMargin, replay.TargetAmplification:
+	default:
+		return "", "", "", fmt.Errorf("unsupported target %q (want novelty, margin, or amplification)", target)
+	}
+	normPool := strings.ToLower(strings.TrimSpace(poolKind))
+	switch normPool {
+	case "", replay.PoolHeap, replay.PoolFifo:
+	default:
+		return "", "", "", fmt.Errorf("unsupported pool %q (want heap or fifo)", poolKind)
+	}
+	normCover := strings.ToLower(strings.TrimSpace(cover))
+	switch normCover {
+	case "", string(replay.CoverageModeGo), string(replay.CoverageModeNode), string(replay.CoverageModeAuto):
+	default:
+		return "", "", "", fmt.Errorf("unsupported cover mode %q (want go, node, or auto)", cover)
+	}
+	return normTarget, normPool, normCover, nil
 }
 
 type exploreCommandParams struct {
@@ -235,6 +317,13 @@ type exploreCommandParams struct {
 	OutDir            string
 	NoShrink          bool
 	ShrinkFields      bool
+	Climb             bool
+	ClimbBudget       int
+	Target            string
+	Pool              string
+	MaxAmplification  float64
+	Cover             string
+	Causality         bool
 }
 
 func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
@@ -252,13 +341,29 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 		}
 		journals[i] = j
 	}
-	pool, err := replay.NewHostPool(p.Bin)
-	if err != nil {
-		return nil, err
+	var replayFn replay.ReplayFunc
+	var covCol *replay.CoverageCollector
+	if p.Cover != "" {
+		coverDir, err := os.MkdirTemp("", "kavach-cover-")
+		if err != nil {
+			return nil, fmt.Errorf("create coverage workdir: %w", err)
+		}
+		defer os.RemoveAll(coverDir)
+		covCol, err = replay.NewCoverageCollector(replay.CoverageMode(p.Cover), coverDir)
+		if err != nil {
+			return nil, err
+		}
+		replayFn = covCol.ReplayFunc(p.Bin, replay.Options{})
+	} else {
+		pool, err := replay.NewHostPool(p.Bin)
+		if err != nil {
+			return nil, err
+		}
+		defer pool.Close()
+		replayFn = pool.Run
 	}
-	defer pool.Close()
 
-	rep, err := replay.ExploreWith(journals, pool.Run, replay.ExploreOptions{
+	rep, err := replay.ExploreWith(journals, replayFn, replay.ExploreOptions{
 		Budget:            p.Budget,
 		Seed:              p.Seed,
 		ExcludeKinds:      p.ExcludeKinds,
@@ -269,6 +374,13 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 		ShrinkFields:      p.ShrinkFields,
 		Parallel:          runtime.NumCPU(),
 		FixtureNames:      p.Capsules,
+		Climb:             p.Climb,
+		ClimbBudget:       p.ClimbBudget,
+		Target:            p.Target,
+		Pool:              p.Pool,
+		MaxAmplification:  p.MaxAmplification,
+		Coverage:          covCol,
+		Causality:         p.Causality,
 	})
 	if err != nil {
 		return nil, err
@@ -329,6 +441,15 @@ func exploreJSONPayload(rep *replay.ExploreReport, bin string, capsules []string
 	}
 	if len(rep.Warnings) > 0 {
 		out["warnings"] = rep.Warnings
+	}
+	if rep.Climb != nil {
+		out["climb"] = rep.Climb
+	}
+	if rep.Coverage != nil {
+		out["coverage"] = rep.Coverage
+	}
+	if len(rep.UncoveredHandlers) > 0 {
+		out["uncovered_handlers"] = rep.UncoveredHandlers
 	}
 	return out
 }

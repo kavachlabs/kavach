@@ -335,6 +335,13 @@ var mcpTools = []map[string]any{
 			"out":               str("directory to save shrunk finding .kavach files"),
 			"no_shrink":         map[string]any{"type": "boolean", "description": "skip automatic ddmin shrinking"},
 			"shrink_fields":     map[string]any{"type": "boolean", "description": "also minimize JSON payload fields during shrinking"},
+			"climb":             map[string]any{"type": "boolean", "description": "enable Phase 2 SeedPool hill climbing across multi-hop perturbations"},
+			"climb_budget":      map[string]any{"type": "integer", "minimum": 1, "description": "max Phase 2 climb schedules to evaluate; defaults to budget"},
+			"target":            map[string]any{"type": "string", "enum": []string{"novelty", "margin", "amplification"}, "description": "climb feedback objective: novelty (default), margin, or amplification"},
+			"pool":              map[string]any{"type": "string", "enum": []string{"heap", "fifo"}, "description": "climb SeedPool strategy: heap (default) or fifo"},
+			"max_amplification": map[string]any{"type": "number", "minimum": 0, "description": "fail with work_amplification when (gateway calls + emits)/baseline exceeds this ratio (0 disables)"},
+			"cover":             map[string]any{"type": "string", "enum": []string{"go", "node", "auto"}, "description": "collect subprocess coverage during exploration"},
+			"causality":         map[string]any{"type": "boolean", "description": "run prefix causality analysis on each newly discovered finding"},
 		}, "fixtures"),
 	},
 	{
@@ -915,6 +922,13 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 		Out              string   `json:"out"`
 		NoShrink         bool     `json:"no_shrink"`
 		ShrinkFields     bool     `json:"shrink_fields"`
+		Climb            bool     `json:"climb"`
+		ClimbBudget      *int     `json:"climb_budget"`
+		Target           string   `json:"target"`
+		Pool             string   `json:"pool"`
+		MaxAmplification float64  `json:"max_amplification"`
+		Cover            string   `json:"cover"`
+		Causality        bool     `json:"causality"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -934,6 +948,20 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 			return nil, errors.New("budget must be >= 1")
 		}
 		budget = *a.Budget
+	}
+	climbBudget := 0
+	if a.ClimbBudget != nil {
+		if *a.ClimbBudget < 1 {
+			return nil, errors.New("climb_budget must be >= 1")
+		}
+		climbBudget = *a.ClimbBudget
+	}
+	if a.MaxAmplification < 0 {
+		return nil, errors.New("max_amplification must not be negative")
+	}
+	target, poolKind, cover, err := normalizeExploreModes(a.Target, a.Pool, a.Cover)
+	if err != nil {
+		return nil, err
 	}
 	var seed int64 = 1
 	if a.Seed != nil {
@@ -959,6 +987,13 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 		OutDir:            a.Out,
 		NoShrink:          a.NoShrink,
 		ShrinkFields:      a.ShrinkFields,
+		Climb:             a.Climb,
+		ClimbBudget:       climbBudget,
+		Target:            target,
+		Pool:              poolKind,
+		MaxAmplification:  a.MaxAmplification,
+		Cover:             cover,
+		Causality:         a.Causality,
 	})
 	if err != nil {
 		return nil, err
