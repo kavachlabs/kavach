@@ -45,8 +45,8 @@ Usage:
   kavach inspect     <fixture> [--json] [--full]
   kavach replay      <fixture> --bin <host-command> [--invariants FILE] [--until <seq>] [--probe <input>]... [--hold] [--rebase-timestamps] [--repeat N] [--json]
   kavach diff        <fixture>... --old <host-command> --new <host-command> [--invariants FILE] [--variants N] [--regressions N] [--without kind,...] [--strict-effect-order] [--rebase-timestamps] [--repeat N] [--keep DIR] [--json]
-  kavach explore     <capsule>... --bin <host-command> [--invariants FILE] [--budget N] [--seed S] [--without kind,...] [--rebase-timestamps] [--known-findings FILE] [--out DIR] [--no-shrink] [--shrink-fields] [--md FILE] [--json]
-  kavach shrink      <fixture> --bin <host-command> [--invariants FILE] [-o out.kavach] [--shrink-fields] [--json]
+  kavach explore     <capsule>... --bin <host-command> [--invariants FILE] [--budget N] [--seed S] [--without kind,...] [--rebase-timestamps] [--known-findings FILE] [--out DIR] [--no-shrink] [--shrink-fields] [--climb] [--climb-budget N] [--target novelty|margin|amplification] [--pool heap|fifo] [--max-amplification X] [--cover go|node|auto] [--causality] [--md FILE] [--json]
+  kavach shrink      <fixture> --bin <host-command> [--invariants FILE] [-o out.kavach] [--shrink-fields] [--causality] [--causality-points N] [--causality-branches N] [--causality-seed S] [--overlay-out FILE] [--json]
   kavach promote     <capsule-or-kar>... [-o OUT] [--invariants FILE] [--json]
   kavach rules       scan|check ...
   kavach findings    accept|list ...
@@ -69,8 +69,10 @@ map.json spec, recorded fixtures, optional --bin/--new replay runs, --diff
 reports and --overlay stage lanes; --watch DIR serves a live auto-refreshing
 map over HTTP/SSE (--listen, default 127.0.0.1:8090; --interval, default 500ms).
 mcp serves kavach_list_incidents, kavach_replay, kavach_time_travel,
-kavach_diff, kavach_contract_show, kavach_contract_check and kavach_map to an
-AI agent as a Model Context Protocol server on stdin/stdout.
+kavach_diff, kavach_contract_show, kavach_contract_check, kavach_map,
+kavach_explore, kavach_shrink, kavach_rules_check, atlas_list_invariants,
+atlas_trace_invariant and atlas_export_contract to an AI agent as a Model
+Context Protocol server on stdin/stdout.
 
 A host command starts a service that runs its own handler under the host
 protocol (SPEC.md section 9), in any language: ./ledger, "python -m ledger",
