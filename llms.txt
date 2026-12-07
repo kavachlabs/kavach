@@ -7,12 +7,16 @@ Start with AGENTS.md. It is the loop to follow and the table of verdicts. Never 
 ## Agent guide
 
 - [AGENTS.md](AGENTS.md): the reproduce, fix, verify loop; building a feature against a contract; every verdict and what to do about it; exit codes; the MCP tools.
+- [skills/README.md](skills/README.md): the six Agent Skills (`kavach-setup`, `kavach-invariants`, `kavach-hunt`, `kavach-fix`, `kavach-implement`, `kavach-verify`) and starter prompts.
+- [skills/kavach-hunt/SKILL.md](skills/kavach-hunt/SKILL.md): autonomous pre-incident bug-hunting campaign with doc-quoted invariants, `kavach dev` seeds, `kavach explore`, 4-bucket triage, and clean-run evolution.
 - [commands/kavach-implement.md](commands/kavach-implement.md): the `/kavach-implement` agent command, contract-first feature work.
 - [INTEGRATING.md](INTEGRATING.md): adding Kavach to a language or service with no SDK, by speaking the recorder and host protocols directly; done when the conformance suites pass.
 
 ## Docs
 
-- [README.md](README.md): quickstart for v0.6.0 driver SDKs (`kavach-go`, `@kavachlabs/*`), CLI quick reference, wallet ledger demo, and CI composite action.
+- [README.md](README.md): Day-0 prompt, OSS bug trophies, quickstart for driver SDKs (`kavach-go`, `@kavachlabs/*`), wallet ledger demo, and CI composite action.
+- [CLI.md](CLI.md): complete `kavach` CLI quick reference and per-command flag reference.
+- [TROPHIES.md](TROPHIES.md): bugs reproduced from `.kavach` capsules and locally fix-verified with `kavach diff` across open-source backends (not yet reported upstream).
 - [SPEC.md](SPEC.md): the journal and fixture format, the fix-verification rules (section 6.1), and the host and recorder protocols (sections 9 and 10).
 - [docs/design/transport-fidelity-and-causal-contracts.md](docs/design/transport-fidelity-and-causal-contracts.md): v0.5 transport-fidelity replay (`kavachkgo` `PartitionLedger`/`WrapCommitLoop`/`WrapPollClient`), unified effect timelines (`reordered_effects`/`--strict-effect-order`), clock-rot protection (`clock_rot_warning`/`--rebase-timestamps`), sink semantics (`sinks:`, `causal_order`, `offset_safety`, `at_least_once_emit`, `retry_scope`), `batch_commit_advance`, and `rules scan --kinds transport,clock`.
 - [MAP.md](MAP.md): `kavach map` usage (including `--watch` live HTTP/SSE map), `map.json` spec, invariant-status semantics, overlay schema, and the `kavach_map` MCP tool.

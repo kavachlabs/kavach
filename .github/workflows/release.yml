@@ -83,6 +83,7 @@ jobs:
           "$tmp/bin/kavach" --version | grep -F "kavach ${VERSION}"
           "$tmp/bin/kavach-recorder" version | grep -F "kavach-recorder/"
           test -f "$tmp/skills/kavach-fix/SKILL.md"
+          test -f "$tmp/skills/kavach-hunt/SKILL.md"
           test -f "$tmp/skills/kavach-implement/SKILL.md"
           test -f "$tmp/skills/kavach-setup/SKILL.md"
           test -f "$tmp/skills/kavach-invariants/SKILL.md"

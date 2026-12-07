@@ -6,7 +6,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/kavachlabs/kavach/main/scripts/install.sh | sh
 #
 # Flags:
-#   --skills-only       Install only the agent skills (kavach-fix, kavach-implement, kavach-setup, kavach-invariants, kavach-verify)
+#   --skills-only       Install only the agent skills (kavach-fix, kavach-hunt, kavach-implement, kavach-setup, kavach-invariants, kavach-verify)
 #   --no-skills         Install only the kavach and kavach-recorder binaries
 #   --version <tag>     Release tag to install, e.g. v0.2.1 (default: latest release)
 #   -h, --help          Show this help message

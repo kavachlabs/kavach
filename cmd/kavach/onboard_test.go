@@ -201,6 +201,18 @@ func TestCmdSkillsAndInstallMCP(t *testing.T) {
 	if !skResp.DryRun || len(skResp.Actions) != 4 {
 		t.Fatalf("unexpected skills dry-run response: %+v", skResp)
 	}
+	if len(skResp.Actions[0].Skills) != 6 {
+		t.Fatalf("expected 6 skills, got %v", skResp.Actions[0].Skills)
+	}
+	hasHunt := false
+	for _, s := range skResp.Actions[0].Skills {
+		if s == "kavach-hunt" {
+			hasHunt = true
+		}
+	}
+	if !hasHunt {
+		t.Fatalf("expected kavach-hunt in skills list: %v", skResp.Actions[0].Skills)
+	}
 
 	// Real install into a temp dir.
 	dst := filepath.Join(t.TempDir(), "skills")
@@ -210,6 +222,12 @@ func TestCmdSkillsAndInstallMCP(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dst, "kavach-setup", "SKILL.md")); err != nil {
 		t.Fatalf("expected installed kavach-setup/SKILL.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "kavach-hunt", "SKILL.md")); err != nil {
+		t.Fatalf("expected installed kavach-hunt/SKILL.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "kavach-hunt", "references", "triage.md")); err != nil {
+		t.Fatalf("expected installed kavach-hunt/references/triage.md: %v", err)
 	}
 
 	// install-mcp --dry-run does not create file.
