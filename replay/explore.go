@@ -529,6 +529,40 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 			report.Passed = false
 		}
 
+		var causalityRes *CausalityResult
+		if opts.Causality && status == FindingStatusNew && findingJ != nil && cand.kind != KindWorkAmplification {
+			copts := opts.CausalityOptions
+			if copts.Seed == 0 {
+				copts.Seed = seed
+			}
+			if len(copts.ExcludeKinds) == 0 && len(opts.ExcludeKinds) > 0 {
+				copts.ExcludeKinds = append([]string(nil), opts.ExcludeKinds...)
+			}
+			causalityReplayFn := replayFn
+			if (cand.retryDomain != "" || len(sinks) > 0) && !isAntiLobotomyFailure(failureOf(findingRes), declRules) {
+				copts.InvariantsPath = ""
+				copts.Invariants = nil
+				causalityReplayFn = func(cj *journal.Journal) (*Result, error) {
+					r, rErr := replayFn(cj)
+					if rErr != nil || r == nil {
+						return r, rErr
+					}
+					_ = evaluateExploreResult(r, cj, cand.retryDomain, declRules, sinks, ignoreFieldsBySink, cand.shrinkBaseline, cand.fixture)
+					return r, nil
+				}
+			} else {
+				if copts.InvariantsPath == "" {
+					copts.InvariantsPath = opts.InvariantsPath
+				}
+				if len(copts.Invariants) == 0 && len(opts.Invariants) > 0 {
+					copts.Invariants = opts.Invariants
+				}
+			}
+			if cr, cErr := AnalyzeCausality(findingJ, causalityReplayFn, copts); cErr == nil && cr != nil {
+				causalityRes = cr
+			}
+		}
+
 		id := fmt.Sprintf("finding-%02d", len(report.Findings)+1)
 		f := ExploreFinding{
 			ID:            id,
@@ -549,6 +583,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 			Shrunk:        wasShrunk,
 			ShrinkEvals:   shrinkEvals,
 			Hops:          cand.hops,
+			Causality:     causalityRes,
 			Journal:       findingJ,
 			Result:        findingRes,
 		}
@@ -594,8 +629,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		}
 		baselines[ji] = newExploreBaseline(baseRes, baseBaseline, len(origSteps))
 		if opts.Coverage != nil {
-			// Phase E wires baseRes.Coverage here once swarm/coverage is merged.
-			_ = opts.Coverage.Novelty(nil)
+			_ = opts.Coverage.Novelty(baseRes.Coverage)
 		}
 		if opts.Climb && target == TargetNovelty {
 			seedBaselineTimelines(seenTimelines, baseRes)
@@ -644,6 +678,10 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		aggStats.observe(res.InvariantStats)
 		for _, inf := range suppressed {
 			infoAgg.add(inf)
+		}
+		covNovelty := 0
+		if opts.Coverage != nil {
+			covNovelty = opts.Coverage.Novelty(res.Coverage)
 		}
 
 		base := baselines[c.baseIdx]
@@ -720,7 +758,7 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		if !opts.Climb {
 			return Feedback{}, true, nil
 		}
-		fb := scoreExploreFeedback(target, res, base, c.basePrefixLen, declRules, seenTimelines, opts.Coverage)
+		fb := scoreExploreFeedback(target, res, base, c.basePrefixLen, declRules, seenTimelines, covNovelty)
 		return fb, true, nil
 	}
 
@@ -909,6 +947,110 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		report.Climb = climbStats
 	}
 
+	// Run opt-in metamorphic rules once over workJournals when present.
+	var metaInconclusive []InformationalFinding
+	var metaRules []kconfig.InvariantRule
+	for _, r := range declRules {
+		if kconfig.IsMetamorphicKind(r.Kind) {
+			metaRules = append(metaRules, r)
+		}
+	}
+	if len(metaRules) > 0 {
+		fixtureNames := make([]string, len(workJournals))
+		for i := range workJournals {
+			fixtureNames[i] = fixtureNameFor(i)
+		}
+		metaReplayFn := replayFn
+		if opts.Coverage != nil {
+			metaReplayFn = func(mj *journal.Journal) (*Result, error) {
+				r, mErr := replayFn(mj)
+				if r != nil {
+					_ = opts.Coverage.Novelty(r.Coverage)
+				}
+				return r, mErr
+			}
+		}
+		metaRep, err := CheckMetamorphic(workJournals, fixtureNames, metaReplayFn, metaRules)
+		if err != nil {
+			return nil, fmt.Errorf("kavach: metamorphic check: %w", err)
+		}
+		violCountByRule := map[string]int{}
+		firstViolByRule := map[string]MetamorphicViolation{}
+		for _, v := range metaRep.Violations {
+			violCountByRule[v.Rule]++
+			if _, exists := firstViolByRule[v.Rule]; !exists {
+				firstViolByRule[v.Rule] = v
+			}
+			report.TotalFailures++
+			sig := fmt.Sprintf("metamorphic(%s): %s", v.Rule, NormalizeSignatureText(v.Detail))
+			if idx, dup := seenSigs[sig]; dup {
+				report.Findings[idx].HitCount++
+				continue
+			}
+			origSteps := 0
+			if v.Journal != nil {
+				if _, _, vs, vErr := variantSource(v.Journal); vErr == nil {
+					origSteps = len(vs)
+				}
+			}
+			status := FindingStatusNew
+			reason := ""
+			if r, ok := matchKnown(sig, v.Fixture); ok {
+				status = FindingStatusPreExisting
+				reason = r
+				report.PreExisting++
+			} else {
+				report.NewFindings++
+				report.Passed = false
+			}
+			id := fmt.Sprintf("finding-%02d", len(report.Findings)+1)
+			f := ExploreFinding{
+				ID:            id,
+				Signature:     sig,
+				Status:        status,
+				Reason:        reason,
+				Fixture:       v.Fixture,
+				Mutation:      v.Transform,
+				Kind:          "metamorphic",
+				Failure:       sig,
+				Verdict:       fmt.Sprintf("metamorphic(%s)", v.Rule),
+				Detail:        v.Detail,
+				HitCount:      1,
+				OriginalSteps: origSteps,
+				ShrunkSteps:   origSteps,
+				Journal:       v.Journal,
+			}
+			seenSigs[sig] = len(report.Findings)
+			report.Findings = append(report.Findings, f)
+		}
+		incCountByRule := map[string]int{}
+		for _, inf := range metaRep.Inconclusive {
+			if inf.Rule != "" {
+				incCountByRule[inf.Rule] += max(1, inf.Count)
+			}
+		}
+		metaInconclusive = append(metaInconclusive, metaRep.Inconclusive...)
+		for _, r := range metaRules {
+			st := aggStats.byKey[r.Name]
+			if st == nil {
+				continue
+			}
+			if vc := violCountByRule[r.Name]; vc > 0 {
+				st.Status = InvariantStatusViolated
+				st.Cases = vc
+				st.Detail = firstViolByRule[r.Name].Detail
+			} else if ic := incCountByRule[r.Name]; ic > 0 {
+				st.Status = InvariantStatusHolds
+				st.Cases = ic
+				st.Detail = ""
+			} else if metaRep.Checked > 0 {
+				st.Status = InvariantStatusHolds
+				st.Cases = metaRep.Checked
+				st.Detail = ""
+			}
+		}
+	}
+
 	// Step 3: Identify any known findings that were not observed (fixed).
 	if knownFile != nil {
 		scannedSet := map[string]bool{}
@@ -935,6 +1077,9 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 	}
 
 	report.Informational, report.SuppressedDuplicates = infoAgg.finalize()
+	if len(metaInconclusive) > 0 {
+		report.Informational = append(report.Informational, metaInconclusive...)
+	}
 	report.UniqueFindings = len(report.Findings)
 	report.FixedFindings = len(report.Fixed)
 	report.InvariantStats = aggStats.finalize()
@@ -943,6 +1088,12 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		sum := opts.Coverage.Summary()
 		report.Coverage = &sum
 		report.UncoveredHandlers = opts.Coverage.Uncovered(0)
+		for _, w := range opts.Coverage.Warnings() {
+			report.Warnings = appendUniqueWarnings(report.Warnings, Warning{
+				Code:    "coverage_warning",
+				Message: w,
+			})
+		}
 	}
 	report.Summary = fmt.Sprintf("%d schedule(s) across %d capsule(s): %d unique finding(s) (%d new, %d pre-existing, %d fixed)",
 		report.SchedulesRun, report.CapsulesScanned, report.UniqueFindings, report.NewFindings, report.PreExisting, report.FixedFindings)
@@ -1391,7 +1542,7 @@ func scoreExploreFeedback(
 	basePrefixLen int,
 	declRules []kconfig.InvariantRule,
 	seenTimelines map[string]bool,
-	coverage *CoverageCollector,
+	covNovelty int,
 ) Feedback {
 	if res == nil {
 		return Feedback{}
@@ -1426,10 +1577,7 @@ func scoreExploreFeedback(
 				newCount++
 			}
 		}
-		if coverage != nil {
-			// Phase E wires res.Coverage here once swarm/coverage is merged.
-			newCount += coverage.Novelty(nil)
-		}
+		newCount += covNovelty
 		return Feedback{
 			Valid: true,
 			Score: float64(newCount),

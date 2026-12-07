@@ -349,11 +349,14 @@ var mcpTools = []map[string]any{
 		"title":       "Shrink a failing fixture",
 		"description": "Deterministically minimize a failing .kavach fixture using ddmin while preserving the exact failure class (steps, redundant gateway faults, redundant clock shifts, and optionally JSON payload fields).",
 		"inputSchema": obj(map[string]any{
-			"fixture":       str("path to the failing .kavach fixture"),
-			"bin":           str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
-			"invariants":    str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
-			"out":           str("optional output path to write the shrunk .kavach fixture"),
-			"shrink_fields": map[string]any{"type": "boolean", "description": "also minimize JSON payload fields using ddmin"},
+			"fixture":            str("path to the failing .kavach fixture"),
+			"bin":                str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
+			"invariants":         str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
+			"out":                str("optional output path to write the shrunk .kavach fixture"),
+			"shrink_fields":      map[string]any{"type": "boolean", "description": "also minimize JSON payload fields using ddmin"},
+			"causality":          map[string]any{"type": "boolean", "description": "run prefix causality analysis on the shrunk fixture"},
+			"causality_points":   map[string]any{"type": "integer", "description": "initial prefix points spread over 0..N for causality (default 8)"},
+			"causality_branches": map[string]any{"type": "integer", "description": "perturbed continuations per prefix for causality (default 16)"},
 		}, "fixture"),
 	},
 	{
@@ -1003,11 +1006,14 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 
 func mcpShrink(raw json.RawMessage) (map[string]any, error) {
 	var a struct {
-		Fixture      string `json:"fixture"`
-		Bin          string `json:"bin"`
-		Invariants   string `json:"invariants"`
-		Out          string `json:"out"`
-		ShrinkFields bool   `json:"shrink_fields"`
+		Fixture           string `json:"fixture"`
+		Bin               string `json:"bin"`
+		Invariants        string `json:"invariants"`
+		Out               string `json:"out"`
+		ShrinkFields      bool   `json:"shrink_fields"`
+		Causality         bool   `json:"causality"`
+		CausalityPoints   int    `json:"causality_points"`
+		CausalityBranches int    `json:"causality_branches"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -1021,13 +1027,28 @@ func mcpShrink(raw json.RawMessage) (map[string]any, error) {
 	if a.Bin == "" {
 		return nil, errors.New("no host command: pass bin or set KAVACH_BIN")
 	}
+	if a.CausalityPoints < 0 {
+		return nil, errors.New("causality_points must not be negative")
+	}
+	if a.CausalityBranches < 0 {
+		return nil, errors.New("causality_branches must not be negative")
+	}
 	invPath := resolveInvariantsPath(a.Invariants, a.Fixture)
 	start := time.Now()
-	sr, err := runShrinkCommand(a.Fixture, a.Bin, invPath, a.Out, a.ShrinkFields)
+	sr, err := runShrinkCommandWithOptions(shrinkCommandOptions{
+		Fixture:           a.Fixture,
+		Bin:               a.Bin,
+		InvariantsPath:    invPath,
+		OutPath:           a.Out,
+		ShrinkFields:      a.ShrinkFields,
+		Causality:         a.Causality,
+		CausalityPoints:   a.CausalityPoints,
+		CausalityBranches: a.CausalityBranches,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"fixture":                 a.Fixture,
 		"out_file":                a.Out,
 		"failure":                 sr.Failure,
@@ -1043,7 +1064,11 @@ func mcpShrink(raw json.RawMessage) (map[string]any, error) {
 		"minimized_clocks":        sr.MinimizedClocks,
 		"minimized_fields":        sr.MinimizedFields,
 		"wall_ms":                 ms(time.Since(start)),
-	}, nil
+	}
+	if sr.Causality != nil {
+		out["causality"] = sr.Causality
+	}
+	return out, nil
 }
 
 func mcpRulesCheck(raw json.RawMessage) (map[string]any, error) {

@@ -175,3 +175,64 @@ func TestExploreCLIWorkAmplification(t *testing.T) {
 		t.Fatalf("expected %s in output:\n%s", replay.KindWorkAmplification, out)
 	}
 }
+
+func TestExploreCLICoverCausalityAndMCPShrinkCausality(t *testing.T) {
+	work := t.TempDir()
+	ledgerCov := filepath.Join(work, "ledger-cov")
+	buildCmd := exec.Command("go", "build", "-cover", "-o", ledgerCov, "../../examples/ledger/sdk")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build -cover ledger: %v\n%s", err, out)
+	}
+
+	// Text mode --cover go prints coverage summary and top uncovered handlers.
+	code, txtOut, txtErr := runCLI(t, "explore", fixture, "--bin", ledgerCov, "--cover", "go", "--budget", "4", "--no-shrink")
+	if code != exitFail {
+		t.Fatalf("explore --cover go text exit=%d:\n%s%s", code, txtOut, txtErr)
+	}
+	for _, want := range []string{"coverage", "uncovered", "blocks"} {
+		if !strings.Contains(txtOut, want) {
+			t.Errorf("explore --cover text missing %q:\n%s", want, txtOut)
+		}
+	}
+
+	// JSON mode --cover go --causality includes coverage, uncovered_handlers, and findings[].causality.
+	code, jsonOut, jsonErr := runCLI(t, "explore", fixture, "--bin", ledgerCov, "--cover", "go", "--causality", "--budget", "4", "--no-shrink", "--json")
+	if code != exitFail {
+		t.Fatalf("explore --cover go --causality json exit=%d:\n%s%s", code, jsonOut, jsonErr)
+	}
+	var expMap map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &expMap); err != nil {
+		t.Fatalf("unmarshal json: %v\n%s", err, jsonOut)
+	}
+	if expMap["coverage"] == nil || expMap["uncovered_handlers"] == nil {
+		t.Fatalf("expected coverage and uncovered_handlers in JSON: %s", jsonOut)
+	}
+	findings := expMap["findings"].([]any)
+	f0 := findings[0].(map[string]any)
+	if f0["causality"] == nil {
+		t.Fatalf("expected findings[0].causality populated with --causality: %v", f0)
+	}
+
+	// MCP kavach_shrink exposes causality args in tools/list and returns causality when requested.
+	listResp := mcpSession(t, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)[0]
+	tools := listResp["result"].(map[string]any)["tools"].([]any)
+	for _, rawTool := range tools {
+		tm := rawTool.(map[string]any)
+		if tm["name"] == "kavach_shrink" {
+			props := tm["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			for _, wantProp := range []string{"causality", "causality_points", "causality_branches"} {
+				if _, ok := props[wantProp]; !ok {
+					t.Errorf("MCP kavach_shrink missing property %q", wantProp)
+				}
+			}
+		}
+	}
+
+	resps := mcpSession(t,
+		call(1, "kavach_shrink", `{"fixture":`+itoaStr(fixture)+`,"bin":`+itoaStr(ledgerCov)+`,"invariants":"none","causality":true,"causality_points":4,"causality_branches":4}`),
+	)
+	sc, txt, isErr := toolOutput(t, resps[0])
+	if isErr || sc["causality"] == nil {
+		t.Fatalf("mcp kavach_shrink causality unexpected: err=%v %s", isErr, txt)
+	}
+}
