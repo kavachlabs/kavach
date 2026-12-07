@@ -113,17 +113,17 @@ Seed quality rules:
    Note that `kavach explore` defaults `--seed 1` for reproducible runs; run additional seeds (`--seed 2`, `--seed 3`) or higher `--budget` once the initial pass stabilizes.
 
 2. **Targeted exploration modes** *(requires `kavach >= 0.7`; check `kavach explore --help` first and skip any flag that is unknown on your installed binary)*:
-   - **Hill-climbing (`--climb`)** across multi-hop compound schedules:
+   - **Hill-climbing (`--climb`)** across multi-hop compound schedules (tune with `--climb-budget N`, `--pool heap|fifo`, `--max-amplification X`):
      ```bash
      kavach explore .kavach/capsules/*.kavach --bin /tmp/svc --climb --target margin --out .kavach/explore-margin --json
      kavach explore .kavach/capsules/*.kavach --bin /tmp/svc --climb --target novelty --out .kavach/explore-novelty --json
-     kavach explore .kavach/capsules/*.kavach --bin /tmp/svc --climb --target amplification --out .kavach/explore-amp --json
+     kavach explore .kavach/capsules/*.kavach --bin /tmp/svc --climb --target amplification --max-amplification 2.0 --out .kavach/explore-amp --json
      ```
-   - **Coverage-guided exploration (`--cover go|node`)** to surface `uncovered_handlers` and boost novelty:
+   - **Coverage-guided exploration (`--cover go|node|auto`)** to surface `uncovered_handlers` and boost novelty:
      ```bash
      kavach explore .kavach/capsules/*.kavach --bin /tmp/svc-cover --climb --target novelty --cover go --out .kavach/explore-cover --json
      ```
-   - **Causal prefix localization (`--causality`)** to pinpoint the step (`causality.jump.seq`) where failure probability jumps:
+   - **Causal prefix localization (`--causality`)** to pinpoint the step (`causality.jump.seq`) where failure probability jumps (or run `kavach shrink <finding.kavach> --bin /tmp/svc --causality --overlay-out causality.overlay.json` and highlight `root-cause seq` in `kavach map --overlay causality.overlay.json`):
      ```bash
      kavach explore .kavach/capsules/*.kavach --bin /tmp/svc --climb --causality --out .kavach/explore-causal --json
      ```
@@ -168,7 +168,7 @@ When `kavach explore` finishes with `passed: true` (zero `new` findings), do **n
    - If `early_validation_discard` fires, field mutations are failing shallow request parsing before reaching business logic — record seeds with valid enums, realistic IDs, and rich multi-record batches.
    - If `low_effect_diversity` fires or `uncovered_handlers` lists critical code paths, record capsules targeting those specific endpoints, error branches, and state transitions.
 3. **Add a new invariant on the same code:**
-   Adding a fresh oracle (e.g., `causal_order`, `offset_safety`, `conservation`, or `at_least_once_emit` on a secondary sink) regularly catches bugs on the first run that existing oracles miss even with 5x the budget.
+   Adding a fresh oracle (e.g., `causal_order`, `offset_safety`, `conservation`, `at_least_once_emit`, or metamorphic `batch_framing_equivalence` / `fault_absorption_equivalence`) regularly catches bugs on the first run that existing oracles miss even with 5x the budget.
 4. **Pivot after two clean rounds with flat coverage:**
    If two consecutive rounds produce 0 new findings and neither `uncovered_handlers` nor exercised `invariant_stats` improves, pivot to another handler, queue consumer, or subsystem.
 

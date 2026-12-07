@@ -39,7 +39,7 @@ claude mcp add kavach -- kavach mcp
 | Skill | When to use | Primary tools used |
 | --- | --- | --- |
 | [`kavach-setup`](./kavach-setup/SKILL.md) | Onboard a service with v0.2 zero-`memrepo` driver capture (`kavach init`, `kavach doctor`, `github.com/kavachlabs/kavach-go`, `@kavachlabs/*`) in Go or TypeScript/Node 22, or wire a scoped `kavach-host` harness across 13 languages. | `kavach init`, `kavach doctor`, `kavach dev`, `kavach map`, `kavach replay`, `kavach diff` |
-| [`kavach-invariants`](./kavach-invariants/SKILL.md) | Declare zero-boilerplate rules in `.kavach/invariants.yaml` (`at_most_once_emit`, `anti_lobotomy`, `non_negative`, `conservation`) and optional code invariants (`kv.Invariant` / `kv.invariant`), then falsify each one in milliseconds against 1-line mutants. | `.kavach/invariants.yaml`, `.kavach/plan/invariants.md`, `kavach replay`, `kavach diff` |
+| [`kavach-invariants`](./kavach-invariants/SKILL.md) | Declare zero-boilerplate rules in `.kavach/invariants.yaml` (`at_most_once_emit`, `anti_lobotomy`, `non_negative`, `conservation`, `batch_framing_equivalence`, `fault_absorption_equivalence`) and optional code invariants (`kv.Invariant` / `kv.invariant`), then falsify each one in milliseconds against 1-line mutants. | `.kavach/invariants.yaml`, `.kavach/plan/invariants.md`, `kavach rules check`, `kavach replay`, `kavach diff` |
 | [`kavach-hunt`](./kavach-hunt/SKILL.md) | Run an autonomous pre-incident bug-hunting campaign: write 3-5 doc-quoted invariants, falsify them with `kavach rules check --mutate --strict-vacuous`, record seed flows with `kavach dev`, run `kavach explore`, and triage every finding through a 4-bucket gate. | `kavach rules scan`, `kavach rules check`, `kavach dev`, `kavach explore`, `kavach shrink`, `kavach promote` (`kavach_rules_check`, `kavach_explore`, `kavach_shrink`) |
 | [`kavach-fix`](./kavach-fix/SKILL.md) | Fix a production incident recorded in a `*.kavach` fixture and prove the patch survives 10+ incident variants and 48 neighbour regression variants (`verdict: "fixed"`). | `kavach inspect`, `kavach replay`, `kavach diff` (`kavach_list_incidents`, `kavach_replay`, `kavach_diff`) |
 | [`kavach-implement`](./kavach-implement/SKILL.md) | Build a new feature contract-first: record baseline + feature traffic, declare spec invariants, pause for human `kavach contract approve`, and iterate until `kavach contract check` returns `pass`. | `kavach contract init`, `kavach contract show`, `kavach contract check` (`kavach_contract_show`, `kavach_contract_check`) |
@@ -103,8 +103,8 @@ All six skills work with both the `kavach` CLI and the `kavach mcp` Model Contex
 - `kavach_replay` — reproduce an incident or variant in microseconds (`still_failing@N`, `ok`)
 - `kavach_time_travel` — pause replay at `--until <seq>` and probe live state
 - `kavach_diff` — compare `--old` and `--new` across incident perturbations and 48 regression variants (`fixed`, `variant_failed(K)@N`, `regressed(K)@N`)
-- `kavach_explore` — proactively perturb recorded capsules across retries, faults, clocks, and boundary mutations, deduplicating and shrinking findings
-- `kavach_shrink` — minimize any failing `.kavach` capsule with delta debugging (`ddmin`)
+- `kavach_explore` — proactively perturb recorded capsules across retries, faults, clocks, and boundary mutations (with optional `--climb`, `--cover`, `--max-amplification`, and `--causality`), deduplicating and shrinking findings
+- `kavach_shrink` — minimize any failing `.kavach` capsule with delta debugging (`ddmin`) and optional prefix causality analysis (`causality`)
 - `kavach_rules_check` — validate `.kavach/invariants.yaml` rules for vacuity and mutation sensitivity
 - `kavach_contract_show` — inspect a feature contract and lock status before human approval
 - `kavach_contract_check` — verify a candidate feature build against an approved contract (`pass`, `regression@N`, `unreached@N`, `variant_failed(K)@N`)

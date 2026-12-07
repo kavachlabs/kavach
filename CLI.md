@@ -16,11 +16,11 @@ Complete command and flag reference for `kavach`.
 | `kavach promote <capsule\|bundle.kar>...` | Promotes `.kavach` capsules or `.kar` (Kavach Archive) bundles into deterministic regression fixtures with invariant verification |
 | `kavach contract init\|show\|approve\|check` | Contract-first feature verification (`SPEC.md §6.4`): baseline traffic + feature step markers + human approval lock |
 | `kavach contract link` | Cross-service contract piping: feeds Producer A's replayed outputs into Consumer B's replay to catch cross-service schema/contract breaks |
-| `kavach rules scan` | Multi-language repo scan (Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, Markdown) for `schema`, `state`, `api`, `writes`, `docs`, `tests`, `clock`, and `transport` (offset commit / async-emit / wall-clock expiry) hazards |
-| `kavach rules check` | Evaluates `.kavach/invariants.yaml` (`sinks:` + `causal_order`, `offset_safety`, `at_least_once_emit`, `at_most_once_emit` with `retry_scope`, etc.), flags vacuous rules (`--strict-vacuous`), and runs synthetic mutations (`--mutate`) to detect blind rules |
+| `kavach rules scan` | Multi-language repo scan (Go, TS/JS, Rust, Python, Ruby, SQL, OpenAPI, Proto, Markdown) for `schema`, `state`, `api`, `writes`, `docs`, `tests`, `clock`, and `transport` (offset commit / async-emit / wall-clock expiry / Kafka batch `batch_framing_equivalence` suggestion) hazards |
+| `kavach rules check` | Evaluates `.kavach/invariants.yaml` (`sinks:` + `causal_order`, `offset_safety`, `at_least_once_emit`, `at_most_once_emit` with `retry_scope`, `batch_framing_equivalence`, `fault_absorption_equivalence`, etc.), flags vacuous rules (`--strict-vacuous`), and runs synthetic mutations (`--mutate`) to detect blind rules |
 | `kavach dev --cmd "..."` | Runs your Go or Node service locally over a temp `KVRING02` ring and writes `.kavach` capsules to `.kavach/capsules/` with no external daemon |
-| `kavach explore <capsule>... --bin <cmd>` | Proactively injects gateway faults, `schrodinger` pre/post-commit outbound HTTP/RPC faults, `batch_commit_advance` (partial-batch fail, rebalance rewind, commit fault), clock jumps, redeliveries, drops, and reorderings against a single build, deduplicating and ddmin-shrinking findings (supports `--without`, `--rebase-timestamps`, `--known-findings`, `--out`) |
-| `kavach shrink <fixture> --bin <cmd>` | Minimizes any failing `.kavach` capsule with delta debugging (`ddmin`), optionally shrinking JSON payload fields (`--shrink-fields`) |
+| `kavach explore <capsule>... --bin <cmd>` | Proactively injects gateway faults, `schrodinger` pre/post-commit outbound HTTP/RPC faults, `batch_commit_advance`, clock jumps, redeliveries, drops, reorderings, and optional SeedPool hill climbing (`--climb`, `--target`), subprocess coverage (`--cover`), amplification bounds (`--max-amplification`), and prefix causality (`--causality`), emitting health warnings and ddmin-shrunk findings |
+| `kavach shrink <fixture> --bin <cmd>` | Minimizes any failing `.kavach` capsule with delta debugging (`ddmin`), optionally shrinking JSON payload fields (`--shrink-fields`), running prefix causality analysis (`--causality`), and emitting a map stage overlay (`--overlay-out`) |
 | `kavach findings [list\|accept]` | Lists or acknowledges known findings in `.kavach/known-findings.yaml` so `kavach explore` separates `new` from `pre-existing` bugs |
 | `kavach report <json>` | Renders `kavach explore`, `diff --json`, `rules check --json`, or `compose explore --json` output into Markdown/PR/issue reports (`--format md\|pr\|issue\|json`) |
 | `kavach compose [init\|run\|explore]` | Black-box Docker Compose fault exploration (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export) |
@@ -138,25 +138,35 @@ kavach rules scan  [dir] [--dir .] [--kinds schema,state,api,writes,docs,tests,c
 kavach rules check <capsule>... --bin <host-command> [--invariants FILE] [--mutate] [--strict-vacuous] [--json]
 ```
 
-`scan` discovers multi-language invariant candidates and transport/clock hazards (`commit_without_cursor_rewind`, `async_emit_before_fallible_call`, `wall_clock_expiry_condition`). `check` verifies `.kavach/invariants.yaml` rules against recorded capsules, catching vacuous rules (`--strict-vacuous`) and blind rules (`--mutate`).
+`scan` discovers multi-language invariant candidates and transport/clock hazards (`commit_without_cursor_rewind`, `async_emit_before_fallible_call`, `wall_clock_expiry_condition`, plus `batch_framing_equivalence` suggestions for Kafka batch consumers). `check` verifies `.kavach/invariants.yaml` rules against recorded capsules—including metamorphic rules (`batch_framing_equivalence`, `fault_absorption_equivalence`), reporting `holds`/`violated`/`vacuous` (`mutation_status: skipped` under `--mutate`) and surfacing `inconclusive` cases without failing—catching vacuous rules (`--strict-vacuous`) and blind rules (`--mutate`).
 
 ### `kavach explore`
 
 ```text
 kavach explore <capsule>... --bin <host-command> [--invariants FILE] [--budget N] [--seed S]
                [--without kind,...] [--rebase-timestamps] [--known-findings FILE]
-               [--out DIR] [--no-shrink] [--shrink-fields] [--md FILE] [--json]
+               [--out DIR] [--no-shrink] [--shrink-fields]
+               [--climb] [--climb-budget N] [--target novelty|margin|amplification]
+               [--pool heap|fifo] [--max-amplification X] [--cover go|node|auto]
+               [--causality] [--md FILE] [--json]
 ```
 
-Perturbs one or more capsules against a single build across gateway faults, `schrodinger` pre/post-commit outbound faults, `batch_commit_advance`, clock shifts, drops, duplicates, reorderings, and field mutations. Deduplicates by normalized failure signature, classifies `new` vs `pre-existing` against `.kavach/known-findings.yaml`, and auto-shrinks unique findings.
+Perturbs one or more capsules against a single build across gateway faults, `schrodinger` pre/post-commit outbound faults, `batch_commit_advance`, clock shifts, drops, duplicates, reorderings, and field mutations. Deduplicates by normalized failure signature, classifies `new` vs `pre-existing` against `.kavach/known-findings.yaml`, and auto-shrinks unique findings:
+
+- `--climb`, `--climb-budget N` (default `--budget`), `--target novelty|margin|amplification`, `--pool heap|fifo`: runs Phase 2 SeedPool hill climbing over passing Phase 1 schedules to find multi-hop compound bugs (`hops` recorded on findings).
+- `--max-amplification X`: fails with `work_amplification` when `(gateway calls + emits) / baseline` exceeds `X` (`0` disables).
+- `--cover go|node|auto`: runs each schedule in a fresh non-pooled host under `GOCOVERDIR` (`go build -cover`) or `NODE_V8_COVERAGE`, feeding newly-hit blocks into novelty and reporting `coverage` plus top `uncovered_handlers`.
+- `--causality`: runs prefix causality analysis (`causality.jump.seq`) on newly discovered findings.
+- Post-run health warnings (`warnings` in JSON): `low_effect_diversity`, `early_validation_discard`, and `unexercised_rules` (advisory only; do not alter `passed` or exit codes).
 
 ### `kavach shrink`
 
 ```text
-kavach shrink <fixture> --bin <host-command> [--invariants FILE] [-o out.kavach|--out out.kavach] [--shrink-fields] [--json]
+kavach shrink <fixture> --bin <host-command> [--invariants FILE] [-o out.kavach|--out out.kavach] [--shrink-fields]
+              [--causality] [--causality-points 8] [--causality-branches 16] [--causality-seed 1] [--overlay-out FILE] [--json]
 ```
 
-Delta-debugs (`ddmin`) `<fixture>` to the smallest step/record prefix preserving the exact failure signature (`--shrink-fields` also minimizes JSON input payloads).
+Delta-debugs (`ddmin`) `<fixture>` to the smallest step/record prefix preserving the exact failure signature (`--shrink-fields` also minimizes JSON input payloads). With `--causality` (auto-enabled by `--overlay-out`), localizes the prefix step `causality.jump.seq` where failure probability jumps (`rate_before` -> `rate_after`) within `<= 2 * points * branches` replays, and optionally writes a `kavach_map_overlay: 1` stage overlay JSON (`--overlay-out`) for `kavach map --overlay`.
 
 ### `kavach promote`
 
@@ -227,7 +237,7 @@ kavach map [map.json] [fixture.kavach]... [--auto] [--open] [--dir .] [--bin HOS
            [--max-data 512] [--title TITLE] [--json]
 ```
 
-Renders a standalone interactive HTML flow canvas (or `--json` model), optionally serving live SSE updates via `--watch`. See [MAP.md](MAP.md).
+Renders a standalone interactive HTML flow canvas (or `--json` model), optionally serving live SSE updates via `--watch`. Passing `--overlay` with a `--overlay-out` causality overlay (`mode: "causality"`) auto-resolves nodes via `metrics.fixture_seq` -> `metrics.seq`, prints `root-cause seq ...`, and highlights the causal step on the canvas, stage lane, and timeline tape. See [MAP.md](MAP.md).
 
 ### `kavach atlas`
 

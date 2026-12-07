@@ -20,7 +20,8 @@ Every finding emitted by `kavach explore` (or `kavach_explore`) must be assigned
    kavach shrink <finding.kavach> --bin <host-cmd> --shrink-fields -o <finding.shrunk.kavach>
    ```
    (Or via MCP: `kavach_shrink` with `fixture`, `bin`, `shrink_fields: true`, `out`.)
-   If `kavach shrink --causality --json` is supported (`kavach >= 0.7`), inspect `causality.jump.seq` to see which earlier step introduced the latent corruption before the final crash/violation.
+   If `kavach shrink --causality --json` is supported (`kavach >= 0.7`), pass `--causality` (and optionally `--overlay-out causality.overlay.json`, then `kavach map <map.json> <finding.kavach> --overlay causality.overlay.json -o map.html`) to inspect `causality.jump.seq` and see which earlier step introduced the latent corruption before the final crash/violation. (Via MCP: `kavach_shrink` with `causality: true`.)
+   Note that `inconclusive` entries from `fault_absorption_equivalence` / `batch_framing_equivalence` (surfaced under `informational` in `kavach explore`, or `inconclusive` in `kavach rules check`) are non-fatal diagnostics (e.g., `fault_not_absorbed`), never automatic `real_bug` violations unless a documented retry guarantee promises absorption.
 2. Inspect the shrunk trace so you understand the exact root cause:
    ```bash
    kavach inspect <finding.shrunk.kavach> --full
@@ -113,7 +114,7 @@ When `kavach explore` reports `passed: true` (`new_findings == 0`), inspect the 
 | `warnings[].code == "low_effect_diversity"` | Fewer than 20% of schedules changed the effect timeline relative to baseline. | Record capsules covering different command types, conditional branches, and error-recovery paths; increase `--budget` or run `--climb --target novelty`. |
 | `warnings[].code == "unexercised_rules"` or `invariant_stats[].status` in `["vacuous", "not_exercised"]` | One or more `.kavach/invariants.yaml` rules saw 0 matching steps/sinks across exploration. | Record a capsule hitting that sink/topic with `kavach dev`, or fix a typo in the rule's `sink` / `source` / `key`. |
 | `uncovered_handlers` (under `--cover`, `kavach >= 0.7`) | Specific handler functions in the service binary were never executed during replay. | Inspect those functions, write a request/event sequence that reaches them, and record a new capsule with `kavach dev`. |
-| Clean run + diverse effects + exercised rules | Existing oracles did not fail on current seeds. | Add a **new invariant** on the same code (e.g., `causal_order`, `offset_safety`, `conservation`, `work_amplification` via `--max-amplification`, or a new sink check). |
+| Clean run + diverse effects + exercised rules | Existing oracles did not fail on current seeds. | Add a **new invariant** on the same code (e.g., `causal_order`, `offset_safety`, `conservation`, `batch_framing_equivalence`, `fault_absorption_equivalence`, or `work_amplification` via `--max-amplification`). |
 
 ### Two-Round Pivot Rule
 
