@@ -2,6 +2,7 @@ package onboard
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -580,4 +581,556 @@ func driverNamesSet(drivers []Driver) map[string]bool {
 		out[d.Name] = true
 	}
 	return out
+}
+
+func TestDiscoverServicesFSRiverAndMonorepos(t *testing.T) {
+	t.Run("riverqueue_multi_module_selects_root", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"go.mod": &fstest.MapFile{Data: []byte(`module github.com/riverqueue/river
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river/riverdriver v0.14.0
+)
+`)},
+			"client.go": &fstest.MapFile{Data: []byte(`package river
+import "context"
+func NewClient(ctx context.Context) error { return nil }
+`)},
+			"producer.go": &fstest.MapFile{Data: []byte(`package river
+import "context"
+type ProducerState string
+func (p *ProducerState) Start(ctx context.Context) error { return nil }
+`)},
+			"rivertest/worker.go": &fstest.MapFile{Data: []byte(`package rivertest
+import "context"
+type TestWorker struct{}
+func (t *TestWorker) HandleError(ctx context.Context) {}
+`)},
+			"rivershared/go.mod": &fstest.MapFile{Data: []byte(`module github.com/riverqueue/river/rivershared
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river v0.14.0
+)
+`)},
+			"rivershared/baseservice/base.go": &fstest.MapFile{Data: []byte(`package baseservice
+type BaseService struct{}
+`)},
+			"rivershared/riversharedtest/riversharedtest.go": &fstest.MapFile{Data: []byte(`package riversharedtest
+import (
+	"database/sql"
+	"time"
+)
+func NewDB() *sql.DB { _ = time.Now().Add(time.Second); return nil }
+`)},
+			"rivershared/slogtest/slog_test_handler.go": &fstest.MapFile{Data: []byte(`package slogtest
+import (
+	"context"
+	"log/slog"
+)
+type slogTestHandler struct{}
+func (h *slogTestHandler) Handle(ctx context.Context, rec slog.Record) error { return nil }
+`)},
+			"cmd/river/go.mod": &fstest.MapFile{Data: []byte(`module github.com/riverqueue/river/cmd/river
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river v0.14.0
+)
+`)},
+			"cmd/river/main.go": &fstest.MapFile{Data: []byte(`package main
+import _ "database/sql"
+func main() {}
+`)},
+			"riverdriver/riverdatabasesql/go.mod": &fstest.MapFile{Data: []byte(`module github.com/riverqueue/river/riverdriver/riverdatabasesql
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river v0.14.0
+)
+`)},
+			"riverdriver/riverdatabasesql/driver.go": &fstest.MapFile{Data: []byte(`package riverdatabasesql
+import _ "database/sql"
+type Driver struct{}
+`)},
+			"riverdriver/riverdrivertest/go.mod": &fstest.MapFile{Data: []byte(`module github.com/riverqueue/river/riverdriver/riverdrivertest
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river v0.14.0
+)
+`)},
+			"riverdriver/riverdrivertest/suite.go": &fstest.MapFile{Data: []byte(`package riverdrivertest
+import _ "database/sql"
+`)},
+			"common/go.mod": &fstest.MapFile{Data: []byte(`module github.com/riverqueue/river/common
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river v0.14.0
+)
+`)},
+			"common/util.go": &fstest.MapFile{Data: []byte(`package common
+import _ "database/sql"
+`)},
+		}
+
+		services, err := DiscoverServicesFS(fsys)
+		if err != nil {
+			t.Fatalf("DiscoverServicesFS: %v", err)
+		}
+		if len(services) == 0 {
+			t.Fatal("expected discovered services")
+		}
+		if services[0].Subpath != "" || services[0].Service != "river" {
+			t.Fatalf("rank 0 = %+v, want root river (subpath \"\")", services[0])
+		}
+		for _, svc := range services {
+			if svc.Subpath == "riverdriver/riverdrivertest" {
+				t.Errorf("test-only sub-module %q should be skipped", svc.Subpath)
+			}
+			if svc.Subpath == "rivershared" && svc.HandlersCount != 0 {
+				t.Errorf("rivershared should have 0 handlers after slogtest exclusion, got %d", svc.HandlersCount)
+			}
+		}
+
+		var hasPGX, hasRiver bool
+		for _, d := range services[0].Drivers {
+			if d.Name == "pgx/v5" && d.Category == "database" && d.Adapter == "kavachpgx" {
+				hasPGX = true
+			}
+			if d.Name == "river" && d.Category == "queue" && d.Adapter == "kavach-river" {
+				hasRiver = true
+			}
+			if strings.Contains(strings.ToLower(d.Name), "kafka") || strings.Contains(strings.ToLower(d.Adapter), "kgo") {
+				t.Errorf("unexpected kafka misclassification on river repo: %+v", d)
+			}
+		}
+		if !hasPGX || !hasRiver {
+			t.Fatalf("expected pgx/v5 and river drivers on root service, got %+v", services[0].Drivers)
+		}
+	})
+
+	t.Run("lago_events_processor_still_wins", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"package.json": &fstest.MapFile{Data: []byte(`{"name": "lago-root", "private": true}`)},
+			"front/package.json": &fstest.MapFile{Data: []byte(`{"name": "lago-front", "dependencies": {"next": "^15.0.0"}}`)},
+			"events-processor/go.mod": &fstest.MapFile{Data: []byte(`module github.com/getlago/lago/events-processor
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/redis/go-redis/v9 v9.7.0
+	github.com/twmb/franz-go v1.18.0
+)
+`)},
+			"events-processor/processor.go": &fstest.MapFile{Data: []byte(`package main
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+func ProcessEvent(ctx context.Context, rec *kgo.Record) error { return nil }
+`)},
+		}
+		services, err := DiscoverServicesFS(fsys)
+		if err != nil {
+			t.Fatalf("DiscoverServicesFS: %v", err)
+		}
+		if len(services) == 0 || services[0].Subpath != "events-processor" {
+			t.Fatalf("rank 0 = %+v, want events-processor", services)
+		}
+	})
+
+	t.Run("hyperswitch_crates_router_still_wins", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"Cargo.toml": &fstest.MapFile{Data: []byte(`[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.dependencies]
+tracing = "0.1"
+`)},
+			"crates/router/Cargo.toml": &fstest.MapFile{Data: []byte(`[package]
+name = "router"
+version = "0.1.0"
+
+[dependencies]
+actix-web = "4.9"
+diesel = "2.2"
+redis = "0.27"
+`)},
+			"crates/common_utils/Cargo.toml": &fstest.MapFile{Data: []byte(`[package]
+name = "common_utils"
+version = "0.1.0"
+
+[dependencies]
+sqlx = "0.8"
+`)},
+			"loadtest/console/package.json": &fstest.MapFile{Data: []byte(`{"name": "loadtest-console", "dependencies": {"pg": "^8.12.0"}}`)},
+		}
+		services, err := DiscoverServicesFS(fsys)
+		if err != nil {
+			t.Fatalf("DiscoverServicesFS: %v", err)
+		}
+		if len(services) == 0 || services[0].Subpath != "crates/router" {
+			t.Fatalf("rank 0 = %+v, want crates/router", services)
+		}
+		for _, svc := range services {
+			if svc.Subpath == "loadtest/console" {
+				t.Errorf("loadtest directory should be skipped during service discovery")
+			}
+		}
+	})
+}
+
+func TestTestHelperExclusionInDoctorAndRules(t *testing.T) {
+	fsys := fstest.MapFS{
+		"go.mod": &fstest.MapFile{Data: []byte(`module github.com/acme/queue
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river v0.14.0
+)
+`)},
+		"handlers/webhook.go": &fstest.MapFile{Data: []byte(`package handlers
+import "net/http"
+func HandleWebhook(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+}
+`)},
+		"worker/job_processor.go": &fstest.MapFile{Data: []byte(`package worker
+import "context"
+// ProcessJob processes background Postgres jobs (no Kafka).
+func ProcessJob(ctx context.Context) error { return nil }
+`)},
+		"handlers/test_handler_helpers.go": &fstest.MapFile{Data: []byte(`package handlers
+import "net/http"
+type MockHandler struct{}
+func (m *MockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {}
+type FakeHandler struct{}
+func (f *FakeHandler) Handle(w http.ResponseWriter, r *http.Request) {}
+func NewTestHandler(w http.ResponseWriter, r *http.Request) {}
+`)},
+		"handlers/custom_test_symbols.go": &fstest.MapFile{Data: []byte(`package handlers
+import (
+	"context"
+	"log/slog"
+	"net/http"
+)
+type CustomTestHandler struct{}
+func (h *CustomTestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {}
+type AnotherMockHandler struct{}
+func (h *AnotherMockHandler) HandleRequest(w http.ResponseWriter, r *http.Request) {}
+type StubFakeHandler struct{}
+func (h *StubFakeHandler) HandleEvent(w http.ResponseWriter, r *http.Request) {}
+type slogTestAdapter struct{}
+func (s *slogTestAdapter) Handle(ctx context.Context, rec slog.Record) error { return nil }
+`)},
+		"handlers/store_mock.go": &fstest.MapFile{Data: []byte(`package handlers
+import (
+	"database/sql"
+	"net/http"
+)
+func HandleMockStore(w http.ResponseWriter, r *http.Request) { _ = (*sql.DB)(nil) }
+`)},
+		"handlers/mock_repo.go": &fstest.MapFile{Data: []byte(`package handlers
+import "net/http"
+func HandleRepoStub(w http.ResponseWriter, r *http.Request) {}
+`)},
+		"handlers/queue_fake.go": &fstest.MapFile{Data: []byte(`package handlers
+import "net/http"
+func HandleFakeQueue(w http.ResponseWriter, r *http.Request) {}
+`)},
+		"riversharedtest/riversharedtest.go": &fstest.MapFile{Data: []byte(`package riversharedtest
+import (
+	"database/sql"
+	"time"
+)
+func WaitExpiry() bool {
+	deadline := time.Now().Add(5 * time.Second)
+	_ = (*sql.DB)(nil)
+	return time.Until(deadline) <= 0
+}
+`)},
+		"testfactory/test_factory.go": &fstest.MapFile{Data: []byte(`package testfactory
+type JobState string
+type JobOpts struct {
+	State *JobState
+}
+`)},
+		"slogtest/slog_test_handler.go": &fstest.MapFile{Data: []byte(`package slogtest
+import (
+	"context"
+	"log/slog"
+)
+type slogTestHandler struct{}
+func (h *slogTestHandler) Handle(ctx context.Context, rec slog.Record) error { return nil }
+`)},
+		"testutil/db.go": &fstest.MapFile{Data: []byte(`package testutil
+import "time"
+func ExpireAt() time.Time { return time.Now().Add(time.Minute) }
+`)},
+		"mocks/handler.go": &fstest.MapFile{Data: []byte(`package mocks
+import "net/http"
+func HandleMocked(w http.ResponseWriter, r *http.Request) {}
+`)},
+		"fakes/handler.go": &fstest.MapFile{Data: []byte(`package fakes
+import "net/http"
+func HandleFaked(w http.ResponseWriter, r *http.Request) {}
+`)},
+		"e2e/runner.go": &fstest.MapFile{Data: []byte(`package e2e
+import "time"
+func CheckTimeout() int64 { return time.Now().Unix() }
+`)},
+		"tests/helper.go": &fstest.MapFile{Data: []byte(`package tests
+import "time"
+func HelperClock() int64 { return time.Now().Unix() }
+`)},
+		"tests/schema.sql": &fstest.MapFile{Data: []byte(`CREATE TABLE test_only (id TEXT PRIMARY KEY, bal INT CHECK (bal >= 0));`)},
+		"tests/conflict_test.go": &fstest.MapFile{Data: []byte(`package tests
+import (
+	"net/http"
+	"testing"
+)
+func TestDuplicateJobConflict(t *testing.T) {
+	if http.StatusConflict != 409 {
+		t.Fatal("duplicate conflict")
+	}
+}
+`)},
+		"src/app.ts": &fstest.MapFile{Data: []byte(`import express from "express";
+const app = express();
+app.post("/v1/jobs", handleJob);
+app.post("/v1/mock", MockHandler);
+`)},
+		"src/client.mock.ts": &fstest.MapFile{Data: []byte(`import express from "express";
+const app = express();
+app.post("/v1/ignored-mock", () => {});
+const now = Date.now() + 1000;
+`)},
+	}
+
+	rep, err := ScanRepoFS(fsys, "acme/queue")
+	if err != nil {
+		t.Fatalf("ScanRepoFS: %v", err)
+	}
+
+	if drv := driverNamesSet(rep.Drivers); drv["database/sql"] {
+		t.Errorf("database/sql from riversharedtest/store_mock should not be in Drivers: %+v", rep.Drivers)
+	}
+	for _, d := range rep.Drivers {
+		if d.Name == "river" && (d.Category != "queue" || d.Adapter != "kavach-river") {
+			t.Errorf("unexpected river driver metadata: %+v", d)
+		}
+		if strings.Contains(strings.ToLower(d.Name), "kafka") || strings.Contains(strings.ToLower(d.Adapter), "kgo") {
+			t.Errorf("river/pgx repo misclassified as kafka: %+v", d)
+		}
+	}
+
+	gotHandlers := map[string]HandlerSite{}
+	for _, h := range rep.Handlers {
+		gotHandlers[h.Name] = h
+		for _, badDir := range []string{"riversharedtest/", "testfactory/", "slogtest/", "testutil/", "mocks/", "fakes/", "e2e/", "tests/"} {
+			if strings.Contains(h.File, badDir) {
+				t.Errorf("test-helper directory handler leaked into DoctorReport.Handlers: %+v", h)
+			}
+		}
+		for _, badFile := range []string{"test_handler_helpers.go", "store_mock.go", "mock_repo.go", "queue_fake.go", "client.mock.ts"} {
+			if strings.HasSuffix(h.File, badFile) {
+				t.Errorf("test-helper file handler leaked into DoctorReport.Handlers: %+v", h)
+			}
+		}
+		lowerName := strings.ToLower(h.Name)
+		for _, badSym := range []string{"testhandler", "mockhandler", "fakehandler", "slogtest"} {
+			if strings.Contains(lowerName, badSym) {
+				t.Errorf("test handler symbol %q leaked into DoctorReport.Handlers: %+v", h.Name, h)
+			}
+		}
+	}
+	if _, ok := gotHandlers["HandleWebhook"]; !ok {
+		t.Errorf("expected production HandleWebhook in Handlers, got %+v", rep.Handlers)
+	}
+	if proc, ok := gotHandlers["ProcessJob"]; !ok {
+		t.Errorf("expected production ProcessJob in Handlers, got %+v", rep.Handlers)
+	} else if proc.Kind == "kafka" {
+		t.Errorf("ProcessJob without Kafka imports should not be Kind=kafka, got %+v", proc)
+	}
+	if _, ok := gotHandlers["handleJob"]; !ok {
+		t.Errorf("expected production TS handleJob in Handlers, got %+v", rep.Handlers)
+	}
+
+	// ScanRulesFS with all kinds (including RuleKindTests) must still exclude test-helper
+	// directories and helper files from production rules, while harvesting real *_test.go cases.
+	rulesAll, err := ScanRulesFS(fsys, nil)
+	if err != nil {
+		t.Fatalf("ScanRulesFS(nil): %v", err)
+	}
+	for _, f := range rulesAll.Findings {
+		for _, excluded := range []string{
+			"riversharedtest/", "testfactory/", "slogtest/", "testutil/",
+			"mocks/", "fakes/", "e2e/", "test_handler_helpers.go",
+			"store_mock.go", "mock_repo.go", "queue_fake.go",
+			"client.mock.ts", "tests/helper.go", "tests/schema.sql",
+		} {
+			if strings.Contains(f.File, excluded) {
+				t.Errorf("excluded test-helper %q leaked into ScanRulesFS findings: %+v", excluded, f)
+			}
+		}
+	}
+	if !hasFinding(rulesAll, RuleKindTests, "tests/conflict_test.go", "TestDuplicateJobConflict") {
+		t.Errorf("expected RuleKindTests finding from tests/conflict_test.go when tests kind is active, got %+v", rulesAll.Findings)
+	}
+
+	// Production-only rule scan (without RuleKindTests) must also skip tests/ completely.
+	rulesProd, err := ScanRulesFS(fsys, []string{RuleKindSchema, RuleKindState, RuleKindWrites, RuleKindClock, RuleKindTransport})
+	if err != nil {
+		t.Fatalf("ScanRulesFS(prod): %v", err)
+	}
+	for _, f := range rulesProd.Findings {
+		if strings.Contains(f.File, "tests/") {
+			t.Errorf("tests/ should be excluded when RuleKindTests is not requested: %+v", f)
+		}
+	}
+}
+
+func TestRiverPrecisionStateFiltersSQLFixturesAndQueueHandlers(t *testing.T) {
+	fsys := fstest.MapFS{
+		"go.mod": &fstest.MapFile{Data: []byte(`module github.com/riverqueue/river
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	github.com/riverqueue/river/riverdriver v0.14.0
+)
+`)},
+		"error.go": &fstest.MapFile{Data: []byte(`package river
+import "github.com/riverqueue/river/rivertype"
+func JobCancel(err error) error {
+	return rivertype.JobCancel(err)
+}
+`)},
+		"client.go": &fstest.MapFile{Data: []byte(`package river
+import "context"
+type Client struct{}
+func (c *Client) Insert(ctx context.Context) error {
+	return c.insertMany(ctx)
+}
+func (c *Client) JobGet(ctx context.Context, id int64) error {
+	return c.getJob(ctx, id)
+}
+func (c *Client) insertMany(ctx context.Context) error { return nil }
+func (c *Client) getJob(ctx context.Context, id int64) error { return nil }
+`)},
+		"internal/jobcompleter/job_completer.go": &fstest.MapFile{Data: []byte(`package jobcompleter
+import (
+	"context"
+	"sync"
+)
+type JobState string
+type BatchCompleter struct {
+	setStateParamsMu sync.RWMutex
+	JobState         JobState
+}
+func (c *BatchCompleter) JobSetStateIfRunning(ctx context.Context) error {
+	return c.handleBatch(ctx)
+}
+func (c *BatchCompleter) handleBatch(ctx context.Context) error { return nil }
+`)},
+		"job_list_params.go": &fstest.MapFile{Data: []byte(`package river
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+)
+type JobListParams struct {
+	States        []string
+	overrodeState bool
+	stateMu       sync.Mutex
+	stateFlag     atomic.Bool
+	stateCh       chan struct{}
+	onState       func()
+	stateCancel   context.CancelFunc
+}
+`)},
+		"producer.go": &fstest.MapFile{Data: []byte(`package river
+type producerTestSignals struct {
+	ReportedProducerStatus testsignal.TestSignal[struct{}]
+	ReportedQueueStatus    testsignal.TestSignal[struct{}]
+}
+`)},
+		"rivermigrate/migration/commit_required/001_first.up.sql": &fstest.MapFile{Data: []byte(`-- create a foobar enum with values foo, bar:
+CREATE TYPE /* TEMPLATE: schema */foobar AS ENUM ('foo', 'bar');
+`)},
+		"migrations/002_initial.up.sql": &fstest.MapFile{Data: []byte(`CREATE TYPE river_job_state AS ENUM ('available', 'running', 'completed');
+`)},
+	}
+
+	rep, err := ScanRepoFS(fsys, "riverqueue/river")
+	if err != nil {
+		t.Fatalf("ScanRepoFS: %v", err)
+	}
+	handlerByName := map[string]HandlerSite{}
+	for _, h := range rep.Handlers {
+		handlerByName[h.Name] = h
+		if h.File == "error.go" {
+			t.Errorf("error.go helper should not be detected as handler: %+v", h)
+		}
+		if strings.Contains(h.Name, "JobGet") {
+			t.Errorf("read-only JobGet should not be detected as handler: %+v", h)
+		}
+		if h.Kind == "kafka" {
+			t.Errorf("river handler should never be classified as kafka: %+v", h)
+		}
+	}
+	if _, ok := handlerByName["Client.Insert"]; !ok {
+		t.Errorf("expected Client.Insert in DoctorReport.Handlers, got %+v", rep.Handlers)
+	}
+	if _, ok := handlerByName["BatchCompleter.JobSetStateIfRunning"]; !ok {
+		t.Errorf("expected BatchCompleter.JobSetStateIfRunning in DoctorReport.Handlers, got %+v", rep.Handlers)
+	}
+
+	rules, err := ScanRulesFS(fsys, nil)
+	if err != nil {
+		t.Fatalf("ScanRulesFS: %v", err)
+	}
+	for _, f := range rules.Findings {
+		for _, bad := range []string{
+			"setStateParamsMu", "overrodeState", "stateMu", "stateFlag",
+			"stateCh", "onState", "stateCancel", "ReportedProducerStatus",
+			"ReportedQueueStatus", "foobar",
+		} {
+			if strings.Contains(f.Summary, bad) || strings.Contains(f.Quote, bad) {
+				t.Errorf("non-state/placeholder finding %q leaked into ScanRulesFS: %+v", bad, f)
+			}
+		}
+		if strings.Contains(f.File, "rivermigrate/migration/commit_required/") {
+			t.Errorf("test-only migration fixture leaked into ScanRulesFS: %+v", f)
+		}
+	}
+	if !hasFinding(rules, RuleKindState, "job_completer.go", "JobState") {
+		t.Errorf("expected real JobState finding in job_completer.go, got %+v", rules.Findings)
+	}
+	if !hasFinding(rules, RuleKindState, "job_list_params.go", "States") {
+		t.Errorf("expected real States finding in job_list_params.go, got %+v", rules.Findings)
+	}
+	if !hasFinding(rules, RuleKindState, "002_initial.up.sql", "river_job_state") {
+		t.Errorf("expected real river_job_state SQL enum finding, got %+v", rules.Findings)
+	}
 }

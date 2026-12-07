@@ -136,8 +136,11 @@ func extractVisualInvariants(sd *autoScanData, opts AutoOptions) ([]synthesizedI
 		}
 	}
 
-	// 2. Five-source static invariant extraction (hard-excluding docs, tests, api).
+	// 2. Five-source static invariant extraction (hard-excluding docs, tests, api, and test-helper paths).
 	for _, f := range opts.Findings {
+		if isTestHelperPath(f.File) {
+			continue
+		}
 		switch f.Kind {
 		case "docs", "tests", "api", "":
 			continue
@@ -519,7 +522,7 @@ func synthesizeTransportInvariant(f ExtractedFinding, sd *autoScanData) (synthes
 			target = "consumer"
 		}
 		title := fmt.Sprintf("offset_safety(%s)", target)
-		src := firstKafkaConsumeSource(sd)
+		src := firstTransportConsumeSource(sd)
 		name := cleanAutoSnake("offset_safety_" + target)
 		yamlRule := fmt.Sprintf("  - name: %s\n    kind: offset_safety\n    source: %s\n    retry_containment: rewind_or_pause", name, src)
 		return synthesizedInvariant{
@@ -542,7 +545,7 @@ func synthesizeTransportInvariant(f ExtractedFinding, sd *autoScanData) (synthes
 	}
 
 	// async_emit_before_fallible_call -> at_most_once_emit(<sink>) or causal_order(<sink>, <store>)
-	emitTarget := "kafka:produce"
+	emitTarget := defaultTransportEmitTarget(sd)
 	fallibleTarget := "downstream store"
 	fnHint := ""
 	if m := reAsyncEmitSummary.FindStringSubmatch(f.Summary); len(m) == 4 {
@@ -798,6 +801,11 @@ func matchSinkNameForTarget(sd *autoScanData, target string) string {
 			}
 		}
 	}
+	if strings.Contains(lower, "enqueue") || strings.Contains(lower, "queue") || strings.Contains(lower, "publish") || strings.Contains(lower, "job") {
+		if _, ok := sd.sinks["queue:enqueue"]; ok {
+			return "queue:enqueue"
+		}
+	}
 	if strings.Contains(lower, "exec") || strings.Contains(lower, "sql") || strings.Contains(lower, "db") {
 		if _, ok := sd.sinks["pg:exec"]; ok {
 			return "pg:exec"
@@ -806,15 +814,42 @@ func matchSinkNameForTarget(sd *autoScanData, target string) string {
 	return ""
 }
 
-func firstKafkaConsumeSource(sd *autoScanData) string {
+func firstTransportConsumeSource(sd *autoScanData) string {
 	if sd != nil {
 		for _, r := range sd.routes {
 			if r.method == "KAFKA" && r.path != "" {
 				return "kafka:" + r.path
 			}
 		}
+		if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka {
+			return "kafka:events"
+		}
+		if _, hasNATS := sd.gateways["gw_nats"]; hasNATS {
+			return "nats:stream"
+		}
+		if _, hasRabbit := sd.gateways["gw_rabbitmq"]; hasRabbit {
+			return "amqp:queue"
+		}
+		if _, hasQueue := sd.gateways["gw_queue"]; hasQueue {
+			return "queue:jobs"
+		}
 	}
-	return "kafka:events"
+	return "queue:jobs"
+}
+
+func defaultTransportEmitTarget(sd *autoScanData) string {
+	if sd != nil {
+		if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka {
+			return "kafka:produce"
+		}
+		if hasNonKafkaQueueGateway(sd) {
+			return "queue:enqueue"
+		}
+		if _, hasPG := sd.sinks["pg:exec"]; hasPG {
+			return "pg:exec"
+		}
+	}
+	return "service:output"
 }
 
 func formatFindingRef(f ExtractedFinding) string {

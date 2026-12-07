@@ -437,3 +437,457 @@ func TestClockFindingsDoNotCrowdOutOtherInvariantCategories(t *testing.T) {
 	}
 }
 
+func TestPostgresQueueRiverNoFalseKafkaAndTestHelperPruning(t *testing.T) {
+	fsys := fstest.MapFS{
+		"go.mod": &fstest.MapFile{Data: []byte("module github.com/riverqueue/river\n\ngo 1.23\n\nrequire (\n\tgithub.com/jackc/pgx/v5 v5.7.0\n)\n")},
+		"error.go": &fstest.MapFile{Data: []byte(`package river
+
+import "github.com/riverqueue/river/rivertype"
+
+func JobCancel(err error) error {
+	return rivertype.JobCancel(err)
+}
+`)},
+		"client.go": &fstest.MapFile{Data: []byte(`package river
+
+import (
+	"context"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river/riverdriver"
+)
+
+type Client[TTx any] struct {
+	pool  *pgxpool.Pool
+	pilot riverdriver.Pilot
+}
+
+func (c *Client[TTx]) Insert(ctx context.Context) error {
+	return c.insertMany(ctx)
+}
+
+func (c *Client[TTx]) insertMany(ctx context.Context) error {
+	_, err := c.pool.Exec(ctx, "INSERT INTO river_job (state) VALUES ('available')")
+	return err
+}
+
+func (c *Client[TTx]) JobCancel(ctx context.Context, id int64) error {
+	return c.jobCancel(ctx, id)
+}
+
+func (c *Client[TTx]) jobCancel(ctx context.Context, id int64) error {
+	return c.pilot.JobCancel(ctx, id)
+}
+`)},
+		"internal/jobexecutor/job_executor.go": &fstest.MapFile{Data: []byte(`package jobexecutor
+
+import (
+	"context"
+)
+
+type JobExecutor struct {
+	completer any
+}
+
+func (e *JobExecutor) Execute(ctx context.Context) error {
+	return e.reportResult(ctx)
+}
+
+func (e *JobExecutor) reportResult(ctx context.Context) error {
+	return e.completer.(interface{ JobSetStateIfRunning(context.Context) error }).JobSetStateIfRunning(ctx)
+}
+`)},
+		"internal/jobcompleter/job_completer.go": &fstest.MapFile{Data: []byte(`package jobcompleter
+
+import "context"
+
+type BatchCompleter struct {
+	pilot any
+}
+
+func (c *BatchCompleter) Start(ctx context.Context) error {
+	return c.handleBatch(ctx)
+}
+
+func (c *BatchCompleter) handleBatch(ctx context.Context) error {
+	return c.pilot.(interface{ JobSetStateIfRunningMany(context.Context) error }).JobSetStateIfRunningMany(ctx)
+}
+`)},
+		"internal/maintenance/job_rescuer.go": &fstest.MapFile{Data: []byte(`package maintenance
+
+import "context"
+
+type JobRescuer struct {
+	exec any
+}
+
+func (s *JobRescuer) rescueMany(ctx context.Context) error {
+	return s.exec.(interface{ JobRescueMany(context.Context) error }).JobRescueMany(ctx)
+}
+`)},
+		"riverlog/river_log.go": &fstest.MapFile{Data: []byte(`package riverlog
+
+import "context"
+
+type Middleware struct{}
+
+func (m *Middleware) Work(ctx context.Context) error {
+	return nil
+}
+`)},
+		"pkg/handler_helpers.go": &fstest.MapFile{Data: []byte(`package handler
+
+import "context"
+
+type slogTestHandler struct{}
+func (h *slogTestHandler) Handle(ctx context.Context) error { return nil }
+
+type CustomMockHandler struct{}
+func (h *CustomMockHandler) Handle(ctx context.Context) error { return nil }
+
+type StubFakeHandler struct{}
+func (h *StubFakeHandler) Handle(ctx context.Context) error { return nil }
+
+type MyTestHandler struct{}
+func (h *MyTestHandler) Handle(ctx context.Context) error { return nil }
+`)},
+		// Test-helper directories that MUST be completely skipped by autoSkipDir.
+		"riversharedtest/handler.go": &fstest.MapFile{Data: []byte(`package riversharedtest
+func HandleTestEvent() {}
+type FakeNotifier struct{}
+func (n *FakeNotifier) SendMessage() {}
+`)},
+		"internal/testfactory/job_handler.go": &fstest.MapFile{Data: []byte(`package testfactory
+func HandleJobFactory() {}
+`)},
+		"rivershared/util/slogutil/slogtest/slog_test_handler.go": &fstest.MapFile{Data: []byte(`package slogtest
+type slogTestHandler struct{}
+func (h *slogTestHandler) Handle() {}
+`)},
+		"riverdriver/riverdrivertest/driver_handler.go": &fstest.MapFile{Data: []byte(`package riverdrivertest
+func HandleDriverContract() {}
+`)},
+		"testutil/db_handler.go": &fstest.MapFile{Data: []byte(`package testutil
+func HandleDBTest() {}
+`)},
+		"mocks/store_handler.go": &fstest.MapFile{Data: []byte(`package mocks
+func HandleMockStore() {}
+`)},
+		"fakes/queue_handler.go": &fstest.MapFile{Data: []byte(`package fakes
+func HandleFakeQueue() {}
+`)},
+		"e2e/suite_handler.go": &fstest.MapFile{Data: []byte(`package e2e
+func HandleE2E() {}
+`)},
+		"schema.sql": &fstest.MapFile{Data: []byte("CREATE TABLE river_job (id BIGINT PRIMARY KEY, attempt SMALLINT CHECK (attempt >= 0));\n")},
+	}
+
+	findings := []ExtractedFinding{
+		// Production invariants that MUST remain.
+		{Kind: "schema", File: "schema.sql", Line: 1, Confidence: "high", Summary: "SQL CHECK constraint", Quote: "attempt SMALLINT CHECK (attempt >= 0)"},
+		{Kind: "state", File: "client.go", Line: 12, Confidence: "high", Summary: "State transition switch on JobState", Quote: "switch job.State {"},
+		// Test-helper findings that MUST NEVER become Column-5 invariants.
+		{Kind: "state", File: "riversharedtest/helper.go", Line: 5, Confidence: "high", Summary: "State/status enum type TestStatus", Quote: "type TestStatus string"},
+		{Kind: "writes", File: "internal/testfactory/job.go", Line: 9, Confidence: "high", Summary: "Idempotency key insert", Quote: "INSERT INTO river_job"},
+		{Kind: "clock", RuleID: "wall_clock_expiry_condition", File: "rivershared/util/slogutil/slogtest/slog_test_handler.go", Line: 14, Confidence: "high", Summary: "Wall-clock check"},
+		{Kind: "state", File: "testutil/db.go", Line: 8, Confidence: "high", Summary: "State/status enum type UtilState", Quote: "type UtilState string"},
+		{Kind: "writes", File: "mocks/store.go", Line: 11, Confidence: "high", Summary: "Mock DB write"},
+		{Kind: "state", File: "client_test.go", Line: 20, Confidence: "high", Summary: "State/status enum type ClientTestState", Quote: "type ClientTestState string"},
+		{Kind: "transport", RuleID: "async_emit_before_fallible_call", File: "client.go", Line: 13, Confidence: "medium", Summary: "[async_emit_before_fallible_call] Architectural ambiguity: async emit (river.Insert) precedes fallible call (pool.Exec) in Insert"},
+	}
+
+	spec, err := AutoSpecFromFS(fsys, AutoOptions{
+		Service: "river",
+		Drivers: []ExtractedDriver{
+			{Name: "pgx/v5", Language: "go", Category: "database", Adapter: "kavachpgx"},
+			{Name: "river", Language: "go", Category: "queue", Adapter: "kavach-river"},
+		},
+		Findings: findings,
+	})
+	if err != nil {
+		t.Fatalf("AutoSpecFromFS: %v", err)
+	}
+	if err := spec.NormalizeAndValidate(); err != nil {
+		t.Fatalf("NormalizeAndValidate: %v", err)
+	}
+
+	nodesByID := map[string]Node{}
+	for _, n := range spec.Nodes {
+		nodesByID[n.ID] = n
+		lowerID := strings.ToLower(n.ID)
+		lowerTitle := strings.ToLower(n.Title)
+		lowerPlain := strings.ToLower(n.Plain)
+		if lowerID == "gw_kafka" || strings.Contains(lowerTitle, "kafka") || strings.Contains(lowerPlain, "kafka") {
+			t.Errorf("unexpected Kafka node rendered for Postgres-queue repo: %+v", n)
+		}
+		if n.Group == "handlers" {
+			for _, bad := range []string{"testhandler", "mockhandler", "fakehandler", "slogtest", "riversharedtest", "testfactory", "riverdrivertest", "testutil", "mocks", "fakes", "e2e"} {
+				if strings.Contains(strings.ToLower(n.Title), bad) || strings.Contains(strings.ToLower(strings.Join(n.Code, ",")), bad) {
+					t.Errorf("test-helper handler leaked into Column 2: %+v", n)
+				}
+			}
+		}
+		if n.Group == "invariants" {
+			joinedRefs := strings.ToLower(strings.Join(n.Code, ",") + " " + n.Title + " " + n.Detail)
+			for _, bad := range []string{"riversharedtest", "testfactory", "slogtest", "testutil", "mocks", "_test.go", "teststatus", "utilstate", "clientteststate"} {
+				if strings.Contains(joinedRefs, bad) {
+					t.Errorf("test-helper finding leaked into Column 5 invariant: %+v", n)
+				}
+			}
+		}
+	}
+
+	if _, ok := nodesByID["gw_postgres"]; !ok {
+		t.Errorf("missing gw_postgres node")
+	}
+	if gwQ, ok := nodesByID["gw_queue"]; !ok || !strings.Contains(gwQ.Title, "River") {
+		t.Errorf("expected gw_queue for River, got %+v (exists=%v)", gwQ, ok)
+	}
+	entry, ok := nodesByID["in_primary"]
+	if !ok || entry.Title != "queue:jobs" {
+		t.Errorf("expected primary entry queue:jobs, got %+v (exists=%v)", entry, ok)
+	}
+	if sk, ok := nodesByID["sink_queue_enqueue"]; !ok {
+		t.Errorf("missing sink_queue_enqueue node")
+	} else {
+		for _, ref := range sk.Code {
+			if strings.HasPrefix(ref, "error.go") {
+				t.Errorf("error wrapper leaked into sink_queue_enqueue: %+v", sk)
+			}
+		}
+	}
+	if _, ok := nodesByID["sink_pg_exec"]; !ok {
+		t.Errorf("missing sink_pg_exec node")
+	}
+	if bad, ok := nodesByID["fn_jobcancel"]; ok {
+		t.Errorf("error wrapper leaked as Column-2 handler fn_jobcancel: %+v", bad)
+	}
+	if bad, ok := nodesByID["fn_middleware_work"]; ok {
+		t.Errorf("middleware leaked as Column-2 handler: %+v", bad)
+	}
+	for _, wantHandlerID := range []string{
+		"fn_client_insert",
+		"fn_client_jobcancel",
+		"fn_jobexecutor_execute",
+		"fn_batchcompleter_handlebatch",
+		"fn_jobrescuer_rescuemany",
+	} {
+		if _, ok := nodesByID[wantHandlerID]; !ok {
+			t.Errorf("expected real production handler %q in Column 2, nodes=%v", wantHandlerID, nodesByID)
+		}
+	}
+}
+
+func TestNonKafkaQueueAndStackEntrypointFallbacks(t *testing.T) {
+	cases := []struct {
+		name        string
+		files       fstest.MapFS
+		drivers     []ExtractedDriver
+		wantEntry   string
+		wantGW      string
+		wantSink    string
+		forbidKafka bool
+	}{
+		{
+			name: "nats_go",
+			files: fstest.MapFS{
+				"go.mod":  &fstest.MapFile{Data: []byte("module github.com/acme/natsworker\n\ngo 1.23\n\nrequire github.com/nats-io/nats.go v1.37.0\n")},
+				"main.go": &fstest.MapFile{Data: []byte("package main\nfunc SendMessage() {}\n")},
+			},
+			drivers:     []ExtractedDriver{{Name: "nats", Language: "go", Category: "queue", Adapter: "kavach-nats"}},
+			wantEntry:   "queue:jobs",
+			wantGW:      "gw_nats",
+			wantSink:    "sink_queue_enqueue",
+			forbidKafka: true,
+		},
+		{
+			name: "rabbitmq_amqp",
+			files: fstest.MapFS{
+				"go.mod":  &fstest.MapFile{Data: []byte("module github.com/acme/rmqworker\n\ngo 1.23\n\nrequire github.com/rabbitmq/amqp091-go v1.10.0\n")},
+				"main.go": &fstest.MapFile{Data: []byte("package main\nfunc main() {}\n")},
+			},
+			drivers:     []ExtractedDriver{{Name: "amqp091-go", Language: "go", Category: "queue", Adapter: "kavach-amqp"}},
+			wantEntry:   "queue:jobs",
+			wantGW:      "gw_rabbitmq",
+			wantSink:    "sink_queue_enqueue",
+			forbidKafka: true,
+		},
+		{
+			name: "bullmq_ts_with_res_send",
+			files: fstest.MapFS{
+				"package.json": &fstest.MapFile{Data: []byte(`{"name":"bull-worker","dependencies":{"bullmq":"^5.0.0","ioredis":"^5.4.0"}}`)},
+				"src/worker.ts": &fstest.MapFile{Data: []byte(`
+import { Queue, Worker } from "bullmq";
+const q = new Queue("emails");
+export async function sendMail(res: any, obs: any) {
+  obs.subscribe(() => {});
+  res.send("ok");
+}
+`)},
+			},
+			drivers:     []ExtractedDriver{{Name: "bullmq", Language: "typescript", Category: "queue", Adapter: "@kavachlabs/bullmq"}},
+			wantEntry:   "queue:jobs",
+			wantGW:      "gw_queue",
+			wantSink:    "sink_queue_enqueue",
+			forbidKafka: true,
+		},
+		{
+			name: "temporal_go",
+			files: fstest.MapFS{
+				"go.mod":  &fstest.MapFile{Data: []byte("module github.com/acme/wf\n\ngo 1.23\n\nrequire go.temporal.io/sdk v1.29.0\n")},
+				"main.go": &fstest.MapFile{Data: []byte("package main\nfunc main() {}\n")},
+			},
+			drivers:     []ExtractedDriver{{Name: "temporal", Language: "go", Category: "queue", Adapter: "kavach-temporal"}},
+			wantEntry:   "queue:jobs",
+			wantGW:      "gw_queue",
+			wantSink:    "sink_queue_enqueue",
+			forbidKafka: true,
+		},
+		{
+			name: "sidekiq_ruby",
+			files: fstest.MapFS{
+				"Gemfile":             &fstest.MapFile{Data: []byte("source 'https://rubygems.org'\ngem 'sidekiq'\n")},
+				"app/jobs/mail_job.rb": &fstest.MapFile{Data: []byte("class MailJob < ApplicationJob\n  def perform(id)\n  end\nend\n")},
+			},
+			drivers:     []ExtractedDriver{{Name: "sidekiq", Language: "ruby", Category: "queue", Adapter: "kavach-sidekiq"}},
+			wantEntry:   "queue:jobs",
+			wantGW:      "gw_queue",
+			wantSink:    "sink_queue_enqueue",
+			forbidKafka: true,
+		},
+		{
+			name: "celery_python",
+			files: fstest.MapFS{
+				"pyproject.toml": &fstest.MapFile{Data: []byte("[project]\nname = \"pyworker\"\ndependencies = [\"celery\", \"redis\"]\n")},
+				"tasks.py":       &fstest.MapFile{Data: []byte("from celery import shared_task\n@shared_task\ndef run_job():\n    pass\n")},
+			},
+			drivers:     []ExtractedDriver{{Name: "celery", Language: "python", Category: "queue", Adapter: "kavach-celery"}},
+			wantEntry:   "queue:jobs",
+			wantGW:      "gw_queue",
+			wantSink:    "sink_queue_enqueue",
+			forbidKafka: true,
+		},
+		{
+			name: "grpc_service",
+			files: fstest.MapFS{
+				"go.mod":  &fstest.MapFile{Data: []byte("module github.com/acme/rpcsvc\n\ngo 1.23\n\nrequire google.golang.org/grpc v1.67.0\n")},
+				"main.go": &fstest.MapFile{Data: []byte("package main\nfunc main() {}\n")},
+			},
+			drivers:     []ExtractedDriver{{Name: "grpc", Language: "go", Category: "rpc", Adapter: "kavachgrpc"}},
+			wantEntry:   "rpc:service",
+			wantGW:      "gw_grpc",
+			forbidKafka: true,
+		},
+		{
+			name: "pgx_only_sql_library_with_sendmessage_and_topic_env",
+			files: fstest.MapFS{
+				"go.mod": &fstest.MapFile{Data: []byte("module github.com/acme/sqlstore\n\ngo 1.23\n\nrequire github.com/jackc/pgx/v5 v5.7.0\n")},
+				"store.go": &fstest.MapFile{Data: []byte(`package store
+
+import (
+	"context"
+	"os"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Store struct { pool *pgxpool.Pool }
+type Slack struct{}
+func (Slack) SendMessage(string) {}
+
+func (s *Store) Save(ctx context.Context) error {
+	_ = os.Getenv("ALERT_TOPIC")
+	Slack{}.SendMessage("saved")
+	_, err := s.pool.Exec(ctx, "INSERT INTO items VALUES (1)")
+	return err
+}
+`)},
+			},
+			drivers:     []ExtractedDriver{{Name: "pgx/v5", Language: "go", Category: "database", Adapter: "kavachpgx"}},
+			wantEntry:   "db:operations",
+			wantGW:      "gw_postgres",
+			wantSink:    "sink_pg_exec",
+			forbidKafka: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := AutoSpecFromFS(tc.files, AutoOptions{Drivers: tc.drivers})
+			if err != nil {
+				t.Fatalf("AutoSpecFromFS: %v", err)
+			}
+			if err := spec.NormalizeAndValidate(); err != nil {
+				t.Fatalf("NormalizeAndValidate: %v", err)
+			}
+			byID := map[string]Node{}
+			for _, n := range spec.Nodes {
+				byID[n.ID] = n
+				if tc.forbidKafka {
+					if n.ID == "gw_kafka" || strings.Contains(strings.ToLower(n.Title), "kafka") {
+						t.Errorf("%s: unexpected Kafka node %+v", tc.name, n)
+					}
+				}
+			}
+			if entry := byID["in_primary"]; entry.Title != tc.wantEntry {
+				t.Errorf("%s: in_primary = %q, want %q", tc.name, entry.Title, tc.wantEntry)
+			}
+			if tc.wantGW != "" {
+				if _, ok := byID[tc.wantGW]; !ok {
+					t.Errorf("%s: missing expected gateway %q", tc.name, tc.wantGW)
+				}
+			}
+			if tc.wantSink != "" {
+				if _, ok := byID[tc.wantSink]; !ok {
+					t.Errorf("%s: missing expected sink %q", tc.name, tc.wantSink)
+				}
+			}
+		})
+	}
+}
+
+func TestRealKafkaFranzGoRendersKafkaBrokerAndKafkaEvents(t *testing.T) {
+	fsys := fstest.MapFS{
+		"go.mod": &fstest.MapFile{Data: []byte("module github.com/acme/consumer\n\ngo 1.23\n\nrequire (\n\tgithub.com/jackc/pgx/v5 v5.7.0\n\tgithub.com/twmb/franz-go v1.18.0\n)\n")},
+		"processor/worker.go": &fstest.MapFile{Data: []byte(`package processor
+
+import (
+	"context"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func ProcessEvent(ctx context.Context, client *kgo.Client, rec *kgo.Record) {
+	client.ProduceSync(ctx, rec)
+}
+`)},
+	}
+
+	spec, err := AutoSpecFromFS(fsys, AutoOptions{
+		Drivers: []ExtractedDriver{
+			{Name: "pgx/v5", Language: "go", Category: "database", Adapter: "kavachpgx"},
+			{Name: "franz-go", Language: "go", Category: "queue", Adapter: "kavachkgo"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AutoSpecFromFS: %v", err)
+	}
+	if err := spec.NormalizeAndValidate(); err != nil {
+		t.Fatalf("NormalizeAndValidate: %v", err)
+	}
+
+	byID := map[string]Node{}
+	for _, n := range spec.Nodes {
+		byID[n.ID] = n
+	}
+	gw, ok := byID["gw_kafka"]
+	if !ok || gw.Title != "Kafka Broker" {
+		t.Fatalf("expected gw_kafka with title Kafka Broker, got %+v (exists=%v)", gw, ok)
+	}
+	entry, ok := byID["in_primary"]
+	if !ok || entry.Title != "kafka:events" {
+		t.Fatalf("expected in_primary with title kafka:events, got %+v (exists=%v)", entry, ok)
+	}
+	if _, ok := byID["sink_kafka_produce"]; !ok {
+		t.Fatalf("expected sink_kafka_produce for real franz-go producer")
+	}
+}
+
+

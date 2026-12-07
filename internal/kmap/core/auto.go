@@ -45,14 +45,15 @@ type AutoInvariant struct {
 }
 
 type autoScanData struct {
-	service    string
-	language   string
-	files      int
-	routes     []autoRoute
-	handlers   []autoHandler
-	gateways   map[string]*autoGateway
-	sinks      map[string]*autoSink
-	invariants []AutoInvariant
+	service          string
+	language         string
+	files            int
+	routes           []autoRoute
+	handlers         []autoHandler
+	fallbackHandlers []autoHandler
+	gateways         map[string]*autoGateway
+	sinks            map[string]*autoSink
+	invariants       []AutoInvariant
 }
 
 type autoRoute struct {
@@ -65,14 +66,18 @@ type autoRoute struct {
 type autoHandler struct {
 	id         string
 	name       string
-	kind       string // http, kafka, grpc, handler
+	kind       string // http, kafka, grpc, queue, handler
 	file       string
 	code       string
 	readsDB    bool
 	writesDB   bool
 	usesRedis  bool
 	usesKafkaP bool
+	usesQueue  bool
 	usesHTTP   bool
+	exported   bool
+	directIO   bool
+	txOverload bool
 	topics     []string
 }
 
@@ -210,12 +215,36 @@ func applyExtractedDrivers(sd *autoScanData, drivers []ExtractedDriver) {
 			addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis cache and coordination reads/writes", "")
 		case "queue":
 			switch {
-			case strings.Contains(nameLower, "nats"):
-				addAutoGateway(sd, "gw_nats", "external", "NATS", "NATS messaging stream", "")
-			case strings.Contains(nameLower, "amqp") || strings.Contains(nameLower, "rabbit") || strings.Contains(nameLower, "lapin"):
-				addAutoGateway(sd, "gw_rabbitmq", "external", "RabbitMQ", "AMQP message broker", "")
-			default:
+			case isKafkaDriverName(nameLower):
 				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Event stream consumer & producer", "")
+			case strings.Contains(nameLower, "nats"):
+				addAutoGateway(sd, "gw_nats", "external", "Message Queue (NATS)", "NATS / JetStream messaging stream", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
+			case strings.Contains(nameLower, "amqp") || strings.Contains(nameLower, "rabbit") || strings.Contains(nameLower, "lapin"):
+				addAutoGateway(sd, "gw_rabbitmq", "external", "Message Queue (RabbitMQ)", "AMQP message broker", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
+			case strings.Contains(nameLower, "river"):
+				addAutoGateway(sd, "gw_queue", "state", "Job Queue (River)", "PostgreSQL-backed transactional job queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Transactional job enqueue (River)", "")
+			case strings.Contains(nameLower, "bullmq"):
+				addAutoGateway(sd, "gw_queue", "external", "Job Queue (BullMQ)", "Redis-backed job queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Job queue enqueue (BullMQ)", "")
+			case strings.Contains(nameLower, "temporal"):
+				addAutoGateway(sd, "gw_queue", "external", "Workflow Queue (Temporal)", "Temporal workflow & activity task queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Workflow task enqueue (Temporal)", "")
+			case strings.Contains(nameLower, "sidekiq"):
+				addAutoGateway(sd, "gw_queue", "external", "Job Queue (Sidekiq)", "Redis-backed background job queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Background job enqueue (Sidekiq)", "")
+			case strings.Contains(nameLower, "celery"):
+				addAutoGateway(sd, "gw_queue", "external", "Job Queue (Celery)", "Distributed background task queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Background task enqueue (Celery)", "")
+			default:
+				title := "Job / Message Queue"
+				if d.Name != "" {
+					title = fmt.Sprintf("Job / Message Queue (%s)", d.Name)
+				}
+				addAutoGateway(sd, "gw_queue", "external", title, "Queue / worker driver", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue enqueue / publish output", "")
 			}
 		case "rpc":
 			addAutoGateway(sd, "gw_grpc", "external", "gRPC", "RPC transport", "")
@@ -227,18 +256,36 @@ func applyExtractedDrivers(sd *autoScanData, drivers []ExtractedDriver) {
 	}
 }
 
+func isKafkaDriverName(nameLower string) bool {
+	return strings.Contains(nameLower, "kafka") ||
+		strings.Contains(nameLower, "franz-go") ||
+		strings.Contains(nameLower, "sarama") ||
+		strings.Contains(nameLower, "kavachkgo")
+}
+
 func detectAutoManifestsFS(fsys fs.FS, sd *autoScanData) {
 	if data, err := fs.ReadFile(fsys, "go.mod"); err == nil {
 		sd.language = "go"
 		text := string(data)
 		for _, line := range strings.Split(text, "\n") {
 			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "module ") && sd.service == "" {
+			if t == "" || strings.HasPrefix(t, "//") {
+				continue
+			}
+			if strings.HasPrefix(t, "module ") {
 				fields := strings.Fields(t)
 				if len(fields) >= 2 {
-					parts := strings.Split(strings.Trim(fields[1], `"`), "/")
-					sd.service = cleanAutoName(parts[len(parts)-1])
+					modPath := strings.Trim(fields[1], `"`)
+					if sd.service == "" {
+						parts := strings.Split(modPath, "/")
+						sd.service = cleanAutoName(parts[len(parts)-1])
+					}
+					if modPath == "github.com/riverqueue/river" {
+						addAutoGateway(sd, "gw_queue", "state", "Job Queue (River)", "PostgreSQL-backed transactional job queue", "")
+						addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Transactional job enqueue (River)", "")
+					}
 				}
+				continue
 			}
 			if strings.Contains(line, "// indirect") {
 				continue
@@ -249,12 +296,22 @@ func detectAutoManifestsFS(fsys fs.FS, sd *autoScanData) {
 				addAutoGateway(sd, "gw_postgres", "state", "PostgreSQL / SQL", "SQL database driver", "")
 			case strings.Contains(t, "github.com/redis/go-redis") || strings.Contains(t, "github.com/go-redis/redis"):
 				addAutoGateway(sd, "gw_redis", "state", "Redis", "Cache / coordination state (go-redis)", "")
-			case strings.Contains(t, "github.com/twmb/franz-go") || strings.Contains(t, "github.com/segmentio/kafka-go") || strings.Contains(t, "sarama"):
+			case strings.Contains(t, "github.com/twmb/franz-go") || strings.Contains(t, "github.com/segmentio/kafka-go") ||
+				strings.Contains(t, "github.com/IBM/sarama") || strings.Contains(t, "github.com/Shopify/sarama") ||
+				strings.Contains(t, "github.com/confluentinc/confluent-kafka-go"):
 				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Event stream consumer & producer", "")
 			case strings.Contains(t, "github.com/nats-io/nats.go"):
-				addAutoGateway(sd, "gw_nats", "external", "NATS", "NATS JetStream / messaging", "")
+				addAutoGateway(sd, "gw_nats", "external", "Message Queue (NATS)", "NATS JetStream / messaging", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
 			case strings.Contains(t, "github.com/rabbitmq/amqp091-go"):
-				addAutoGateway(sd, "gw_rabbitmq", "external", "RabbitMQ", "AMQP broker", "")
+				addAutoGateway(sd, "gw_rabbitmq", "external", "Message Queue (RabbitMQ)", "AMQP broker", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
+			case strings.Contains(t, "github.com/riverqueue/river"):
+				addAutoGateway(sd, "gw_queue", "state", "Job Queue (River)", "PostgreSQL-backed transactional job queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Transactional job enqueue (River)", "")
+			case strings.Contains(t, "go.temporal.io/sdk"):
+				addAutoGateway(sd, "gw_queue", "external", "Workflow Queue (Temporal)", "Temporal workflow & activity task queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Workflow task enqueue (Temporal)", "")
 			case strings.Contains(t, "google.golang.org/grpc") || strings.Contains(t, "connectrpc.com/connect"):
 				addAutoGateway(sd, "gw_grpc", "external", "gRPC / Connect", "RPC transport", "")
 			}
@@ -287,11 +344,24 @@ func detectAutoManifestsFS(fsys fs.FS, sd *autoScanData) {
 			if prod["ioredis"] || prod["@kavachlabs/ioredis"] || prod["redis"] || prod["bullmq"] {
 				addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis cache & coordination client", "")
 			}
+			if prod["bullmq"] {
+				addAutoGateway(sd, "gw_queue", "external", "Job Queue (BullMQ)", "Redis-backed job queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Job queue enqueue (BullMQ)", "")
+			}
+			if prod["@temporalio/worker"] || prod["@temporalio/client"] {
+				addAutoGateway(sd, "gw_queue", "external", "Workflow Queue (Temporal)", "Temporal TypeScript workflow queue", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Workflow task enqueue (Temporal)", "")
+			}
 			if prod["kafkajs"] || prod["@kavachlabs/kafkajs"] {
 				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "kafkajs client", "")
 			}
+			if prod["nats"] {
+				addAutoGateway(sd, "gw_nats", "external", "Message Queue (NATS)", "NATS messaging client", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
+			}
 			if prod["amqplib"] {
-				addAutoGateway(sd, "gw_rabbitmq", "external", "RabbitMQ", "amqplib client", "")
+				addAutoGateway(sd, "gw_rabbitmq", "external", "Message Queue (RabbitMQ)", "amqplib client", "")
+				addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
 			}
 			if prod["express"] || prod["fastify"] || prod["hono"] || prod["@nestjs/core"] || prod["@kavachlabs/http"] {
 				addAutoSink(sd, "http:response", "http:response", "HTTP response emitted to caller", "")
@@ -301,20 +371,28 @@ func detectAutoManifestsFS(fsys fs.FS, sd *autoScanData) {
 	}
 	if data, err := fs.ReadFile(fsys, "Cargo.toml"); err == nil {
 		sd.language = "rust"
-		text := string(data)
-		if strings.Contains(text, "sqlx") || strings.Contains(text, "diesel") || strings.Contains(text, "sea-orm") || strings.Contains(text, "tokio-postgres") {
+		prodText := extractCargoProdDepsText(string(data))
+		if strings.Contains(prodText, "sqlx") || strings.Contains(prodText, "diesel") || strings.Contains(prodText, "sea-orm") || strings.Contains(prodText, "tokio-postgres") {
 			addAutoGateway(sd, "gw_postgres", "state", "PostgreSQL / SQL", "Rust SQL database pool", "")
 		}
-		if strings.Contains(text, "redis") || strings.Contains(text, "deadpool-redis") {
+		if strings.Contains(prodText, "redis") || strings.Contains(prodText, "deadpool-redis") {
 			addAutoGateway(sd, "gw_redis", "state", "Redis", "Rust Redis client", "")
 		}
-		if strings.Contains(text, "rdkafka") {
+		if strings.Contains(prodText, "rdkafka") {
 			addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "rdkafka client", "")
 		}
-		if strings.Contains(text, "lapin") {
-			addAutoGateway(sd, "gw_rabbitmq", "external", "RabbitMQ", "lapin AMQP client", "")
+		if strings.Contains(prodText, "async-nats") {
+			addAutoGateway(sd, "gw_nats", "external", "Message Queue (NATS)", "async-nats client", "")
+			addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
 		}
-		if strings.Contains(text, "axum") || strings.Contains(text, "actix-web") {
+		if strings.Contains(prodText, "lapin") {
+			addAutoGateway(sd, "gw_rabbitmq", "external", "Message Queue (RabbitMQ)", "lapin AMQP client", "")
+			addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Queue / message publish output", "")
+		}
+		if strings.Contains(prodText, "tonic") {
+			addAutoGateway(sd, "gw_grpc", "external", "gRPC", "tonic RPC transport", "")
+		}
+		if strings.Contains(prodText, "axum") || strings.Contains(prodText, "actix-web") {
 			addAutoSink(sd, "http:response", "http:response", "HTTP response emitted by Rust server", "")
 		}
 		return
@@ -328,7 +406,11 @@ func detectAutoManifestsFS(fsys fs.FS, sd *autoScanData) {
 		if strings.Contains(lower, "redis") || strings.Contains(lower, "celery") {
 			addAutoGateway(sd, "gw_redis", "state", "Redis", "Python Redis / Celery backend", "")
 		}
-		if strings.Contains(lower, "aiokafka") || strings.Contains(lower, "kafka") {
+		if strings.Contains(lower, "celery") {
+			addAutoGateway(sd, "gw_queue", "external", "Job Queue (Celery)", "Distributed background task queue", "")
+			addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Background task enqueue (Celery)", "")
+		}
+		if strings.Contains(lower, "aiokafka") || strings.Contains(lower, "kafka-python") || strings.Contains(lower, "confluent-kafka") || strings.Contains(lower, "confluent_kafka") {
 			addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Python Kafka client", "")
 		}
 		if strings.Contains(lower, "fastapi") || strings.Contains(lower, "flask") || strings.Contains(lower, "django") {
@@ -345,6 +427,10 @@ func detectAutoManifestsFS(fsys fs.FS, sd *autoScanData) {
 		if strings.Contains(lower, "redis") || strings.Contains(lower, "sidekiq") {
 			addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis / Sidekiq coordination", "")
 		}
+		if strings.Contains(lower, "sidekiq") {
+			addAutoGateway(sd, "gw_queue", "external", "Job Queue (Sidekiq)", "Redis-backed background job queue", "")
+			addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Background job enqueue (Sidekiq)", "")
+		}
 		if strings.Contains(lower, "karafka") || strings.Contains(lower, "rdkafka") {
 			addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Karafka Kafka consumer/producer", "")
 		}
@@ -352,6 +438,37 @@ func detectAutoManifestsFS(fsys fs.FS, sd *autoScanData) {
 			addAutoSink(sd, "http:response", "http:response", "HTTP response emitted to caller", "")
 		}
 	}
+}
+
+func extractCargoProdDepsText(src string) string {
+	var b strings.Builder
+	section := ""
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			continue
+		}
+		if strings.Contains(section, "dev-dependencies") || strings.Contains(section, "build-dependencies") {
+			continue
+		}
+		if section == "dependencies" || section == "workspace.dependencies" ||
+			strings.HasSuffix(section, ".dependencies") ||
+			strings.HasPrefix(section, "dependencies.") ||
+			strings.HasPrefix(section, "workspace.dependencies.") {
+			b.WriteString(section)
+			b.WriteByte(' ')
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
 }
 
 func readFirstManifestFS(fsys fs.FS, paths ...string) ([]byte, error) {
@@ -389,15 +506,15 @@ func collectAutoSourceBucketsFS(fsys fs.FS) (*autoSourceBuckets, error) {
 		name := d.Name()
 		lower := strings.ToLower(name)
 		switch {
-		case strings.HasSuffix(lower, ".go") && !strings.HasSuffix(lower, "_test.go"):
+		case strings.HasSuffix(lower, ".go") && !isTestHelperFileName(lower):
 			b.goFiles = append(b.goFiles, rel)
 		case isAutoTSFile(name):
 			b.tsFiles = append(b.tsFiles, rel)
-		case strings.HasSuffix(lower, ".rs") && !strings.HasSuffix(lower, "_test.rs"):
+		case strings.HasSuffix(lower, ".rs") && !isTestHelperFileName(lower):
 			b.rustFiles = append(b.rustFiles, rel)
-		case strings.HasSuffix(lower, ".py") && !strings.HasPrefix(lower, "test_") && !strings.HasSuffix(lower, "_test.py"):
+		case strings.HasSuffix(lower, ".py") && !isTestHelperFileName(lower):
 			b.pyFiles = append(b.pyFiles, rel)
-		case strings.HasSuffix(lower, ".rb") && !strings.HasSuffix(lower, "_spec.rb") && !strings.HasSuffix(lower, "_test.rb"):
+		case strings.HasSuffix(lower, ".rb") && !isTestHelperFileName(lower):
 			b.rbFiles = append(b.rbFiles, rel)
 		}
 		return nil
@@ -448,6 +565,8 @@ func scanAutoGoFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 		rel = filepath.ToSlash(rel)
 
 		imports := map[string]string{}
+		fileHasKafkaImport := false
+		fileHasRiverImport := false
 		for _, imp := range f.Imports {
 			p, err := strconv.Unquote(imp.Path.Value)
 			if err != nil {
@@ -474,10 +593,35 @@ func scanAutoGoFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				addAutoGateway(sd, "gw_postgres", "state", "PostgreSQL / SQL", "SQL queries and transactions", "")
 			case strings.HasPrefix(p, "github.com/redis/go-redis") || strings.HasPrefix(p, "github.com/go-redis/redis"):
 				addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis cache and coordination reads/writes", "")
-			case strings.HasPrefix(p, "github.com/twmb/franz-go") || strings.HasPrefix(p, "github.com/segmentio/kafka-go") || strings.Contains(p, "sarama"):
-				addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", "")
+			case isGoKafkaImportPath(p):
+				fileHasKafkaImport = true
+				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", "")
+			case strings.HasPrefix(p, "github.com/nats-io/nats.go"):
+				addAutoGateway(sd, "gw_nats", "external", "Message Queue (NATS)", "NATS / JetStream messaging", "")
+			case strings.HasPrefix(p, "github.com/rabbitmq/amqp091-go"):
+				addAutoGateway(sd, "gw_rabbitmq", "external", "Message Queue (RabbitMQ)", "AMQP broker", "")
+			case strings.HasPrefix(p, "github.com/riverqueue/river"):
+				fileHasRiverImport = true
+				addAutoGateway(sd, "gw_queue", "state", "Job Queue (River)", "PostgreSQL-backed transactional job queue", "")
+			case strings.HasPrefix(p, "go.temporal.io/sdk"):
+				addAutoGateway(sd, "gw_queue", "external", "Workflow Queue (Temporal)", "Temporal workflow & activity task queue", "")
+			case strings.HasPrefix(p, "google.golang.org/grpc") || strings.HasPrefix(p, "connectrpc.com/connect"):
+				addAutoGateway(sd, "gw_grpc", "external", "gRPC / Connect", "RPC transport", "")
 			}
 		}
+
+		type parsedGoFunc struct {
+			h          autoHandler
+			rawName    string
+			recvType   string
+			isExported bool
+			hasRecv    bool
+			hasCtx     bool
+			pureErr    bool
+			directIO   bool
+			callees    []string
+		}
+		var fileFuncs []parsedGoFunc
 
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -488,16 +632,26 @@ func scanAutoGoFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 			endLine := fset.Position(fn.End()).Line
 			fnCode := fmt.Sprintf("%s:%d-%d", rel, startLine, endLine)
 			fnName := autoFuncName(fn)
+			recvType := autoFuncReceiverType(fn)
+			hasRecv := recvType != ""
+			hasCtx := hasGoContextParam(fn)
+			pureErr := isPureErrorHelperFunc(fn)
+			isExported := fn.Name.IsExported()
 
-			hKind := classifyAutoHandler(fn, rel)
+			hKind := classifyAutoHandler(fn, rel, fileHasKafkaImport || sd.gateways["gw_kafka"] != nil)
 			h := autoHandler{
 				name: fnName,
 				kind: hKind,
 				file: rel,
 				code: fnCode,
 			}
+			if !pureErr && hasRecv && hasCtx && (fileHasRiverImport || sd.gateways["gw_queue"] != nil) && isQueueWorkerEntryMethod(fn.Name.Name) {
+				h.usesQueue = true
+			}
 
+			var callees []string
 			if fn.Body != nil {
+				recvIdent := autoFuncReceiverIdent(fn)
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					switch x := n.(type) {
 					case *ast.CompositeLit:
@@ -515,14 +669,23 @@ func scanAutoGoFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 					case *ast.CallExpr:
 						sel, ok := x.Fun.(*ast.SelectorExpr)
 						if !ok {
+							if id, ok := x.Fun.(*ast.Ident); ok {
+								callees = append(callees, id.Name)
+							}
 							return true
 						}
 						method := sel.Sel.Name
 						line := fset.Position(x.Pos()).Line
 						ref := fmt.Sprintf("%s:%d", rel, line)
+						if hasRecv && recvIdent != "" {
+							if id, ok := sel.X.(*ast.Ident); ok && id.Name == recvIdent {
+								callees = append(callees, recvType+"."+method)
+							}
+						}
 
+						var pkgPath string
 						if id, ok := sel.X.(*ast.Ident); ok {
-							pkgPath := imports[id.Name]
+							pkgPath = imports[id.Name]
 							switch {
 							case (pkgPath == "database/sql" && (method == "Open" || method == "OpenDB")) ||
 								(strings.HasPrefix(pkgPath, "github.com/jackc/pgx") && (method == "New" || method == "NewWithConfig" || method == "Connect")) ||
@@ -585,15 +748,28 @@ func scanAutoGoFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 							}
 						}
 
-						switch method {
-						case "Produce", "ProduceSync", "WriteMessages", "SendMessage":
-							h.usesKafkaP = true
-							addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
-						case "PollFetches", "FetchMessage", "ConsumeClaim":
-							addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
+						if fileHasKafkaImport || looksLikeKafkaReceiver(recvLower) {
+							switch method {
+							case "Produce", "ProduceSync", "WriteMessages", "SendMessage":
+								h.usesKafkaP = true
+								addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
+							case "PollFetches", "FetchMessage", "ConsumeClaim":
+								addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
+							}
+						}
+						if !pureErr && !isErrorHelperPkg(pkgPath, recvLower) && (fileHasRiverImport || sd.gateways["gw_queue"] != nil) {
+							switch method {
+							case "Insert", "InsertTx", "InsertMany", "InsertManyTx", "InsertManyFast", "InsertManyFastTx",
+								"Enqueue", "ExecuteWorkflow", "SignalWorkflow",
+								"JobInsertMany", "JobInsertFastMany", "JobInsertUniqueMany",
+								"JobCompleteMany", "JobSetStateIfRunning", "JobSetStateIfRunningMany",
+								"JobRescueMany", "JobCancel", "JobRetry", "JobDelete", "JobDeleteMany", "JobDeleteBefore", "JobUpdate":
+								h.usesQueue = true
+								addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Job / message queue enqueue", ref)
+							}
 						}
 
-						if len(x.Args) >= 2 {
+						if len(x.Args) >= 2 && (fileHasKafkaImport || sd.gateways["gw_kafka"] != nil) {
 							if envKey, ok := autoStringLit(x.Args[0]); ok && strings.Contains(strings.ToUpper(envKey), "TOPIC") {
 								if defVal, ok := autoStringLit(x.Args[1]); ok && autoLooksLikeTopic(defVal) {
 									upperKey := strings.ToUpper(envKey)
@@ -611,30 +787,157 @@ func scanAutoGoFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				})
 			}
 
+			fileFuncs = append(fileFuncs, parsedGoFunc{
+				h:          h,
+				rawName:    fn.Name.Name,
+				recvType:   recvType,
+				isExported: isExported,
+				hasRecv:    hasRecv,
+				hasCtx:     hasCtx,
+				pureErr:    pureErr,
+				directIO:   h.writesDB || h.readsDB || h.usesQueue || h.usesKafkaP || h.usesRedis,
+				callees:    callees,
+			})
+		}
+
+		// Propagate DB/queue/gateway effects across same-file call chains so exported
+		// entrypoints (e.g. Client.Insert -> validateParamsAndInsertMany -> insertMany)
+		// inherit the effects of their private helper delegates.
+		funcByName := make(map[string]int, len(fileFuncs))
+		for i := range fileFuncs {
+			funcByName[fileFuncs[i].h.name] = i
+		}
+		for changed := true; changed; {
+			changed = false
+			for i := range fileFuncs {
+				if fileFuncs[i].pureErr {
+					continue
+				}
+				for _, cname := range fileFuncs[i].callees {
+					j, ok := funcByName[cname]
+					if !ok || j == i {
+						continue
+					}
+					src := &fileFuncs[j].h
+					dst := &fileFuncs[i].h
+					if src.readsDB && !dst.readsDB {
+						dst.readsDB = true
+						changed = true
+					}
+					if src.writesDB && !dst.writesDB {
+						dst.writesDB = true
+						changed = true
+					}
+					if src.usesRedis && !dst.usesRedis {
+						dst.usesRedis = true
+						changed = true
+					}
+					if src.usesQueue && !dst.usesQueue {
+						dst.usesQueue = true
+						changed = true
+					}
+					if src.usesKafkaP && !dst.usesKafkaP {
+						dst.usesKafkaP = true
+						changed = true
+					}
+					if src.usesHTTP && !dst.usesHTTP {
+						dst.usesHTTP = true
+						changed = true
+					}
+				}
+			}
+		}
+
+		// Track private helper methods already represented by an exported entrypoint
+		// on the same receiver (excluding Start/Stop lifecycle wrappers).
+		delegatedToExported := map[string]bool{}
+		for i := range fileFuncs {
+			pf := &fileFuncs[i]
+			if !pf.isExported || isLifecycleMethodName(pf.rawName) {
+				continue
+			}
+			for _, cname := range pf.callees {
+				if j, ok := funcByName[cname]; ok && !fileFuncs[j].isExported {
+					delegatedToExported[cname] = true
+				}
+			}
+		}
+		for changed := true; changed; {
+			changed = false
+			for i := range fileFuncs {
+				if !delegatedToExported[fileFuncs[i].h.name] {
+					continue
+				}
+				for _, cname := range fileFuncs[i].callees {
+					if j, ok := funcByName[cname]; ok && !fileFuncs[j].isExported && !delegatedToExported[cname] {
+						delegatedToExported[cname] = true
+						changed = true
+					}
+				}
+			}
+		}
+
+		for i := range fileFuncs {
+			pf := &fileFuncs[i]
+			h := pf.h
 			if h.kind != "" {
 				sd.handlers = append(sd.handlers, h)
+				continue
+			}
+			if pf.rawName == "main" || pf.rawName == "init" || pf.pureErr || isTestHelperPath(rel) {
+				continue
+			}
+			if !h.writesDB && !h.readsDB && !h.usesQueue {
+				continue
+			}
+			if isLifecycleMethodName(pf.rawName) {
+				continue
+			}
+			if !pf.isExported {
+				if delegatedToExported[h.name] || !pf.hasRecv || !pf.hasCtx || !pf.directIO {
+					continue
+				}
+			}
+			fb := h
+			fb.exported = pf.isExported
+			fb.directIO = pf.directIO
+			if strings.HasSuffix(pf.rawName, "Tx") {
+				nonTx := strings.TrimSuffix(h.name, "Tx")
+				if _, hasSibling := funcByName[nonTx]; hasSibling {
+					fb.txOverload = true
+				}
+			}
+			if fb.usesQueue {
+				fb.kind = "queue"
+			} else {
+				fb.kind = "handler"
+			}
+			if !isNoiseAutoHandler(fb) {
+				sd.fallbackHandlers = append(sd.fallbackHandlers, fb)
 			}
 		}
 	}
 
-	if len(produceTopics) == 0 && len(allTopics) > 0 {
-		for t, ref := range allTopics {
-			produceTopics[t] = ref
+	if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka {
+		if len(produceTopics) == 0 && len(allTopics) > 0 {
+			for t, ref := range allTopics {
+				produceTopics[t] = ref
+			}
 		}
-	}
-	for _, topic := range autoSortedMapKeys(produceTopics) {
-		sinkName := "kafka:" + topic
-		addAutoSink(sd, sinkName, sinkName, "Kafka produce topic "+topic, produceTopics[topic])
-	}
-	if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka && len(produceTopics) == 0 {
-		addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", "")
-	}
-	for _, topic := range autoSortedMapKeys(consumeTopics) {
-		sd.routes = append(sd.routes, autoRoute{
-			method: "KAFKA",
-			path:   topic,
-			code:   consumeTopics[topic],
-		})
+		for _, topic := range autoSortedMapKeys(produceTopics) {
+			sinkName := "kafka:" + topic
+			addAutoSink(sd, sinkName, sinkName, "Kafka produce topic "+topic, produceTopics[topic])
+		}
+		if len(produceTopics) == 0 {
+			addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", "")
+		}
+		for _, topic := range autoSortedMapKeys(consumeTopics) {
+			sd.routes = append(sd.routes, autoRoute{
+				method: "KAFKA",
+				path:   topic,
+				code:   consumeTopics[topic],
+			})
+		}
 	}
 
 	return nil
@@ -732,15 +1035,7 @@ func buildAutoSpec(sd *autoScanData, opts AutoOptions) *Spec {
 		entryIDs = append(entryIDs, id)
 	}
 	if len(entryIDs) == 0 {
-		source := "service:" + sd.service
-		plain := "Service entrypoint for " + sd.service
-		if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka {
-			source = "kafka:events"
-			plain = "Inbound Kafka event stream"
-		} else if _, hasHTTP := sd.sinks["http:response"]; hasHTTP {
-			source = "http:request"
-			plain = "Inbound HTTP request"
-		}
+		source, plain := primaryAutoEntrypoint(sd)
 		id := addNode(Node{
 			ID:    "in_primary",
 			Group: "entries",
@@ -769,13 +1064,21 @@ func buildAutoSpec(sd *autoScanData, opts AutoOptions) *Spec {
 	// so handlers connected to invariants are prioritized.
 	synthesizedInvs, totalInvs := extractVisualInvariants(sd, opts)
 
-	// 2. Strip telemetry/hook/middleware noise and rank remaining domain handlers.
+	// 2. Strip telemetry/hook/middleware/test-helper noise and rank remaining domain handlers.
 	domainHandlers := make([]autoHandler, 0, len(sd.handlers))
 	for _, h := range sd.handlers {
 		if isNoiseAutoHandler(h) {
 			continue
 		}
 		domainHandlers = append(domainHandlers, h)
+	}
+	if len(domainHandlers) == 0 && len(sd.fallbackHandlers) > 0 {
+		for _, h := range sd.fallbackHandlers {
+			if isNoiseAutoHandler(h) {
+				continue
+			}
+			domainHandlers = append(domainHandlers, h)
+		}
 	}
 	invBonusByHandler := map[int]int{}
 	for idx, h := range domainHandlers {
@@ -974,6 +1277,18 @@ func buildAutoSpec(sd *autoScanData, opts AutoOptions) *Spec {
 					addEdge(h.id, sid, "emits", "")
 					sinkConnected[sid] = true
 				}
+			}
+		}
+		if h.usesQueue {
+			for _, gwid := range []string{"gw_queue", "gw_nats", "gw_rabbitmq"} {
+				if nodeSet[gwid] {
+					addEdge(h.id, gwid, "writes", "Queue")
+					gwConnected[gwid] = true
+				}
+			}
+			if sid := sinkIDByName["queue:enqueue"]; sid != "" {
+				addEdge(h.id, sid, "emits", "")
+				sinkConnected[sid] = true
 			}
 		}
 		if h.kind == "http" {
@@ -1285,14 +1600,36 @@ func handlerMatchesInvariant(h autoHandler, inv synthesizedInvariant) bool {
 }
 
 // isNoiseAutoHandler filters tracing/metrics/logging hooks, middleware wrappers,
-// and CLI/health boilerplate from Column 2 so domain logic stays legible.
+// test-helper handlers, and CLI/health boilerplate from Column 2 so domain logic stays legible.
 func isNoiseAutoHandler(h autoHandler) bool {
+	if isTestHelperPath(h.file) {
+		return true
+	}
 	lowerName := strings.ToLower(h.name)
 	shortName := lowerName
+	recvName := ""
 	if dot := strings.LastIndexByte(lowerName, '.'); dot >= 0 {
+		recvName = lowerName[:dot]
 		shortName = lowerName[dot+1:]
 	}
+	normName := strings.ReplaceAll(lowerName, "_", "")
 	lowerFile := strings.ToLower(h.file)
+
+	if strings.Contains(normName, "testhandler") ||
+		strings.Contains(normName, "mockhandler") ||
+		strings.Contains(normName, "fakehandler") ||
+		strings.Contains(normName, "slogtest") ||
+		strings.Contains(lowerName, "middlewaredefaults") ||
+		strings.Contains(lowerName, "middlewarefunc") ||
+		strings.HasPrefix(lowerName, "hook") ||
+		strings.Contains(lowerFile, "hook_defaults") ||
+		strings.Contains(lowerFile, "middleware_defaults") {
+		return true
+	}
+	if (strings.HasSuffix(recvName, "middleware") || strings.Contains(recvName, "middleware")) &&
+		!h.writesDB && !h.usesKafkaP && !h.usesRedis {
+		return true
+	}
 
 	noiseSuffixes := []string{"hook", "tracer", "metrics", "logger", "middleware"}
 	for _, sfx := range noiseSuffixes {
@@ -1391,7 +1728,7 @@ var autoRouteMethods = map[string]string{
 	"PATCH": "PATCH", "Patch": "PATCH",
 }
 
-func classifyAutoHandler(fn *ast.FuncDecl, relPath string) string {
+func classifyAutoHandler(fn *ast.FuncDecl, relPath string, hasKafka bool) string {
 	if fn.Name == nil || fn.Name.Name == "main" || fn.Name.Name == "init" {
 		return ""
 	}
@@ -1420,7 +1757,7 @@ func classifyAutoHandler(fn *ast.FuncDecl, relPath string) string {
 	if inPkg && fn.Name.IsExported() {
 		for _, p := range []string{"Handle", "Process", "Consume", "StartProcessing", "Serve"} {
 			if strings.HasPrefix(fn.Name.Name, p) {
-				if strings.Contains(strings.ToLower(fn.Name.Name), "event") || strings.Contains(strings.ToLower(fn.Name.Name), "process") {
+				if hasKafka && (strings.Contains(strings.ToLower(fn.Name.Name), "event") || strings.Contains(strings.ToLower(fn.Name.Name), "process")) {
 					return "kafka"
 				}
 				return "handler"
@@ -1428,6 +1765,52 @@ func classifyAutoHandler(fn *ast.FuncDecl, relPath string) string {
 		}
 	}
 	return ""
+}
+
+func isGoKafkaImportPath(p string) bool {
+	return strings.HasPrefix(p, "github.com/twmb/franz-go") ||
+		strings.HasPrefix(p, "github.com/segmentio/kafka-go") ||
+		strings.HasPrefix(p, "github.com/IBM/sarama") ||
+		strings.HasPrefix(p, "github.com/Shopify/sarama") ||
+		strings.HasPrefix(p, "github.com/confluentinc/confluent-kafka-go") ||
+		strings.Contains(p, "/sarama")
+}
+
+func looksLikeKafkaReceiver(recvLower string) bool {
+	return strings.Contains(recvLower, "kafka") ||
+		strings.Contains(recvLower, "kgo") ||
+		strings.Contains(recvLower, "sarama")
+}
+
+func hasNonKafkaQueueGateway(sd *autoScanData) bool {
+	if sd == nil {
+		return false
+	}
+	for _, id := range []string{"gw_queue", "gw_nats", "gw_rabbitmq"} {
+		if _, ok := sd.gateways[id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func primaryAutoEntrypoint(sd *autoScanData) (source, plain string) {
+	if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka {
+		return "kafka:events", "Inbound Kafka event stream"
+	}
+	if hasNonKafkaQueueGateway(sd) {
+		return "queue:jobs", "Inbound queue jobs & messages"
+	}
+	if _, hasHTTP := sd.sinks["http:response"]; hasHTTP {
+		return "http:request", "Inbound HTTP request"
+	}
+	if _, hasGRPC := sd.gateways["gw_grpc"]; hasGRPC {
+		return "rpc:service", "Inbound RPC service calls"
+	}
+	if sd.gateways["gw_postgres"] != nil || sd.gateways["gw_redis"] != nil {
+		return "db:operations", "Database & stateful operations"
+	}
+	return "service:entrypoint", "Service entrypoint for " + sd.service
 }
 
 func handlerScore(h autoHandler) int {
@@ -1444,8 +1827,20 @@ func handlerScore(h autoHandler) int {
 	if h.usesKafkaP {
 		score += 4
 	}
+	if h.usesQueue {
+		score += 2
+	}
 	if h.usesHTTP {
 		score += 1
+	}
+	if h.exported {
+		score += 2
+	}
+	if h.directIO {
+		score += 1
+	}
+	if h.txOverload {
+		score -= 2
 	}
 	if h.kind == "kafka" || h.kind == "http" {
 		score += 1
@@ -1454,13 +1849,93 @@ func handlerScore(h autoHandler) int {
 }
 
 func autoFuncName(fn *ast.FuncDecl) string {
-	if fn.Recv != nil && len(fn.Recv.List) > 0 {
-		recv := strings.TrimPrefix(autoExprString(fn.Recv.List[0].Type), "*")
-		if recv != "" {
-			return recv + "." + fn.Name.Name
-		}
+	if recv := autoFuncReceiverType(fn); recv != "" {
+		return recv + "." + fn.Name.Name
 	}
 	return fn.Name.Name
+}
+
+func autoFuncReceiverType(fn *ast.FuncDecl) string {
+	if fn.Recv != nil && len(fn.Recv.List) > 0 {
+		return strings.TrimPrefix(autoExprString(fn.Recv.List[0].Type), "*")
+	}
+	return ""
+}
+
+func autoFuncReceiverIdent(fn *ast.FuncDecl) string {
+	if fn.Recv != nil && len(fn.Recv.List) > 0 && len(fn.Recv.List[0].Names) > 0 {
+		return fn.Recv.List[0].Names[0].Name
+	}
+	return ""
+}
+
+func hasGoContextParam(fn *ast.FuncDecl) bool {
+	if fn.Type == nil || fn.Type.Params == nil {
+		return false
+	}
+	for _, field := range fn.Type.Params.List {
+		ts := autoExprString(field.Type)
+		if ts == "context.Context" || strings.HasSuffix(ts, ".Context") {
+			return true
+		}
+	}
+	return false
+}
+
+func isPureErrorHelperFunc(fn *ast.FuncDecl) bool {
+	if fn.Recv != nil && len(fn.Recv.List) > 0 {
+		return false
+	}
+	if hasGoContextParam(fn) {
+		return false
+	}
+	if fn.Type == nil {
+		return false
+	}
+	takesErr := false
+	if fn.Type.Params != nil {
+		for _, field := range fn.Type.Params.List {
+			ts := autoExprString(field.Type)
+			if ts == "error" || strings.HasSuffix(ts, "Error") {
+				takesErr = true
+			}
+		}
+	}
+	returnsOnlyErr := false
+	if fn.Type.Results != nil && len(fn.Type.Results.List) == 1 {
+		ts := autoExprString(fn.Type.Results.List[0].Type)
+		if ts == "error" || strings.HasSuffix(ts, "Error") {
+			returnsOnlyErr = true
+		}
+	}
+	return takesErr || returnsOnlyErr
+}
+
+func isErrorHelperPkg(pkgPath, recvLower string) bool {
+	return strings.HasSuffix(pkgPath, "/rivertype") ||
+		pkgPath == "errors" ||
+		pkgPath == "fmt" ||
+		recvLower == "rivertype" ||
+		recvLower == "errors"
+}
+
+func isQueueWorkerEntryMethod(name string) bool {
+	switch name {
+	case "Insert", "InsertTx", "InsertMany", "InsertManyTx", "InsertManyFast", "InsertManyFastTx",
+		"JobCancel", "JobCancelTx", "JobRetry", "JobRetryTx", "JobDelete", "JobDeleteTx",
+		"JobDeleteMany", "JobDeleteManyTx", "JobSetStateIfRunning",
+		"Execute", "Migrate", "MigrateTx", "Work":
+		return true
+	}
+	return false
+}
+
+func isLifecycleMethodName(name string) bool {
+	switch name {
+	case "Start", "Stop", "StopAndCancel", "Stopped", "ResetSubscribeChan", "Close":
+		return true
+	}
+	return false
 }
 
 func autoExprString(e ast.Expr) string {
@@ -1471,6 +1946,10 @@ func autoExprString(e ast.Expr) string {
 		return "*" + autoExprString(x.X)
 	case *ast.SelectorExpr:
 		return autoExprString(x.X) + "." + x.Sel.Name
+	case *ast.IndexExpr:
+		return autoExprString(x.X)
+	case *ast.IndexListExpr:
+		return autoExprString(x.X)
 	case *ast.ArrayType:
 		return "[]" + autoExprString(x.Elt)
 	default:
@@ -1534,11 +2013,87 @@ func autoSkipDir(name string) bool {
 	if strings.HasPrefix(name, ".") {
 		return true
 	}
-	switch name {
-	case "vendor", "node_modules", "testdata", "target", "dist", "build", "third_party", "coverage", "__tests__", "__mocks__", "__pycache__", "__snapshots__", ".venv", "benches":
+	lower := strings.ToLower(name)
+	switch lower {
+	case "vendor", "node_modules", "target", "dist", "build", "third_party", "coverage", "__pycache__", "venv", "benches":
 		return true
 	}
+	return isTestHelperDirName(lower)
+}
+
+func isTestHelperDirName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "." {
+		return false
+	}
+	switch lower {
+	case "test", "tests", "testing", "testdata", "test_data",
+		"testutil", "testutils", "test_util", "test_utils",
+		"testhelper", "testhelpers", "test_helper", "test_helpers",
+		"testfactory", "test_factory", "testfactories",
+		"testfixtures", "testfixture", "test_fixtures", "test_fixture",
+		"testkit", "testharness", "test_harness",
+		"slogtest", "httptest", "mocks", "mock", "fakes", "fake",
+		"fixtures", "fixture", "e2e", "__tests__", "__mocks__", "__snapshots__":
+		return true
+	}
+	switch lower {
+	case "backtest", "latest", "attest", "contest", "protest":
+		return false
+	}
+	for _, sfx := range []string{"test", "tests", "testing", "mocks", "fixtures"} {
+		if strings.HasSuffix(lower, sfx) {
+			return true
+		}
+	}
+	for _, pfx := range []string{"testutil", "testhelper", "testfactory", "testfixture"} {
+		if strings.HasPrefix(lower, pfx) {
+			return true
+		}
+	}
 	return false
+}
+
+func isTestHelperFileName(base string) bool {
+	lower := strings.ToLower(strings.TrimSpace(base))
+	if lower == "" {
+		return false
+	}
+	if strings.HasSuffix(lower, "_test.go") ||
+		(strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".go")) ||
+		strings.HasSuffix(lower, "_mock.go") ||
+		(strings.HasPrefix(lower, "mock_") && strings.HasSuffix(lower, ".go")) ||
+		strings.HasSuffix(lower, "_fake.go") ||
+		(strings.HasPrefix(lower, "fake_") && strings.HasSuffix(lower, ".go")) ||
+		strings.Contains(lower, ".test.") ||
+		strings.Contains(lower, ".spec.") ||
+		strings.HasSuffix(lower, "_test.rs") ||
+		(strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".py")) ||
+		strings.HasSuffix(lower, "_test.py") ||
+		strings.HasSuffix(lower, "_spec.rb") ||
+		strings.HasSuffix(lower, "_test.rb") {
+		return true
+	}
+	norm := strings.ReplaceAll(lower, "_", "")
+	return strings.Contains(norm, "testhandler") ||
+		strings.Contains(norm, "mockhandler") ||
+		strings.Contains(norm, "fakehandler") ||
+		strings.Contains(norm, "slogtest")
+}
+
+func isTestHelperPath(relPath string) bool {
+	if strings.TrimSpace(relPath) == "" {
+		return false
+	}
+	clean := path.Clean(strings.ReplaceAll(relPath, "\\", "/"))
+	parts := strings.Split(clean, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		if isTestHelperDirName(parts[i]) {
+			return true
+		}
+	}
+	last := parts[len(parts)-1]
+	return isTestHelperFileName(last)
 }
 
 // --- TypeScript / JavaScript scanner ---
@@ -1564,12 +2119,14 @@ var (
 	reAutoTSFetch       = regexp.MustCompile(`\bfetch\s*\(`)
 	reAutoTSPGInit      = regexp.MustCompile(`\b(?:new\s+(?:pg\.)?(?:Pool|Client)|wrapPool|createReplayPool|new\s+PrismaClient|drizzle)\s*\(`)
 	reAutoTSRedisInit   = regexp.MustCompile(`\b(?:new\s+(?:Redis|IORedis)|wrapRedis|createReplayRedis|createClient)\s*\(`)
-	reAutoTSKafkaInit   = regexp.MustCompile(`\b(?:new\s+Kafka|wrapKafka|createReplayKafka)\s*\(`)
+	reAutoTSKafkaInit    = regexp.MustCompile(`\b(?:new\s+Kafka|wrapKafka|createReplayKafka)\s*\(`)
+	reAutoTSNonKafkaSend = regexp.MustCompile(`\b(?:res|reply|response|ws|socket|ctx)\s*\.send\s*\(`)
+	reAutoTSBullMQ       = regexp.MustCompile(`\b(?:new\s+(?:Queue|Worker)|from\s+['"]bullmq['"]|require\s*\(\s*['"]bullmq['"]\s*\))`)
 )
 
 func isAutoTSFile(name string) bool {
 	lower := strings.ToLower(name)
-	if strings.HasSuffix(lower, ".d.ts") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") ||
+	if isTestHelperFileName(lower) || strings.HasSuffix(lower, ".d.ts") ||
 		strings.HasSuffix(lower, ".config.ts") || strings.HasSuffix(lower, ".config.js") || strings.HasSuffix(lower, ".config.mjs") {
 		return false
 	}
@@ -1607,6 +2164,14 @@ func scanAutoTSFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 
 		cleaned := stripAutoJSComments(string(raw))
 		lines := strings.Split(cleaned, "\n")
+
+		fileHasKafka := containsFoldASCII(cleaned, "kafkajs") ||
+			containsFoldASCII(cleaned, "rdkafka") ||
+			containsFoldASCII(cleaned, "\"kafka") ||
+			containsFoldASCII(cleaned, "'kafka") ||
+			reAutoTSKafkaInit.MatchString(cleaned) ||
+			reAutoTSKafkaRun.MatchString(cleaned)
+		fileHasBullMQ := containsFoldASCII(cleaned, "bullmq")
 
 		var fileReadsDB, fileWritesDB, fileUsesRedis, fileUsesKafkaP, fileUsesHTTP bool
 		var fileTopics []string
@@ -1648,7 +2213,12 @@ func scanAutoTSFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 					addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis cache and coordination reads/writes", ref)
 				}
 				if strings.Contains(line, "Kafka") && reAutoTSKafkaInit.MatchString(line) {
-					addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
+					fileHasKafka = true
+					addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
+				}
+				if fileHasBullMQ && reAutoTSBullMQ.MatchString(line) {
+					addAutoGateway(sd, "gw_queue", "external", "Job Queue (BullMQ)", "Redis-backed job queue", ref)
+					addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Job queue enqueue (BullMQ)", ref)
 				}
 			}
 
@@ -1704,22 +2274,22 @@ func scanAutoTSFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				}
 			}
 
-			if strings.Contains(line, ".subscribe(") && reAutoTSKafkaSub.MatchString(line) {
+			if fileHasKafka && strings.Contains(line, ".subscribe(") && reAutoTSKafkaSub.MatchString(line) {
 				inSubscribeWindow = 4
-				addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
+				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
 			}
-			if strings.Contains(line, ".send(") && reAutoTSKafkaSend.MatchString(line) {
+			if fileHasKafka && strings.Contains(line, ".send(") && reAutoTSKafkaSend.MatchString(line) && !reAutoTSNonKafkaSend.MatchString(lowerLine) {
 				inSendWindow = 4
 				fileUsesKafkaP = true
-				addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
+				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
 			}
 			if (strings.Contains(line, "eachMessage") || strings.Contains(line, "eachBatch")) && reAutoTSKafkaRun.MatchString(line) {
 				if m := reAutoTSKafkaRun.FindStringSubmatch(line); m != nil {
 					fileHandlers = append(fileHandlers, autoHandler{name: m[1], kind: "kafka", file: rel, code: ref})
-					addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
+					addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
 				}
 			}
-			if strings.Contains(line, "topic") {
+			if fileHasKafka && strings.Contains(line, "topic") {
 				for _, m := range reAutoTSKafkaTopic.FindAllStringSubmatch(line, -1) {
 					t := m[1]
 					if autoLooksLikeTopic(t) {
@@ -1796,25 +2366,27 @@ func scanAutoTSFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 		}
 	}
 
-	if len(produceTopics) == 0 && len(allTopics) > 0 {
-		for t, ref := range allTopics {
-			if _, isConsume := consumeTopics[t]; !isConsume {
-				produceTopics[t] = ref
+	if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka {
+		if len(produceTopics) == 0 && len(allTopics) > 0 {
+			for t, ref := range allTopics {
+				if _, isConsume := consumeTopics[t]; !isConsume {
+					produceTopics[t] = ref
+				}
 			}
 		}
-	}
-	for _, topic := range autoSortedMapKeys(produceTopics) {
-		sinkName := "kafka:" + topic
-		addAutoSink(sd, sinkName, sinkName, "Kafka produce topic "+topic, produceTopics[topic])
-	}
-	if _, hasKafka := sd.gateways["gw_kafka"]; hasKafka && len(produceTopics) == 0 {
-		addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", "")
-	}
-	for _, topic := range autoSortedMapKeys(consumeTopics) {
-		key := "KAFKA " + topic
-		if !routeSeen[key] {
-			routeSeen[key] = true
-			sd.routes = append(sd.routes, autoRoute{method: "KAFKA", path: topic, code: consumeTopics[topic]})
+		for _, topic := range autoSortedMapKeys(produceTopics) {
+			sinkName := "kafka:" + topic
+			addAutoSink(sd, sinkName, sinkName, "Kafka produce topic "+topic, produceTopics[topic])
+		}
+		if len(produceTopics) == 0 {
+			addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", "")
+		}
+		for _, topic := range autoSortedMapKeys(consumeTopics) {
+			key := "KAFKA " + topic
+			if !routeSeen[key] {
+				routeSeen[key] = true
+				sd.routes = append(sd.routes, autoRoute{method: "KAFKA", path: topic, code: consumeTopics[topic]})
+			}
 		}
 	}
 	return nil
@@ -1869,7 +2441,12 @@ func scanAutoRustFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 			continue
 		}
 		sd.files++
-		lines := strings.Split(string(raw), "\n")
+		rawStr := string(raw)
+		fileHasKafka := strings.Contains(rawStr, "rdkafka") ||
+			strings.Contains(rawStr, "FutureProducer") ||
+			strings.Contains(rawStr, "StreamConsumer") ||
+			strings.Contains(rawStr, "FutureRecord")
+		lines := strings.Split(rawStr, "\n")
 		var readsDB, writesDB, usesRedis, usesKafkaP, usesHTTP bool
 		var fileHandlers []autoHandler
 		pendingRoute := ""
@@ -1932,10 +2509,13 @@ func scanAutoRustFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				usesRedis = true
 				addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis cache and coordination reads/writes", ref)
 			}
-			if (strings.Contains(line, "rdkafka") || strings.Contains(line, "FutureProducer") || strings.Contains(line, "StreamConsumer") || strings.Contains(line, "FutureRecord") || strings.Contains(line, ".send(")) && reAutoRustKafka.MatchString(line) {
-				usesKafkaP = true
-				addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
-				addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", ref)
+			if (fileHasKafka || strings.Contains(line, "rdkafka") || strings.Contains(line, "FutureProducer") || strings.Contains(line, "StreamConsumer") || strings.Contains(line, "FutureRecord")) && reAutoRustKafka.MatchString(line) {
+				lowerLine := strings.ToLower(line)
+				if strings.Contains(line, "rdkafka") || strings.Contains(line, "FutureProducer") || strings.Contains(line, "StreamConsumer") || strings.Contains(line, "FutureRecord") || strings.Contains(lowerLine, "producer") || strings.Contains(lowerLine, "kafka") {
+					usesKafkaP = true
+					addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
+					addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", ref)
+				}
 			}
 			if strings.Contains(line, "reqwest::") && reAutoRustHTTP.MatchString(line) {
 				usesHTTP = true
@@ -1973,7 +2553,14 @@ func scanAutoPythonFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 			continue
 		}
 		sd.files++
-		lines := strings.Split(string(raw), "\n")
+		rawStr := string(raw)
+		fileHasKafka := strings.Contains(rawStr, "aiokafka") ||
+			strings.Contains(rawStr, "AIOKafka") ||
+			strings.Contains(rawStr, "KafkaConsumer") ||
+			strings.Contains(rawStr, "KafkaProducer") ||
+			strings.Contains(rawStr, "confluent_kafka")
+		fileHasCelery := strings.Contains(rawStr, "celery")
+		lines := strings.Split(rawStr, "\n")
 		var readsDB, writesDB, usesRedis, usesKafkaP, usesHTTP bool
 		var fileHandlers []autoHandler
 		pendingKind := ""
@@ -1994,7 +2581,11 @@ func scanAutoPythonFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				addAutoSink(sd, "http:response", "http:response", "HTTP response emitted to caller", "")
 				pendingKind = "http"
 			} else if reAutoPyCeleryTask.MatchString(line) {
-				pendingKind = "kafka"
+				pendingKind = "queue"
+				if fileHasCelery {
+					addAutoGateway(sd, "gw_queue", "external", "Job Queue (Celery)", "Distributed background task queue", ref)
+					addAutoSink(sd, "queue:enqueue", "queue:enqueue", "Background task enqueue (Celery)", ref)
+				}
 			}
 			if m := reAutoPyDef.FindStringSubmatch(line); m != nil {
 				fnName := m[1]
@@ -2020,9 +2611,9 @@ func scanAutoPythonFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				usesRedis = true
 				addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis cache and coordination reads/writes", ref)
 			}
-			if reAutoPyKafka.MatchString(line) {
+			if (fileHasKafka || strings.Contains(line, "AIOKafka") || strings.Contains(line, "KafkaConsumer") || strings.Contains(line, "KafkaProducer")) && reAutoPyKafka.MatchString(line) {
 				usesKafkaP = true
-				addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
+				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
 				addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", ref)
 			}
 			if reAutoPyHTTP.MatchString(line) {
@@ -2061,7 +2652,9 @@ func scanAutoRubyFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 			continue
 		}
 		sd.files++
-		lines := strings.Split(string(raw), "\n")
+		rawStr := string(raw)
+		fileHasKafka := strings.Contains(rawStr, "Karafka") || strings.Contains(rawStr, "Rdkafka") || strings.Contains(rawStr, "produce_sync")
+		lines := strings.Split(rawStr, "\n")
 		var readsDB, writesDB, usesRedis, usesKafkaP, usesHTTP bool
 		var fileHandlers []autoHandler
 		curClass := ""
@@ -2088,8 +2681,10 @@ func scanAutoRubyFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				}
 				if looksLikeDomainHandlerName(m[1]) || m[1] == "perform" || m[1] == "consume" {
 					kind := "handler"
-					if m[1] == "perform" || m[1] == "consume" {
+					if m[1] == "consume" && (fileHasKafka || sd.gateways["gw_kafka"] != nil) {
 						kind = "kafka"
+					} else if m[1] == "perform" {
+						kind = "queue"
 					}
 					fileHandlers = append(fileHandlers, autoHandler{name: fnName, kind: kind, file: rel, code: ref})
 				}
@@ -2106,9 +2701,9 @@ func scanAutoRubyFilesFS(fsys fs.FS, files []string, sd *autoScanData) error {
 				usesRedis = true
 				addAutoGateway(sd, "gw_redis", "state", "Redis", "Redis cache and coordination reads/writes", ref)
 			}
-			if reAutoRbKafka.MatchString(line) {
+			if (fileHasKafka || strings.Contains(line, "Karafka") || strings.Contains(line, "Rdkafka")) && reAutoRbKafka.MatchString(line) {
 				usesKafkaP = true
-				addAutoGateway(sd, "gw_kafka", "external", "Kafka", "Kafka event stream", ref)
+				addAutoGateway(sd, "gw_kafka", "external", "Kafka Broker", "Kafka event stream", ref)
 				addAutoSink(sd, "kafka:produce", "kafka:produce", "Kafka producer output stream", ref)
 			}
 			if reAutoRbHTTP.MatchString(line) {

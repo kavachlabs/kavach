@@ -372,7 +372,14 @@ func DiscoverServicesFS(fsys fs.FS) ([]DiscoveredService, error) {
 	}
 	sort.Strings(dirs)
 
-	services := make([]DiscoveredService, 0, len(dirs))
+	type rankedService struct {
+		svc          DiscoveredService
+		tier         int
+		hasGoOrTS    bool
+		filesScanned int
+	}
+
+	ranked := make([]rankedService, 0, len(dirs))
 	for _, dir := range dirs {
 		subpath := dir
 		label := dir
@@ -415,6 +422,7 @@ func DiscoverServicesFS(fsys fs.FS) ([]DiscoveredService, error) {
 		serviceName := det.Service
 		lang := det.Language
 		handlersCount := 0
+		filesScanned := 0
 		if hasGoMod || hasPkgJSON {
 			rep, scanErr := scanRepoFS(subFS, label, det, scanRepoOptions{
 				summaryOnly: true,
@@ -428,6 +436,7 @@ func DiscoverServicesFS(fsys fs.FS) ([]DiscoveredService, error) {
 			serviceName = rep.Service
 			lang = rep.Language
 			handlersCount = len(rep.Handlers)
+			filesScanned = rep.FilesScanned
 		}
 
 		statefulCount := 0
@@ -436,33 +445,118 @@ func DiscoverServicesFS(fsys fs.FS) ([]DiscoveredService, error) {
 				statefulCount++
 			}
 		}
-		services = append(services, DiscoveredService{
-			Subpath:              subpath,
-			Service:              serviceName,
-			Language:             lang,
-			Drivers:              drivers,
-			StatefulDriversCount: statefulCount,
-			HandlersCount:        handlersCount,
+		tier := classifyServiceDiscoveryTier(subpath, statefulCount, hasGoMod || hasPkgJSON, filesScanned)
+
+		ranked = append(ranked, rankedService{
+			svc: DiscoveredService{
+				Subpath:              subpath,
+				Service:              serviceName,
+				Language:             lang,
+				Drivers:              drivers,
+				StatefulDriversCount: statefulCount,
+				HandlersCount:        handlersCount,
+			},
+			tier:         tier,
+			hasGoOrTS:    hasGoMod || hasPkgJSON,
+			filesScanned: filesScanned,
 		})
 	}
 
-	sort.Slice(services, func(i, j int) bool {
-		if services[i].StatefulDriversCount != services[j].StatefulDriversCount {
-			return services[i].StatefulDriversCount > services[j].StatefulDriversCount
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].tier != ranked[j].tier {
+			return ranked[i].tier > ranked[j].tier
 		}
-		if services[i].HandlersCount != services[j].HandlersCount {
-			return services[i].HandlersCount > services[j].HandlersCount
+		si, sj := ranked[i].svc, ranked[j].svc
+		if si.StatefulDriversCount != sj.StatefulDriversCount {
+			return si.StatefulDriversCount > sj.StatefulDriversCount
 		}
-		if len(services[i].Drivers) != len(services[j].Drivers) {
-			return len(services[i].Drivers) > len(services[j].Drivers)
+		if si.HandlersCount != sj.HandlersCount {
+			return si.HandlersCount > sj.HandlersCount
 		}
-		di, dj := pathDepth(services[i].Subpath), pathDepth(services[j].Subpath)
+		if len(si.Drivers) != len(sj.Drivers) {
+			return len(si.Drivers) > len(sj.Drivers)
+		}
+		// Prefer modules with actual source files over empty stub manifests when tied.
+		hasFilesI := !ranked[i].hasGoOrTS || ranked[i].filesScanned > 0
+		hasFilesJ := !ranked[j].hasGoOrTS || ranked[j].filesScanned > 0
+		if hasFilesI != hasFilesJ {
+			return hasFilesI
+		}
+		di, dj := pathDepth(si.Subpath), pathDepth(sj.Subpath)
 		if di != dj {
 			return di < dj
 		}
-		return services[i].Subpath < services[j].Subpath
+		return si.Subpath < sj.Subpath
 	})
+
+	services := make([]DiscoveredService, len(ranked))
+	for i, r := range ranked {
+		services[i] = r.svc
+	}
 	return services, nil
+}
+
+// classifyServiceDiscoveryTier assigns a discovery priority bucket:
+//   - 3: primary stateful service (real stateful drivers and non-auxiliary subpath)
+//   - 2: auxiliary/shared/CLI/driver-adapter/workspace-stub stateful module
+//   - 1: non-stateful module (e.g. frontend or pure type/library package)
+//   - 0: test-only or conformance module
+func classifyServiceDiscoveryTier(subpath string, statefulCount int, hasGoOrTS bool, filesScanned int) int {
+	if isTestSubpath(subpath) {
+		return 0
+	}
+	if statefulCount == 0 {
+		return 1
+	}
+	if isAuxiliarySubpath(subpath) || (hasGoOrTS && filesScanned == 0) {
+		return 2
+	}
+	return 3
+}
+
+func isTestSubpath(subpath string) bool {
+	if subpath == "" {
+		return false
+	}
+	for _, seg := range strings.Split(strings.ToLower(subpath), "/") {
+		if isTestHelperDirName(seg) || seg == "conformance" {
+			return true
+		}
+	}
+	return false
+}
+
+func isAuxiliarySubpath(subpath string) bool {
+	if subpath == "" {
+		return false
+	}
+	segs := strings.Split(strings.ToLower(subpath), "/")
+	first := segs[0]
+	last := segs[len(segs)-1]
+
+	if first == "cmd" || first == "cli" || last == "cli" ||
+		strings.HasSuffix(last, "-cli") || strings.HasSuffix(last, "_cli") {
+		return true
+	}
+	if strings.HasSuffix(last, "shared") ||
+		strings.HasSuffix(last, "common") ||
+		last == "util" || last == "utils" ||
+		last == "types" || last == "rivertype" ||
+		strings.HasSuffix(last, "-types") || strings.HasSuffix(last, "_types") {
+		return true
+	}
+	for _, seg := range segs {
+		switch seg {
+		case "shared", "common", "utils", "util",
+			"driver", "drivers", "riverdriver",
+			"adapter", "adapters",
+			"sdk", "sdks",
+			"migrate", "migrations", "migrator",
+			"tool", "tools":
+			return true
+		}
+	}
+	return false
 }
 
 func pathDepth(p string) int {
@@ -1209,23 +1303,71 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+func isTestSuiteDirName(name string) bool {
+	switch strings.ToLower(name) {
+	case "test", "tests", "__tests__":
+		return true
+	}
+	return false
+}
+
+func isTestHelperDirName(name string) bool {
+	lower := strings.ToLower(name)
+	if lower == "backtest" {
+		return false
+	}
+	switch lower {
+	case "testdata", "coverage", "__tests__", "__mocks__", "__fakes__",
+		"testutil", "testutils", "test_util", "test_utils", "test-util", "test-utils",
+		"testhelper", "testhelpers", "test_helper", "test_helpers", "test-helper", "test-helpers",
+		"testfactory", "test_factory", "test-factory", "testfactories",
+		"testfixtures", "test_fixtures", "test-fixtures",
+		"testing", "slogtest", "httptest", "mocks", "fakes", "e2e", "fixtures":
+		return true
+	}
+	for _, prefix := range []string{"testutil", "testhelper", "testfactory", "testfixture"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	for _, suffix := range []string{"test", "tests", "testing", "mocks", "fixtures"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathHasTestHelperDir(relPath string) bool {
+	dir := path.Dir(path.Clean(strings.ReplaceAll(relPath, "\\", "/")))
+	if dir == "." || dir == "" {
+		return false
+	}
+	for _, seg := range strings.Split(dir, "/") {
+		if isTestHelperDirName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldSkipDir(name string) bool {
 	if strings.HasPrefix(name, ".") {
 		return true
 	}
 	switch name {
-	case "vendor", "node_modules", "testdata", "target", "dist", "build", "third_party", "coverage", "__tests__", "__mocks__":
+	case "vendor", "node_modules", "target", "dist", "build", "third_party":
 		return true
 	}
-	return false
+	return isTestHelperDirName(name)
 }
 
 func shouldSkipDiscoveryDir(name string) bool {
 	if shouldSkipDir(name) {
 		return true
 	}
-	switch name {
-	case "examples", "example", "bench", "benchmarks", "docs", "doc", "__snapshots__", "__pycache__", "venv":
+	switch strings.ToLower(name) {
+	case "examples", "example", "bench", "benchmarks", "benches", "docs", "doc", "__snapshots__", "__pycache__", "venv":
 		return true
 	}
 	return false
