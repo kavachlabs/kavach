@@ -55,10 +55,10 @@ type ServiceInfo struct {
 
 // BundleSummary aggregates scanned file counts, detected drivers, and invariant breakdowns.
 type BundleSummary struct {
-	FilesScanned           int                   `json:"files_scanned"`
-	Drivers                []DriverSummary       `json:"drivers"`
-	InvariantsByProofState ProofStateCounts      `json:"invariants_by_proof_state"`
-	InvariantsByCategory   map[string]int        `json:"invariants_by_category"`
+	FilesScanned           int              `json:"files_scanned"`
+	Drivers                []DriverSummary  `json:"drivers"`
+	InvariantsByProofState ProofStateCounts `json:"invariants_by_proof_state"`
+	InvariantsByCategory   map[string]int   `json:"invariants_by_category"`
 }
 
 // DriverSummary is a detected I/O driver entry in BundleSummary.

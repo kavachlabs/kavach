@@ -745,7 +745,7 @@ export async function sendMail(res: any, obs: any) {
 		{
 			name: "sidekiq_ruby",
 			files: fstest.MapFS{
-				"Gemfile":             &fstest.MapFile{Data: []byte("source 'https://rubygems.org'\ngem 'sidekiq'\n")},
+				"Gemfile":              &fstest.MapFile{Data: []byte("source 'https://rubygems.org'\ngem 'sidekiq'\n")},
 				"app/jobs/mail_job.rb": &fstest.MapFile{Data: []byte("class MailJob < ApplicationJob\n  def perform(id)\n  end\nend\n")},
 			},
 			drivers:     []ExtractedDriver{{Name: "sidekiq", Language: "ruby", Category: "queue", Adapter: "kavach-sidekiq"}},
@@ -889,5 +889,3 @@ func ProcessEvent(ctx context.Context, client *kgo.Client, rec *kgo.Record) {
 		t.Fatalf("expected sink_kafka_produce for real franz-go producer")
 	}
 }
-
-
