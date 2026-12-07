@@ -177,6 +177,9 @@ type Result struct {
 	// Warnings carries non-fatal diagnostic advisories detected during replay
 	// (e.g. clock_rot_warning).
 	Warnings []Warning `json:"warnings,omitempty"`
+	// Coverage holds subprocess block coverage collected when running under a
+	// CoverageCollector.
+	Coverage *CoverageProfile `json:"-"`
 }
 
 // Change is a feature step whose outputs differ from the recorded ones.

@@ -13,6 +13,7 @@ import (
 
 var defaultSkillNames = []string{
 	"kavach-fix",
+	"kavach-hunt",
 	"kavach-implement",
 	"kavach-invariants",
 	"kavach-setup",

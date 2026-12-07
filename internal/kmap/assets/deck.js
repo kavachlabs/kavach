@@ -417,9 +417,30 @@
     };
   }
 
+  function rootCauseSeqsForFixture(model, f) {
+    const seqs = new Set();
+    const overlays = (model && model.overlays) || [];
+    for (const ov of overlays) {
+      for (const lane of ov.lanes || []) {
+        for (const st of lane.stages || []) {
+          const isRC = (st.metrics && (st.metrics.root_cause === true || st.metrics.root_cause === "true")) || (ov.mode === "causality" && st.status === "fail");
+          if (!isRC) continue;
+          const runs = st.runs || [];
+          const matchesFix = (f && runs.includes(f.id)) || (f && st.fixture && (st.fixture === f.path || fixtureKey(st.fixture) === fixtureKey(f.path)));
+          if (runs.length && !matchesFix) continue;
+          const raw = st.metrics && (st.metrics.fixture_seq !== undefined ? st.metrics.fixture_seq : st.metrics.seq);
+          const num = Number(raw);
+          if (Number.isFinite(num) && num > 0) seqs.add(num);
+        }
+      }
+    }
+    return seqs;
+  }
+
   function deriveFixture(model, f, ixIn) {
     const ix = ixIn || indexModel(model);
     const runs = findRuns(f);
+    const rcSeqs = rootCauseSeqsForFixture(ix.model, f);
     const bySeq = (r) => new Map(((r && r.steps) || []).map((s) => [s.seq, s]));
     const maps = { prod: bySeq(runs.prod), old: bySeq(runs.old), new: bySeq(runs.new) };
     const seqSet = new Set();
@@ -461,6 +482,7 @@
         entry: entryNode ? entryNode.id : null,
         views,
         diverge,
+        rootCause: rcSeqs.has(seq),
         reasons,
         prefix,
         firstDiv,
@@ -1254,7 +1276,14 @@
       const vN = viewOf(s, "new");
       const vP = viewOf(s, "prod");
       body.appendChild(
-        el("div", { className: "kd-seqline" }, el("b", { text: "seq " + s.seq }), "  step " + (s.i + 1) + " of " + D.steps.length + "  ", el("span", { className: "kd-code", text: s.position }))
+        el(
+          "div",
+          { className: "kd-seqline" },
+          el("b", { text: "seq " + s.seq }),
+          "  step " + (s.i + 1) + " of " + D.steps.length + "  ",
+          el("span", { className: "kd-code", text: s.position }),
+          s.rootCause ? el("span", { className: "pill fail mono root-cause-badge", style: "margin-left:8px;", text: "Root cause" }) : null
+        )
       );
       body.appendChild(el("h2", { text: s.headline }));
       if (s.diverge) {
@@ -1709,7 +1738,11 @@
         ruler.appendChild(
           el(
             "span",
-            { className: s.diverge ? "div" : "", title: "seq " + s.seq + ": " + s.headline + ". Seq counts every record in the capsule; only inputs become steps.", on: { click: () => seek(s.i) } },
+            {
+              className: [s.diverge ? "div" : "", s.rootCause ? "root-cause" : ""].filter(Boolean).join(" "),
+              title: "seq " + s.seq + ": " + s.headline + (s.rootCause ? " (causality root cause)" : "") + ". Seq counts every record in the capsule; only inputs become steps.",
+              on: { click: () => seek(s.i) },
+            },
             el("b", { text: String(s.seq) }),
             s.name
           )
@@ -1834,7 +1867,7 @@
           const ok2 = Boolean(x.diverge && v && !v.bad && id === "new");
           const missing = !v || v.step.outcome === "not_reached";
           const follow = i === s.i && (build === id || (build === "both" && id !== "prod"));
-          cell.className = "kd-cell" + (err ? " err" : "") + (ok2 ? " ok2" : "") + (missing ? " miss" : "") + (i < s.i ? " past" : "") + (i === s.i ? " colcur" : "") + (follow ? " follow" : "");
+          cell.className = "kd-cell" + (err ? " err" : "") + (ok2 ? " ok2" : "") + (missing ? " miss" : "") + (i < s.i ? " past" : "") + (i === s.i ? " colcur" : "") + (follow ? " follow" : "") + (x.rootCause ? " root-cause" : "");
           const zoom = level() > 0 && i === s.i;
           const hb = id === "prod" ? "prod" : id;
           const hs = hopsOf(x, hb);

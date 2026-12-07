@@ -893,3 +893,134 @@ func TestV04BackwardsCompatibility(t *testing.T) {
 		t.Fatalf("v0.4 round-trip mismatch:\ngot  %+v\nwant %+v", back, v04)
 	}
 }
+
+func TestMetamorphicRuleRoundTripAndValidation(t *testing.T) {
+	raw := `
+service: billing-worker
+invariants:
+  - name: batch_eq
+    kind: batch_framing_equivalence
+    source: kafka:events
+    sinks: [kafka:events_enriched, kafka:ledger]
+    ignore_fields: [$.processed_at, $.meta.trace_id]
+    commit_sink: kafka:commit
+
+  - name: fault_eq
+    kind: fault_absorption_equivalence
+    sinks: [kafka:events_enriched]
+    ignore_fields: [$.processed_at]
+    gateways: [redis:zadd, "http:POST /v1/charges"]
+    commit_sink: kafka:commit
+`
+	inv, err := kconfig.ParseInvariants([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseInvariants valid metamorphic rules: %v", err)
+	}
+	if len(inv.Invariants) != 2 {
+		t.Fatalf("expected 2 invariants, got %d", len(inv.Invariants))
+	}
+	if inv.Invariants[0].Kind != kconfig.KindBatchFramingEquivalence || inv.Invariants[0].Source != "kafka:events" || inv.Invariants[0].CommitSink != "kafka:commit" {
+		t.Fatalf("unexpected batch_framing_equivalence rule: %+v", inv.Invariants[0])
+	}
+	if inv.Invariants[1].Kind != kconfig.KindFaultAbsorptionEquivalence || len(inv.Invariants[1].Gateways) != 2 {
+		t.Fatalf("unexpected fault_absorption_equivalence rule: %+v", inv.Invariants[1])
+	}
+	marshaled, err := kconfig.MarshalInvariants(inv)
+	if err != nil {
+		t.Fatalf("MarshalInvariants: %v", err)
+	}
+	back, err := kconfig.ParseInvariants(marshaled)
+	if err != nil {
+		t.Fatalf("ParseInvariants round-trip: %v\n%s", err, marshaled)
+	}
+	if !reflect.DeepEqual(back, inv) {
+		t.Fatalf("metamorphic round-trip mismatch:\ngot  %+v\nwant %+v", back, inv)
+	}
+
+	// Minimal defaults (only required fields) must parse cleanly.
+	minimal := `
+invariants:
+  - name: batch_min
+    kind: batch_framing_equivalence
+    source: kafka-batch:orders
+
+  - name: fault_min
+    kind: fault_absorption_equivalence
+`
+	minInv, err := kconfig.ParseInvariants([]byte(minimal))
+	if err != nil {
+		t.Fatalf("ParseInvariants minimal metamorphic rules: %v", err)
+	}
+	if len(minInv.Invariants) != 2 {
+		t.Fatalf("expected 2 minimal invariants, got %d", len(minInv.Invariants))
+	}
+
+	badCases := []struct {
+		name    string
+		yaml    string
+		wantSub string
+	}{
+		{
+			name:    "batch_missing_source",
+			yaml:    "invariants:\n  - name: b\n    kind: batch_framing_equivalence\n",
+			wantSub: "requires source",
+		},
+		{
+			name:    "batch_non_kafka_source",
+			yaml:    "invariants:\n  - name: b\n    kind: batch_framing_equivalence\n    source: http:POST\n",
+			wantSub: "kafka:<topic>",
+		},
+		{
+			name:    "batch_control_source",
+			yaml:    "invariants:\n  - name: b\n    kind: batch_framing_equivalence\n    source: kafka:control\n",
+			wantSub: "kafka:<topic>",
+		},
+		{
+			name:    "batch_empty_topic",
+			yaml:    "invariants:\n  - name: b\n    kind: batch_framing_equivalence\n    source: \"kafka:\"\n",
+			wantSub: "kafka:<topic>",
+		},
+		{
+			name:    "batch_empty_sink_entry",
+			yaml:    "invariants:\n  - name: b\n    kind: batch_framing_equivalence\n    source: kafka:events\n    sinks: [kafka:out, \"\"]\n",
+			wantSub: "sinks entry must not be empty",
+		},
+		{
+			name:    "batch_empty_ignore_field",
+			yaml:    "invariants:\n  - name: b\n    kind: batch_framing_equivalence\n    source: kafka:events\n    ignore_fields: [$.ts, \"   \"]\n",
+			wantSub: "ignore_fields entry must not be empty",
+		},
+		{
+			name:    "batch_whitespace_commit_sink",
+			yaml:    "invariants:\n  - name: b\n    kind: batch_framing_equivalence\n    source: kafka:events\n    commit_sink: \"   \"\n",
+			wantSub: "commit_sink must not be empty",
+		},
+		{
+			name:    "fault_empty_gateway_entry",
+			yaml:    "invariants:\n  - name: f\n    kind: fault_absorption_equivalence\n    gateways: [redis:zadd, \"\"]\n",
+			wantSub: "gateways entry must not be empty",
+		},
+		{
+			name:    "fault_empty_sink_entry",
+			yaml:    "invariants:\n  - name: f\n    kind: fault_absorption_equivalence\n    sinks: [\"\"]\n",
+			wantSub: "sinks entry must not be empty",
+		},
+		{
+			name:    "fault_empty_ignore_field",
+			yaml:    "invariants:\n  - name: f\n    kind: fault_absorption_equivalence\n    ignore_fields: [\"\"]\n",
+			wantSub: "ignore_fields entry must not be empty",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := kconfig.ParseInvariants([]byte(tc.yaml))
+			if err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
+			}
+		})
+	}
+}

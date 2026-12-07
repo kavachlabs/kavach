@@ -335,6 +335,13 @@ var mcpTools = []map[string]any{
 			"out":               str("directory to save shrunk finding .kavach files"),
 			"no_shrink":         map[string]any{"type": "boolean", "description": "skip automatic ddmin shrinking"},
 			"shrink_fields":     map[string]any{"type": "boolean", "description": "also minimize JSON payload fields during shrinking"},
+			"climb":             map[string]any{"type": "boolean", "description": "enable Phase 2 SeedPool hill climbing across multi-hop perturbations"},
+			"climb_budget":      map[string]any{"type": "integer", "minimum": 1, "description": "max Phase 2 climb schedules to evaluate; defaults to budget"},
+			"target":            map[string]any{"type": "string", "enum": []string{"novelty", "margin", "amplification"}, "description": "climb feedback objective: novelty (default), margin, or amplification"},
+			"pool":              map[string]any{"type": "string", "enum": []string{"heap", "fifo"}, "description": "climb SeedPool strategy: heap (default) or fifo"},
+			"max_amplification": map[string]any{"type": "number", "minimum": 0, "description": "fail with work_amplification when (gateway calls + emits)/baseline exceeds this ratio (0 disables)"},
+			"cover":             map[string]any{"type": "string", "enum": []string{"go", "node", "auto"}, "description": "collect subprocess coverage during exploration"},
+			"causality":         map[string]any{"type": "boolean", "description": "run prefix causality analysis on each newly discovered finding"},
 		}, "fixtures"),
 	},
 	{
@@ -342,11 +349,14 @@ var mcpTools = []map[string]any{
 		"title":       "Shrink a failing fixture",
 		"description": "Deterministically minimize a failing .kavach fixture using ddmin while preserving the exact failure class (steps, redundant gateway faults, redundant clock shifts, and optionally JSON payload fields).",
 		"inputSchema": obj(map[string]any{
-			"fixture":       str("path to the failing .kavach fixture"),
-			"bin":           str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
-			"invariants":    str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
-			"out":           str("optional output path to write the shrunk .kavach fixture"),
-			"shrink_fields": map[string]any{"type": "boolean", "description": "also minimize JSON payload fields using ddmin"},
+			"fixture":            str("path to the failing .kavach fixture"),
+			"bin":                str("host command, e.g. ./ledger or \"python -m ledger\"; defaults to $KAVACH_BIN"),
+			"invariants":         str("path to .kavach/invariants.yaml (auto-detected if omitted; \"none\" disables)"),
+			"out":                str("optional output path to write the shrunk .kavach fixture"),
+			"shrink_fields":      map[string]any{"type": "boolean", "description": "also minimize JSON payload fields using ddmin"},
+			"causality":          map[string]any{"type": "boolean", "description": "run prefix causality analysis on the shrunk fixture"},
+			"causality_points":   map[string]any{"type": "integer", "description": "initial prefix points spread over 0..N for causality (default 8)"},
+			"causality_branches": map[string]any{"type": "integer", "description": "perturbed continuations per prefix for causality (default 16)"},
 		}, "fixture"),
 	},
 	{
@@ -915,6 +925,13 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 		Out              string   `json:"out"`
 		NoShrink         bool     `json:"no_shrink"`
 		ShrinkFields     bool     `json:"shrink_fields"`
+		Climb            bool     `json:"climb"`
+		ClimbBudget      *int     `json:"climb_budget"`
+		Target           string   `json:"target"`
+		Pool             string   `json:"pool"`
+		MaxAmplification float64  `json:"max_amplification"`
+		Cover            string   `json:"cover"`
+		Causality        bool     `json:"causality"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -934,6 +951,20 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 			return nil, errors.New("budget must be >= 1")
 		}
 		budget = *a.Budget
+	}
+	climbBudget := 0
+	if a.ClimbBudget != nil {
+		if *a.ClimbBudget < 1 {
+			return nil, errors.New("climb_budget must be >= 1")
+		}
+		climbBudget = *a.ClimbBudget
+	}
+	if a.MaxAmplification < 0 {
+		return nil, errors.New("max_amplification must not be negative")
+	}
+	target, poolKind, cover, err := normalizeExploreModes(a.Target, a.Pool, a.Cover)
+	if err != nil {
+		return nil, err
 	}
 	var seed int64 = 1
 	if a.Seed != nil {
@@ -959,6 +990,13 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 		OutDir:            a.Out,
 		NoShrink:          a.NoShrink,
 		ShrinkFields:      a.ShrinkFields,
+		Climb:             a.Climb,
+		ClimbBudget:       climbBudget,
+		Target:            target,
+		Pool:              poolKind,
+		MaxAmplification:  a.MaxAmplification,
+		Cover:             cover,
+		Causality:         a.Causality,
 	})
 	if err != nil {
 		return nil, err
@@ -968,11 +1006,14 @@ func mcpExplore(raw json.RawMessage) (map[string]any, error) {
 
 func mcpShrink(raw json.RawMessage) (map[string]any, error) {
 	var a struct {
-		Fixture      string `json:"fixture"`
-		Bin          string `json:"bin"`
-		Invariants   string `json:"invariants"`
-		Out          string `json:"out"`
-		ShrinkFields bool   `json:"shrink_fields"`
+		Fixture           string `json:"fixture"`
+		Bin               string `json:"bin"`
+		Invariants        string `json:"invariants"`
+		Out               string `json:"out"`
+		ShrinkFields      bool   `json:"shrink_fields"`
+		Causality         bool   `json:"causality"`
+		CausalityPoints   int    `json:"causality_points"`
+		CausalityBranches int    `json:"causality_branches"`
 	}
 	if err := decodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -986,13 +1027,28 @@ func mcpShrink(raw json.RawMessage) (map[string]any, error) {
 	if a.Bin == "" {
 		return nil, errors.New("no host command: pass bin or set KAVACH_BIN")
 	}
+	if a.CausalityPoints < 0 {
+		return nil, errors.New("causality_points must not be negative")
+	}
+	if a.CausalityBranches < 0 {
+		return nil, errors.New("causality_branches must not be negative")
+	}
 	invPath := resolveInvariantsPath(a.Invariants, a.Fixture)
 	start := time.Now()
-	sr, err := runShrinkCommand(a.Fixture, a.Bin, invPath, a.Out, a.ShrinkFields)
+	sr, err := runShrinkCommandWithOptions(shrinkCommandOptions{
+		Fixture:           a.Fixture,
+		Bin:               a.Bin,
+		InvariantsPath:    invPath,
+		OutPath:           a.Out,
+		ShrinkFields:      a.ShrinkFields,
+		Causality:         a.Causality,
+		CausalityPoints:   a.CausalityPoints,
+		CausalityBranches: a.CausalityBranches,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"fixture":                 a.Fixture,
 		"out_file":                a.Out,
 		"failure":                 sr.Failure,
@@ -1008,7 +1064,11 @@ func mcpShrink(raw json.RawMessage) (map[string]any, error) {
 		"minimized_clocks":        sr.MinimizedClocks,
 		"minimized_fields":        sr.MinimizedFields,
 		"wall_ms":                 ms(time.Since(start)),
-	}, nil
+	}
+	if sr.Causality != nil {
+		out["causality"] = sr.Causality
+	}
+	return out, nil
 }
 
 func mcpRulesCheck(raw json.RawMessage) (map[string]any, error) {

@@ -19,6 +19,25 @@ import (
 // ExploreWith when ExploreOptions.Budget <= 0.
 const DefaultExploreBudget = 64
 
+// DefaultMaxHops is the default maximum perturbation hop depth in Phase 2 climbing.
+const DefaultMaxHops = 4
+
+// Climb target objectives and SeedPool implementations.
+const (
+	TargetNovelty       = "novelty"
+	TargetMargin        = "margin"
+	TargetAmplification = "amplification"
+
+	PoolHeap = "heap"
+	PoolFifo = "fifo"
+)
+
+// KindClimb and KindWorkAmplification identify Phase 2 climb failures and work amplification findings.
+const (
+	KindClimb             = "climb"
+	KindWorkAmplification = "work_amplification"
+)
+
 // ExploreFinding statuses relative to .kavach/known-findings.yaml.
 const (
 	FindingStatusNew         = "new"
@@ -77,6 +96,27 @@ type ExploreOptions struct {
 	// Now overrides wall-clock time.Now for deterministic RebaseTimestamps and
 	// clock-rot detection during exploration. When nil, time.Now is used.
 	Now func() time.Time
+	// Climb enables Phase 2 SeedPool hill climbing over passing schedules from Phase 1.
+	Climb bool
+	// ClimbBudget bounds the number of Phase 2 climb schedules evaluated (<= 0 defaults to Budget).
+	ClimbBudget int
+	// Target selects the climb feedback objective: "novelty" (default), "margin", or "amplification".
+	Target string
+	// Pool selects the SeedPool strategy: "heap" (default) or "fifo".
+	Pool string
+	// Energy sets initial seed energy in the SeedPool (<= 0 defaults to DefaultSeedEnergy).
+	Energy int
+	// MaxHops bounds the maximum hop depth during Phase 2 climbing (<= 0 defaults to DefaultMaxHops).
+	MaxHops int
+	// MaxAmplification fails any schedule whose (gateway calls + emits) / baseline
+	// ratio exceeds this value (0 disables).
+	MaxAmplification float64
+	// Coverage optionally collects subprocess block coverage across runs.
+	Coverage *CoverageCollector
+	// Causality enables prefix causality analysis on newly discovered findings.
+	Causality bool
+	// CausalityOptions configures AnalyzeCausality when Causality is true.
+	CausalityOptions CausalityOptions
 }
 
 // ExploreFinding describes one deduplicated failure discovered (or a known
@@ -100,8 +140,20 @@ type ExploreFinding struct {
 	Shrunk        bool             `json:"shrunk,omitempty"`
 	ShrinkEvals   int              `json:"shrink_evaluations,omitempty"`
 	SavedFile     string           `json:"saved_file,omitempty"`
+	Hops          int              `json:"hops,omitempty"`
+	Causality     *CausalityResult `json:"causality,omitempty"`
 	Journal       *journal.Journal `json:"-"`
 	Result        *Result          `json:"-"`
+}
+
+// ClimbStats summarizes Phase 2 SeedPool hill climbing during ExploreWith.
+type ClimbStats struct {
+	Target         string  `json:"target"`
+	Rounds         int     `json:"rounds"`
+	Schedules      int     `json:"schedules"`
+	SeedsInvested  int     `json:"seeds_invested"`
+	MaxHopsReached int     `json:"max_hops_reached"`
+	BestScore      float64 `json:"best_score"`
 }
 
 // InformationalFinding records a benign event observed during exploration that
@@ -138,6 +190,9 @@ type ExploreReport struct {
 	Warnings             []Warning              `json:"warnings,omitempty"`
 	InvariantStats       []InvariantStat        `json:"invariant_stats,omitempty"`
 	ExcludeKinds         []string               `json:"exclude_kinds,omitempty"`
+	Climb                *ClimbStats            `json:"climb,omitempty"`
+	Coverage             *CoverageSummary       `json:"coverage,omitempty"`
+	UncoveredHandlers    []UncoveredFunc        `json:"uncovered_handlers,omitempty"`
 	Summary              string                 `json:"summary"`
 }
 
@@ -245,6 +300,10 @@ type exploreCandidate struct {
 	stepsCount     int
 	evalBaseline   map[string]int
 	shrinkBaseline map[string]int
+	baseIdx        int
+	basePrefixLen  int
+	mutatedStepIdx int
+	hops           int
 }
 
 // Explore runs single-build proactive exploration in process using newHandler.
@@ -313,6 +372,40 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 	}
 	excluded := excludedKindSet(opts.ExcludeKinds)
 
+	target := strings.ToLower(strings.TrimSpace(opts.Target))
+	if target == "" {
+		target = TargetNovelty
+	}
+	switch target {
+	case TargetNovelty, TargetMargin, TargetAmplification:
+	default:
+		return nil, fmt.Errorf("kavach: unsupported climb target %q (want novelty, margin, or amplification)", opts.Target)
+	}
+	poolKind := strings.ToLower(strings.TrimSpace(opts.Pool))
+	if poolKind == "" {
+		poolKind = PoolHeap
+	}
+	switch poolKind {
+	case PoolHeap, PoolFifo:
+	default:
+		return nil, fmt.Errorf("kavach: unsupported climb pool %q (want heap or fifo)", opts.Pool)
+	}
+	if opts.MaxAmplification < 0 {
+		return nil, fmt.Errorf("kavach: max_amplification must not be negative (%v)", opts.MaxAmplification)
+	}
+	climbBudget := opts.ClimbBudget
+	if climbBudget <= 0 {
+		climbBudget = budget
+	}
+	energy := opts.Energy
+	if energy <= 0 {
+		energy = DefaultSeedEnergy
+	}
+	maxHops := opts.MaxHops
+	if maxHops <= 0 {
+		maxHops = DefaultMaxHops
+	}
+
 	report := &ExploreReport{
 		Seed:            seed,
 		Budget:          budget,
@@ -357,9 +450,12 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		return "", false
 	}
 
-	recordFailure := func(cand exploreCandidate, res *Result) error {
+	recordFailureWithSig := func(cand exploreCandidate, res *Result, explicitSig string) error {
 		report.TotalFailures++
-		sig := FailureSignature(res)
+		sig := explicitSig
+		if sig == "" {
+			sig = FailureSignature(res)
+		}
 		if idx, dup := seenSigs[sig]; dup {
 			report.Findings[idx].HitCount++
 			return nil
@@ -376,7 +472,12 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 			shrinkReplayFn := replayFn
 			shrinkRules := opts.Invariants
 			shrinkInvPath := opts.InvariantsPath
-			if (cand.retryDomain != "" || len(sinks) > 0) && !isAntiLobotomyFailure(failureOf(res), declRules) {
+			if cand.kind == KindWorkAmplification && opts.MaxAmplification > 0 {
+				shrinkInvPath = ""
+				shrinkRules = nil
+				baseWork := cand.basePrefixLen // unused for amp; use explicit base work stored below
+				_ = baseWork
+			} else if (cand.retryDomain != "" || len(sinks) > 0) && !isAntiLobotomyFailure(failureOf(res), declRules) {
 				// Wrap replayFn so ddmin evaluates candidates with the exact same
 				// retry-domain and sink-idempotency semantics as ExploreWith.
 				shrinkInvPath = ""
@@ -390,27 +491,29 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 					return r, nil
 				}
 			}
-			sr, sErr := ShrinkWith(cand.journal, shrinkReplayFn, ShrinkOptions{
-				InvariantsPath:  shrinkInvPath,
-				Invariants:      shrinkRules,
-				ShrinkFields:    opts.ShrinkFields,
-				BaselineOutputs: cand.shrinkBaseline,
-				TargetFailure:   failureOf(res),
-			})
-			if sErr == nil && sr != nil && sr.Shrunk != nil && sr.Result != nil && !sr.Result.Passed() {
-				findingJ = sr.Shrunk
-				findingRes = sr.Result
-				origSteps = sr.OriginalSteps
-				shrunkSteps = sr.ShrunkSteps
-				shrinkEvals = sr.Evaluations
-				wasShrunk = sr.MinimizedSteps || sr.MinimizedBatchRecords || sr.MinimizedFaults || sr.MinimizedClocks || sr.MinimizedFields
-				if cand.kind == KindSchrodingerFault && findingJ.Header.Meta.Variant != nil {
-					vc := *findingJ.Header.Meta.Variant
-					vc.Mutation = cand.mutation
-					if wasShrunk {
-						vc.Mutation += " (shrunk)"
+			if cand.kind != KindWorkAmplification {
+				sr, sErr := ShrinkWith(cand.journal, shrinkReplayFn, ShrinkOptions{
+					InvariantsPath:  shrinkInvPath,
+					Invariants:      shrinkRules,
+					ShrinkFields:    opts.ShrinkFields,
+					BaselineOutputs: cand.shrinkBaseline,
+					TargetFailure:   failureOf(res),
+				})
+				if sErr == nil && sr != nil && sr.Shrunk != nil && sr.Result != nil && !sr.Result.Passed() {
+					findingJ = sr.Shrunk
+					findingRes = sr.Result
+					origSteps = sr.OriginalSteps
+					shrunkSteps = sr.ShrunkSteps
+					shrinkEvals = sr.Evaluations
+					wasShrunk = sr.MinimizedSteps || sr.MinimizedBatchRecords || sr.MinimizedFaults || sr.MinimizedClocks || sr.MinimizedFields
+					if cand.kind == KindSchrodingerFault && findingJ.Header.Meta.Variant != nil {
+						vc := *findingJ.Header.Meta.Variant
+						vc.Mutation = cand.mutation
+						if wasShrunk {
+							vc.Mutation += " (shrunk)"
+						}
+						findingJ.Header.Meta.Variant = &vc
 					}
-					findingJ.Header.Meta.Variant = &vc
 				}
 			}
 		}
@@ -424,6 +527,40 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		} else {
 			report.NewFindings++
 			report.Passed = false
+		}
+
+		var causalityRes *CausalityResult
+		if opts.Causality && status == FindingStatusNew && findingJ != nil && cand.kind != KindWorkAmplification {
+			copts := opts.CausalityOptions
+			if copts.Seed == 0 {
+				copts.Seed = seed
+			}
+			if len(copts.ExcludeKinds) == 0 && len(opts.ExcludeKinds) > 0 {
+				copts.ExcludeKinds = append([]string(nil), opts.ExcludeKinds...)
+			}
+			causalityReplayFn := replayFn
+			if (cand.retryDomain != "" || len(sinks) > 0) && !isAntiLobotomyFailure(failureOf(findingRes), declRules) {
+				copts.InvariantsPath = ""
+				copts.Invariants = nil
+				causalityReplayFn = func(cj *journal.Journal) (*Result, error) {
+					r, rErr := replayFn(cj)
+					if rErr != nil || r == nil {
+						return r, rErr
+					}
+					_ = evaluateExploreResult(r, cj, cand.retryDomain, declRules, sinks, ignoreFieldsBySink, cand.shrinkBaseline, cand.fixture)
+					return r, nil
+				}
+			} else {
+				if copts.InvariantsPath == "" {
+					copts.InvariantsPath = opts.InvariantsPath
+				}
+				if len(copts.Invariants) == 0 && len(opts.Invariants) > 0 {
+					copts.Invariants = opts.Invariants
+				}
+			}
+			if cr, cErr := AnalyzeCausality(findingJ, causalityReplayFn, copts); cErr == nil && cr != nil {
+				causalityRes = cr
+			}
 		}
 
 		id := fmt.Sprintf("finding-%02d", len(report.Findings)+1)
@@ -445,17 +582,29 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 			ShrunkSteps:   shrunkSteps,
 			Shrunk:        wasShrunk,
 			ShrinkEvals:   shrinkEvals,
+			Hops:          cand.hops,
+			Causality:     causalityRes,
 			Journal:       findingJ,
 			Result:        findingRes,
+		}
+		if explicitSig != "" && cand.kind == KindWorkAmplification {
+			f.Failure = sig
+			f.Verdict = KindWorkAmplification
 		}
 		seenSigs[sig] = len(report.Findings)
 		report.Findings = append(report.Findings, f)
 		return nil
 	}
+	recordFailure := func(cand exploreCandidate, res *Result) error {
+		return recordFailureWithSig(cand, res, "")
+	}
 
 	// Step 1: Run clean baseline replays and gather per-journal candidate streams.
 	rng := rand.New(rand.NewSource(seed))
 	var streams [][]exploreCandidate
+	baselines := make([]exploreBaseline, len(workJournals))
+	seenTimelines := make(map[string]bool)
+	health := &exploreHealthTracker{}
 
 	for ji, j := range workJournals {
 		fxName := fixtureNameFor(ji)
@@ -478,6 +627,13 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		if err != nil {
 			return nil, fmt.Errorf("kavach: parse %s: %w", fxName, err)
 		}
+		baselines[ji] = newExploreBaseline(baseRes, baseBaseline, len(origSteps))
+		if opts.Coverage != nil {
+			_ = opts.Coverage.Novelty(baseRes.Coverage)
+		}
+		if opts.Climb && target == TargetNovelty {
+			seedBaselineTimelines(seenTimelines, baseRes)
+		}
 
 		if !baseRes.Passed() {
 			if err := recordFailure(exploreCandidate{
@@ -488,16 +644,125 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 				stepsCount:     len(origSteps),
 				evalBaseline:   baseBaseline,
 				shrinkBaseline: baseBaseline,
+				baseIdx:        ji,
+				basePrefixLen:  len(origSteps),
+				mutatedStepIdx: -1,
 			}, baseRes); err != nil {
 				return nil, err
 			}
 		}
 
-		jStreams := buildExploreStreams(j, fxName, origSteps, excluded, budget, rng)
+		jStreams := buildExploreStreamsWithOpts(j, fxName, origSteps, excluded, budget, rng, true, false)
+		for si := range jStreams {
+			for ci := range jStreams[si] {
+				jStreams[si][ci].baseIdx = ji
+				if jStreams[si][ci].basePrefixLen == 0 {
+					jStreams[si][ci].basePrefixLen = len(origSteps)
+				}
+			}
+		}
 		streams = append(streams, jStreams...)
 	}
 
-	// Step 2: Interleave candidates across streams up to budget.
+	type scoredSeed struct {
+		seed climbSeed
+		fb   Feedback
+	}
+	var phase1Seeds []scoredSeed
+
+	processOutcome := func(c exploreCandidate, res *Result, suppressed []InformationalFinding, isPhase2 bool) (Feedback, bool, error) {
+		report.Warnings = appendUniqueWarnings(report.Warnings, res.Warnings...)
+		if opts.Now != nil {
+			report.Warnings = appendUniqueWarnings(report.Warnings, detectResultClockRot(c.journal, res, exploreNow)...)
+		}
+		aggStats.observe(res.InvariantStats)
+		for _, inf := range suppressed {
+			infoAgg.add(inf)
+		}
+		covNovelty := 0
+		if opts.Coverage != nil {
+			covNovelty = opts.Coverage.Novelty(res.Coverage)
+		}
+
+		base := baselines[c.baseIdx]
+		health.observe(c, res, base.prefixRunSig(c.basePrefixLen), base.mutatingAt(c.mutatedStepIdx))
+
+		if !res.Passed() {
+			fc := c
+			if isPhase2 {
+				fc.kind = KindClimb
+			}
+			if err := recordFailure(fc, res); err != nil {
+				return Feedback{}, false, err
+			}
+			return Feedback{}, false, nil
+		}
+
+		if opts.MaxAmplification > 0 {
+			ratio, runWork, baseWork, topTarget, baseCnt, runCnt := evaluateAmplification(res, base, c.basePrefixLen)
+			if ratio > opts.MaxAmplification {
+				ampCand := c
+				ampCand.kind = KindWorkAmplification
+				ampRes := *res
+				ampRes.Invariant = KindWorkAmplification
+				var seq uint64
+				if len(res.Steps) > 0 {
+					seq = res.Steps[len(res.Steps)-1].Seq
+				}
+				detail := fmt.Sprintf("work amplification %.2fx > %.2fx (%d vs baseline %d; biggest growth on %s: %d -> %d)",
+					ratio, opts.MaxAmplification, runWork, baseWork, topTarget, baseCnt, runCnt)
+				ampRes.set(StatusInvariantViolated, seq, detail)
+				sig := KindWorkAmplification + ": " + topTarget
+				if err := recordFailureWithSig(ampCand, &ampRes, sig); err != nil {
+					return Feedback{}, false, err
+				}
+				// Allow amplification shrinking if NoShrink is false.
+				if !opts.NoShrink && len(report.Findings) > 0 {
+					lastIdx := len(report.Findings) - 1
+					if report.Findings[lastIdx].Signature == sig && !report.Findings[lastIdx].Shrunk && ampCand.stepsCount > 0 {
+						sr, sErr := ShrinkWith(ampCand.journal, func(cj *journal.Journal) (*Result, error) {
+							r, rErr := replayFn(cj)
+							if rErr != nil || r == nil {
+								return r, rErr
+							}
+							_ = evaluateExploreResult(r, cj, ampCand.retryDomain, declRules, sinks, ignoreFieldsBySink, ampCand.shrinkBaseline, ampCand.fixture)
+							if r.Passed() {
+								rw, _ := countWorkAndTargets(r.Steps)
+								bw := max(baseWork, 1)
+								if float64(rw)/float64(bw) > opts.MaxAmplification {
+									r.Invariant = KindWorkAmplification
+									var s uint64
+									if len(r.Steps) > 0 {
+										s = r.Steps[len(r.Steps)-1].Seq
+									}
+									r.set(StatusInvariantViolated, s, detail)
+								}
+							}
+							return r, nil
+						}, ShrinkOptions{
+							ShrinkFields:  opts.ShrinkFields,
+							TargetFailure: "invariant: " + KindWorkAmplification,
+						})
+						if sErr == nil && sr != nil && sr.Shrunk != nil && sr.Result != nil && !sr.Result.Passed() {
+							report.Findings[lastIdx].Journal = sr.Shrunk
+							report.Findings[lastIdx].ShrunkSteps = sr.ShrunkSteps
+							report.Findings[lastIdx].ShrinkEvals = sr.Evaluations
+							report.Findings[lastIdx].Shrunk = sr.MinimizedSteps || sr.MinimizedBatchRecords || sr.MinimizedFaults || sr.MinimizedClocks || sr.MinimizedFields
+						}
+					}
+				}
+				return Feedback{}, false, nil
+			}
+		}
+
+		if !opts.Climb {
+			return Feedback{}, true, nil
+		}
+		fb := scoreExploreFeedback(target, res, base, c.basePrefixLen, declRules, seenTimelines, covNovelty)
+		return fb, true, nil
+	}
+
+	// Step 2: Interleave candidates across streams up to budget (Phase 1).
 	schedule := interleaveExploreCandidates(streams, budget)
 	report.SchedulesRun = len(schedule)
 
@@ -526,19 +791,262 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 		}
 
 		for i, c := range schedule {
-			res := results[i]
-			report.Warnings = appendUniqueWarnings(report.Warnings, res.Warnings...)
-			if opts.Now != nil {
-				report.Warnings = appendUniqueWarnings(report.Warnings, detectResultClockRot(c.journal, res, exploreNow)...)
+			fb, passed, err := processOutcome(c, results[i], suppressedPerRun[i], false)
+			if err != nil {
+				return nil, err
 			}
-			aggStats.observe(res.InvariantStats)
-			for _, inf := range suppressedPerRun[i] {
-				infoAgg.add(inf)
+			if opts.Climb && passed && fb.Valid && fb.Score > 0 {
+				phase1Seeds = append(phase1Seeds, scoredSeed{
+					seed: climbSeed{
+						journal:       c.journal,
+						fixture:       c.fixture,
+						kind:          c.kind,
+						hops:          1,
+						mutation:      c.mutation,
+						retryDomain:   c.retryDomain,
+						baseIdx:       c.baseIdx,
+						basePrefixLen: c.basePrefixLen,
+						evalBaseline:  c.evalBaseline,
+					},
+					fb: fb,
+				})
 			}
-			if !res.Passed() {
-				if err := recordFailure(c, res); err != nil {
+		}
+	}
+
+	// Phase 2: SeedPool hill climbing (runs only when ExploreOptions.Climb is set).
+	if opts.Climb {
+		climbStats := &ClimbStats{
+			Target: target,
+		}
+		var pool SeedPool[climbSeed]
+		if poolKind == PoolFifo {
+			pool = NewFifoSeedPool[climbSeed](energy)
+		} else {
+			hp := NewHeapSeedPool[climbSeed](energy)
+			if target == TargetNovelty {
+				hp.SetAnyPositiveUseful(true)
+			}
+			pool = hp
+		}
+		for _, s := range phase1Seeds {
+			pool.Invest(s.seed, s.fb)
+			climbStats.SeedsInvested++
+			if s.fb.Score > climbStats.BestScore {
+				climbStats.BestScore = s.fb.Score
+			}
+		}
+
+		batchMax := opts.Parallel
+		if batchMax < 1 {
+			batchMax = 1
+		}
+		streamCache := make(map[*journal.Journal][][]exploreCandidate)
+		for climbStats.Schedules < climbBudget {
+			parent, ok := pool.Sample()
+			if !ok {
+				break
+			}
+			if parent.hops >= maxHops {
+				pool.Revise()
+				continue
+			}
+
+			rem := climbBudget - climbStats.Schedules
+			batchSize := batchMax
+			if rem < batchSize {
+				batchSize = rem
+			}
+			if se := sampledSeedEnergy(pool); se > 0 && se < batchSize {
+				batchSize = se
+			}
+			if batchSize < 1 {
+				batchSize = 1
+			}
+
+			parentStreams, cached := streamCache[parent.journal]
+			if !cached {
+				_, _, pSteps, pErr := variantSource(parent.journal)
+				if pErr == nil && len(pSteps) > 0 {
+					parentStreams = buildExploreStreamsWithOpts(parent.journal, parent.fixture, pSteps, excluded, max(budget, climbBudget), rng, false, true)
+				}
+				streamCache[parent.journal] = parentStreams
+			}
+			if len(parentStreams) == 0 {
+				pool.Revise()
+				continue
+			}
+
+			batch := make([]exploreCandidate, 0, batchSize)
+			for b := 0; b < batchSize; b++ {
+				child, ok := pickClimbChild(parent, parentStreams, rng)
+				if ok {
+					batch = append(batch, child)
+				}
+			}
+			if len(batch) == 0 {
+				pool.Revise()
+				continue
+			}
+
+			climbStats.Rounds++
+			climbStats.Schedules += len(batch)
+			report.SchedulesRun += len(batch)
+
+			results := make([]*Result, len(batch))
+			suppressedPerRun := make([][]InformationalFinding, len(batch))
+			if err := parallel(len(batch), opts.Parallel, func(i int) error {
+				c := batch[i]
+				res, err := replayFn(c.journal)
+				if err != nil {
+					return fmt.Errorf("kavach: explore climb replay (%s, %s): %w", c.fixture, c.mutation, err)
+				}
+				if res == nil {
+					return fmt.Errorf("kavach: explore climb replay (%s, %s) returned nil result", c.fixture, c.mutation)
+				}
+				suppressedPerRun[i] = evaluateExploreResult(res, c.journal, c.retryDomain, declRules, sinks, ignoreFieldsBySink, c.evalBaseline, c.fixture)
+				results[i] = res
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+
+			for i, c := range batch {
+				if c.hops > climbStats.MaxHopsReached {
+					climbStats.MaxHopsReached = c.hops
+				}
+				fb, passed, err := processOutcome(c, results[i], suppressedPerRun[i], true)
+				if err != nil {
 					return nil, err
 				}
+				if !passed {
+					pool.Revise()
+					continue
+				}
+				if fb.Valid && fb.Score > climbStats.BestScore {
+					climbStats.BestScore = fb.Score
+				}
+				if pool.Useful(fb) && c.hops < maxHops {
+					pool.Invest(climbSeed{
+						journal:       c.journal,
+						fixture:       c.fixture,
+						kind:          c.kind,
+						hops:          c.hops,
+						mutation:      c.mutation,
+						retryDomain:   c.retryDomain,
+						baseIdx:       c.baseIdx,
+						basePrefixLen: c.basePrefixLen,
+						evalBaseline:  c.evalBaseline,
+					}, fb)
+					climbStats.SeedsInvested++
+				} else {
+					pool.Revise()
+				}
+			}
+		}
+		report.Climb = climbStats
+	}
+
+	// Run opt-in metamorphic rules once over workJournals when present.
+	var metaInconclusive []InformationalFinding
+	var metaRules []kconfig.InvariantRule
+	for _, r := range declRules {
+		if kconfig.IsMetamorphicKind(r.Kind) {
+			metaRules = append(metaRules, r)
+		}
+	}
+	if len(metaRules) > 0 {
+		fixtureNames := make([]string, len(workJournals))
+		for i := range workJournals {
+			fixtureNames[i] = fixtureNameFor(i)
+		}
+		metaReplayFn := replayFn
+		if opts.Coverage != nil {
+			metaReplayFn = func(mj *journal.Journal) (*Result, error) {
+				r, mErr := replayFn(mj)
+				if r != nil {
+					_ = opts.Coverage.Novelty(r.Coverage)
+				}
+				return r, mErr
+			}
+		}
+		metaRep, err := CheckMetamorphic(workJournals, fixtureNames, metaReplayFn, metaRules)
+		if err != nil {
+			return nil, fmt.Errorf("kavach: metamorphic check: %w", err)
+		}
+		violCountByRule := map[string]int{}
+		firstViolByRule := map[string]MetamorphicViolation{}
+		for _, v := range metaRep.Violations {
+			violCountByRule[v.Rule]++
+			if _, exists := firstViolByRule[v.Rule]; !exists {
+				firstViolByRule[v.Rule] = v
+			}
+			report.TotalFailures++
+			sig := fmt.Sprintf("metamorphic(%s): %s", v.Rule, NormalizeSignatureText(v.Detail))
+			if idx, dup := seenSigs[sig]; dup {
+				report.Findings[idx].HitCount++
+				continue
+			}
+			origSteps := 0
+			if v.Journal != nil {
+				if _, _, vs, vErr := variantSource(v.Journal); vErr == nil {
+					origSteps = len(vs)
+				}
+			}
+			status := FindingStatusNew
+			reason := ""
+			if r, ok := matchKnown(sig, v.Fixture); ok {
+				status = FindingStatusPreExisting
+				reason = r
+				report.PreExisting++
+			} else {
+				report.NewFindings++
+				report.Passed = false
+			}
+			id := fmt.Sprintf("finding-%02d", len(report.Findings)+1)
+			f := ExploreFinding{
+				ID:            id,
+				Signature:     sig,
+				Status:        status,
+				Reason:        reason,
+				Fixture:       v.Fixture,
+				Mutation:      v.Transform,
+				Kind:          "metamorphic",
+				Failure:       sig,
+				Verdict:       fmt.Sprintf("metamorphic(%s)", v.Rule),
+				Detail:        v.Detail,
+				HitCount:      1,
+				OriginalSteps: origSteps,
+				ShrunkSteps:   origSteps,
+				Journal:       v.Journal,
+			}
+			seenSigs[sig] = len(report.Findings)
+			report.Findings = append(report.Findings, f)
+		}
+		incCountByRule := map[string]int{}
+		for _, inf := range metaRep.Inconclusive {
+			if inf.Rule != "" {
+				incCountByRule[inf.Rule] += max(1, inf.Count)
+			}
+		}
+		metaInconclusive = append(metaInconclusive, metaRep.Inconclusive...)
+		for _, r := range metaRules {
+			st := aggStats.byKey[r.Name]
+			if st == nil {
+				continue
+			}
+			if vc := violCountByRule[r.Name]; vc > 0 {
+				st.Status = InvariantStatusViolated
+				st.Cases = vc
+				st.Detail = firstViolByRule[r.Name].Detail
+			} else if ic := incCountByRule[r.Name]; ic > 0 {
+				st.Status = InvariantStatusHolds
+				st.Cases = ic
+				st.Detail = ""
+			} else if metaRep.Checked > 0 {
+				st.Status = InvariantStatusHolds
+				st.Cases = metaRep.Checked
+				st.Detail = ""
 			}
 		}
 	}
@@ -569,9 +1077,24 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 	}
 
 	report.Informational, report.SuppressedDuplicates = infoAgg.finalize()
+	if len(metaInconclusive) > 0 {
+		report.Informational = append(report.Informational, metaInconclusive...)
+	}
 	report.UniqueFindings = len(report.Findings)
 	report.FixedFindings = len(report.Fixed)
 	report.InvariantStats = aggStats.finalize()
+	report.Warnings = appendUniqueWarnings(report.Warnings, evaluateExploreHealth(report, health)...)
+	if opts.Coverage != nil {
+		sum := opts.Coverage.Summary()
+		report.Coverage = &sum
+		report.UncoveredHandlers = opts.Coverage.Uncovered(0)
+		for _, w := range opts.Coverage.Warnings() {
+			report.Warnings = appendUniqueWarnings(report.Warnings, Warning{
+				Code:    "coverage_warning",
+				Message: w,
+			})
+		}
+	}
 	report.Summary = fmt.Sprintf("%d schedule(s) across %d capsule(s): %d unique finding(s) (%d new, %d pre-existing, %d fixed)",
 		report.SchedulesRun, report.CapsulesScanned, report.UniqueFindings, report.NewFindings, report.PreExisting, report.FixedFindings)
 	if report.SuppressedDuplicates > 0 {
@@ -581,6 +1104,10 @@ func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreO
 }
 
 func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, excluded map[string]bool, budget int, rng *rand.Rand) [][]exploreCandidate {
+	return buildExploreStreamsWithOpts(j, fxName, origSteps, excluded, budget, rng, true, false)
+}
+
+func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []*step, excluded map[string]bool, budget int, rng *rand.Rand, includeCompound, keepPerKindTail bool) [][]exploreCandidate {
 	if len(origSteps) == 0 {
 		return nil
 	}
@@ -615,6 +1142,15 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 					base = computeStepBaseline(origSteps, 0, len(origSteps), -1)
 				}
 				mut := vj.Header.Meta.Variant.Mutation
+				mutIdx := -1
+				if k == KindField {
+					for si, st := range origSteps {
+						if st.marker != nil {
+							mutIdx = si
+							break
+						}
+					}
+				}
 				incStream = append(incStream, exploreCandidate{
 					fixture:        fxName,
 					journal:        vj,
@@ -624,6 +1160,8 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 					stepsCount:     len(vsteps),
 					evalBaseline:   base,
 					shrinkBaseline: base,
+					basePrefixLen:  len(origSteps),
+					mutatedStepIdx: mutIdx,
 				})
 			}
 			if len(incStream) > 0 {
@@ -651,6 +1189,8 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 					stepsCount:     len(vsteps),
 					evalBaseline:   b.baseline,
 					shrinkBaseline: b.baseline,
+					basePrefixLen:  len(origSteps),
+					mutatedStepIdx: -1,
 				})
 			}
 			if len(bcaStream) > 0 {
@@ -678,6 +1218,8 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 					stepsCount:     len(vsteps),
 					evalBaseline:   b.baseline,
 					shrinkBaseline: b.baseline,
+					basePrefixLen:  len(origSteps),
+					mutatedStepIdx: -1,
 				})
 			}
 			if len(schStream) > 0 {
@@ -709,6 +1251,8 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 					stepsCount:     len(vsteps),
 					evalBaseline:   b.baseline,
 					shrinkBaseline: b.baseline,
+					basePrefixLen:  len(origSteps),
+					mutatedStepIdx: -1,
 				}
 				if strings.Contains(mut, "ambiguous-commit") || strings.Contains(mut, staleReadMutationTag) {
 					gwAmbStale = append(gwAmbStale, ec)
@@ -757,21 +1301,41 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 				if (kind == KindField || kind == KindPair) && k < len(c.steps) && introducesCrossStepKeyCollision(origBase, k, c.steps[k].input.Data) {
 					continue
 				}
+				steps := c.steps
+				baseLen := k + 1
+				if keepPerKindTail && k < len(origBase)-1 {
+					if kind == KindClock && !strings.HasPrefix(c.mutation, "failing step clock") && !strings.HasPrefix(c.mutation, "backward NTP") && !strings.HasPrefix(c.mutation, "intra-step clock") {
+						// Full-trace clock shifts are already emitted at k == len(origBase)-1.
+						continue
+					}
+					tail := make([]vstep, len(origBase)-1-k)
+					for ti, ts := range origBase[k+1:] {
+						tail[ti] = vstep{input: ts.input.Clone(), reads: cloneRecordsSlice(ts.reads)}
+					}
+					steps = append(cloneSteps(c.steps), tail...)
+					baseLen = len(origBase)
+				}
+				mutIdx := -1
+				if kind == KindField {
+					mutIdx = k
+				}
 				info := journal.Variant{
 					ID:       len(perKind[kind]) + 1,
 					Mutation: c.mutation,
 					Kind:     kind,
 				}
-				vj := buildVariant(j.Header.Meta, snap, env, c.steps, info)
+				vj := buildVariant(j.Header.Meta, snap, env, steps, info)
 				perKind[kind] = append(perKind[kind], exploreCandidate{
 					fixture:        fxName,
 					journal:        vj,
 					kind:           kind,
 					retryDomain:    inferScheduleRetryDomain(kind, c.mutation, vj),
 					mutation:       c.mutation,
-					stepsCount:     len(c.steps),
+					stepsCount:     len(steps),
 					evalBaseline:   evalBase,
 					shrinkBaseline: evalBase,
+					basePrefixLen:  baseLen,
+					mutatedStepIdx: mutIdx,
 				})
 			}
 		}
@@ -786,11 +1350,297 @@ func buildExploreStreams(j *journal.Journal, fxName string, origSteps []*step, e
 	// Seeded compound schedules combining multiple fault classes (e.g., clock
 	// skew + duplicate/drop/field/gateway fault) so seed variations explore
 	// multi-fault interactions deterministically.
-	if compound := buildSeededCompoundCandidates(j, fxName, snap, env, origSteps, perKind, excluded, budget, rng); len(compound) > 0 {
-		streams = append(streams, compound)
+	if includeCompound {
+		if compound := buildSeededCompoundCandidates(j, fxName, snap, env, origSteps, perKind, excluded, budget, rng); len(compound) > 0 {
+			for ci := range compound {
+				compound[ci].basePrefixLen = len(origSteps)
+				compound[ci].mutatedStepIdx = -1
+			}
+			streams = append(streams, compound)
+		}
 	}
 
 	return streams
+}
+
+type exploreBaseline struct {
+	res          *Result
+	runSig       string
+	stepMutating []int
+	outputs      map[string]int
+	work         int
+	targets      map[string]int
+	stepsCount   int
+}
+
+func newExploreBaseline(res *Result, outputs map[string]int, stepsCount int) exploreBaseline {
+	var stepMut []int
+	var work int
+	targets := make(map[string]int)
+	var runSig string
+	if res != nil {
+		stepMut = make([]int, len(res.Steps))
+		for i, sr := range res.Steps {
+			stepMut[i] = countMutatingGatewayCalls(sr)
+		}
+		work, targets = countWorkAndTargets(res.Steps)
+		runSig = runEffectSignatureSteps(res.Steps)
+	}
+	return exploreBaseline{
+		res:          res,
+		runSig:       runSig,
+		stepMutating: stepMut,
+		outputs:      outputs,
+		work:         work,
+		targets:      targets,
+		stepsCount:   stepsCount,
+	}
+}
+
+func (b exploreBaseline) stepsSlice(prefixLen int) []StepResult {
+	if b.res == nil {
+		return nil
+	}
+	if prefixLen > 0 && prefixLen < len(b.res.Steps) {
+		return b.res.Steps[:prefixLen]
+	}
+	return b.res.Steps
+}
+
+func (b exploreBaseline) prefixRunSig(prefixLen int) string {
+	if b.res == nil {
+		return ""
+	}
+	if prefixLen <= 0 || prefixLen >= len(b.res.Steps) {
+		return b.runSig
+	}
+	return runEffectSignatureSteps(b.res.Steps[:prefixLen])
+}
+
+func (b exploreBaseline) mutatingAt(idx int) int {
+	if idx < 0 || idx >= len(b.stepMutating) {
+		return 0
+	}
+	return b.stepMutating[idx]
+}
+
+type climbSeed struct {
+	journal       *journal.Journal
+	fixture       string
+	kind          string
+	hops          int
+	mutation      string
+	retryDomain   string
+	baseIdx       int
+	basePrefixLen int
+	evalBaseline  map[string]int
+	streams       [][]exploreCandidate
+}
+
+func sampledSeedEnergy(pool SeedPool[climbSeed]) int {
+	switch p := pool.(type) {
+	case *HeapSeedPool[climbSeed]:
+		if p.lastSampledSeq != 0 {
+			if e, ok := p.bySeq[p.lastSampledSeq]; ok {
+				return e.seed.Energy
+			}
+		}
+		if len(p.items) > 0 {
+			return p.items[0].seed.Energy
+		}
+	case *FifoSeedPool[climbSeed]:
+		if len(p.queue) > 0 {
+			return p.queue[0].seed.Energy
+		}
+	}
+	return 0
+}
+
+func pickClimbChild(parent climbSeed, streams [][]exploreCandidate, rng *rand.Rand) (exploreCandidate, bool) {
+	if len(streams) == 0 || rng == nil {
+		return exploreCandidate{}, false
+	}
+	stream := streams[rng.Intn(len(streams))]
+	if len(stream) == 0 {
+		return exploreCandidate{}, false
+	}
+	pick := stream[rng.Intn(len(stream))]
+	if pick.journal == nil {
+		return exploreCandidate{}, false
+	}
+
+	chainedMut := pick.mutation
+	if parent.mutation != "" {
+		chainedMut = parent.mutation + " + " + pick.mutation
+	}
+
+	vj := *pick.journal
+	meta := vj.Header.Meta
+	if meta.Variant != nil {
+		vc := *meta.Variant
+		vc.Mutation = chainedMut
+		if isFaultInjectionVariant(parent.journal) && !isFaultInjectionVariant(&vj) && parent.journal.Header.Meta.Variant != nil {
+			vc.Kind = parent.journal.Header.Meta.Variant.Kind
+		}
+		meta.Variant = &vc
+	} else {
+		meta.Variant = &journal.Variant{Mutation: chainedMut, Kind: pick.kind}
+	}
+	vj.Header.Meta = meta
+
+	domain := pick.retryDomain
+	if domain == "" {
+		domain = parent.retryDomain
+	}
+
+	evalBase := parent.evalBaseline
+	if evalBase == nil || pick.kind == KindField || pick.kind == KindPair {
+		evalBase = nil
+	}
+
+	mutIdx := pick.mutatedStepIdx
+	if pick.kind != KindField {
+		mutIdx = -1
+	}
+
+	return exploreCandidate{
+		fixture:        parent.fixture,
+		journal:        &vj,
+		kind:           pick.kind,
+		retryDomain:    domain,
+		mutation:       chainedMut,
+		stepsCount:     pick.stepsCount,
+		evalBaseline:   evalBase,
+		shrinkBaseline: evalBase,
+		baseIdx:        parent.baseIdx,
+		basePrefixLen:  parent.basePrefixLen,
+		mutatedStepIdx: mutIdx,
+		hops:           parent.hops + 1,
+	}, true
+}
+
+func seedBaselineTimelines(seen map[string]bool, baseRes *Result) {
+	if baseRes == nil || seen == nil {
+		return
+	}
+	for _, sr := range baseRes.Steps {
+		if s := stepEffectSignature(sr); s != "" {
+			seen["step:"+s] = true
+		}
+	}
+	for k := 0; k < len(baseRes.Steps); k++ {
+		if rs := runEffectSignatureSteps(baseRes.Steps[:k+1]); rs != "" {
+			seen["run:"+rs] = true
+		}
+	}
+}
+
+func scoreExploreFeedback(
+	target string,
+	res *Result,
+	base exploreBaseline,
+	basePrefixLen int,
+	declRules []kconfig.InvariantRule,
+	seenTimelines map[string]bool,
+	covNovelty int,
+) Feedback {
+	if res == nil {
+		return Feedback{}
+	}
+	switch target {
+	case TargetMargin:
+		return Feedback{
+			Valid: true,
+			Score: computeMarginScoreWithPrefix(res, base.res, basePrefixLen, declRules, base.outputs),
+		}
+	case TargetAmplification:
+		ratio, _, _, _, _, _ := evaluateAmplification(res, base, basePrefixLen)
+		return Feedback{
+			Valid: true,
+			Score: ratio,
+		}
+	default: // TargetNovelty
+		newCount := 0
+		for _, sr := range res.Steps {
+			if s := stepEffectSignature(sr); s != "" {
+				k := "step:" + s
+				if !seenTimelines[k] {
+					seenTimelines[k] = true
+					newCount++
+				}
+			}
+		}
+		if rs := runEffectSignatureSteps(res.Steps); rs != "" {
+			k := "run:" + rs
+			if !seenTimelines[k] {
+				seenTimelines[k] = true
+				newCount++
+			}
+		}
+		newCount += covNovelty
+		return Feedback{
+			Valid: true,
+			Score: float64(newCount),
+		}
+	}
+}
+
+func countWorkAndTargets(steps []StepResult) (int, map[string]int) {
+	total := 0
+	targets := make(map[string]int)
+	for _, sr := range steps {
+		for _, e := range effectiveStepEffects(sr) {
+			if e.Kind == EffectKindGateway || e.Kind == EffectKindOutput {
+				total++
+				if e.Target != "" {
+					targets[e.Target]++
+				}
+			}
+		}
+	}
+	return total, targets
+}
+
+func evaluateAmplification(res *Result, base exploreBaseline, basePrefixLen int) (ratio float64, runWork, baseWork int, topTarget string, baseTargetCnt, runTargetCnt int) {
+	if res == nil {
+		return 0, 0, 0, "", 0, 0
+	}
+	baseSteps := base.stepsSlice(basePrefixLen)
+	baseWork, baseTargets := countWorkAndTargets(baseSteps)
+	var runTargets map[string]int
+	runWork, runTargets = countWorkAndTargets(res.Steps)
+
+	if runWork == 0 && baseWork == 0 {
+		return 0, 0, 0, "", 0, 0
+	}
+	denom := baseWork
+	if denom < 1 {
+		denom = 1
+	}
+	ratio = float64(runWork) / float64(denom)
+
+	bestDelta := -1
+	bestTargetRatio := -1.0
+	for tgt, rc := range runTargets {
+		bc := baseTargets[tgt]
+		delta := rc - bc
+		bDenom := bc
+		if bDenom < 1 {
+			bDenom = 1
+		}
+		tRatio := float64(rc) / float64(bDenom)
+		if delta > bestDelta || (delta == bestDelta && (tRatio > bestTargetRatio || (tRatio == bestTargetRatio && tgt < topTarget))) {
+			bestDelta = delta
+			bestTargetRatio = tRatio
+			topTarget = tgt
+			baseTargetCnt = bc
+			runTargetCnt = rc
+		}
+	}
+	if topTarget == "" {
+		topTarget = "unknown"
+	}
+	return ratio, runWork, baseWork, topTarget, baseTargetCnt, runTargetCnt
 }
 
 func buildSeededCompoundCandidates(

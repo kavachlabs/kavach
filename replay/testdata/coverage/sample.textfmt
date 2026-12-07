@@ -1,0 +1,11 @@
+mode: set
+github.com/example/ledger/handler.go:10.2,12.16 2 1
+github.com/example/ledger/handler.go:13.3,15.1 1 0
+github.com/example/ledger/handler.go:20.2,22.10 2 1
+github.com/example/ledger/validate.go:5.2,7.12 2 0
+github.com/example/ledger/validate.go:8.3,10.1 1 0
+github.com/kavachlabs/kavach/sdk/go/host.go:50.2,52.10 2 1
+github.com/kavachlabs/kavach-go/recorder.go:10.1,12.1 1 0
+fmt/print.go:100.1,102.1 1 1
+vendor/golang.org/x/text/norm.go:15.1,18.1 1 0
+github.com/example/ledger/vendor/dep/dep.go:4.1,6.1 1 0

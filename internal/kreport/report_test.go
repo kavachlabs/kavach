@@ -508,3 +508,61 @@ func TestRenderExploreV05InformationalBatchAndNonIdempotent(t *testing.T) {
 		t.Fatalf("unexpected normalized v0.5 explore JSON: %+v", norm)
 	}
 }
+
+func TestRenderExploreClimbAndCoverage(t *testing.T) {
+	payload := kreport.ExploreJSON{
+		ExploreReport: replay.ExploreReport{
+			Seed:            1,
+			Budget:          16,
+			SchedulesRun:    24,
+			CapsulesScanned: 1,
+			UniqueFindings:  1,
+			NewFindings:     1,
+			Passed:          false,
+			Summary:         "24 schedule(s) across 1 capsule(s): 1 unique finding(s) (1 new, 0 pre-existing, 0 fixed)",
+			Climb: &replay.ClimbStats{
+				Target:         "novelty",
+				Rounds:         3,
+				Schedules:      8,
+				SeedsInvested:  4,
+				MaxHopsReached: 2,
+				BestScore:      3,
+			},
+			Coverage: &replay.CoverageSummary{
+				Mode:          replay.CoverageModeGo,
+				BlocksTotal:   100,
+				BlocksCovered: 72,
+				Pct:           72.0,
+			},
+			UncoveredHandlers: []replay.UncoveredFunc{
+				{File: "ledger.go", Func: "HandleRefund", Line: 88, Blocks: 4},
+			},
+			Findings: []replay.ExploreFinding{
+				{
+					ID:            "finding-01",
+					Status:        replay.FindingStatusNew,
+					Kind:          replay.KindClimb,
+					Hops:          2,
+					Mutation:      "field + duplicate",
+					Signature:     "panic: boom",
+					HitCount:      1,
+					OriginalSteps: 2,
+					ShrunkSteps:   2,
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := kreport.Render(raw, kreport.RenderOptions{Format: kreport.FormatMarkdown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Climb", "Subprocess Coverage", "72.0%", "Top Uncovered Handlers", "HandleRefund", "**Hops**: `2`"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("markdown missing %q:\n%s", want, md)
+		}
+	}
+}

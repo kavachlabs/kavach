@@ -1,0 +1,85 @@
+{
+  "result": [
+    {
+      "scriptId": "1",
+      "url": "node:internal/errors",
+      "functions": [
+        {
+          "functionName": "formatError",
+          "ranges": [
+            { "startOffset": 100, "endOffset": 240, "count": 5 }
+          ],
+          "isBlockCoverage": true
+        }
+      ]
+    },
+    {
+      "scriptId": "2",
+      "url": "file:///app/node_modules/pg/index.js",
+      "functions": [
+        {
+          "functionName": "connect",
+          "ranges": [
+            { "startOffset": 10, "endOffset": 120, "count": 1 }
+          ],
+          "isBlockCoverage": true
+        }
+      ]
+    },
+    {
+      "scriptId": "3",
+      "url": "file:///app/node_modules/@kavachlabs/core/dist/host.js",
+      "functions": [
+        {
+          "functionName": "serveHost",
+          "ranges": [
+            { "startOffset": 0, "endOffset": 500, "count": 1 }
+          ],
+          "isBlockCoverage": true
+        }
+      ]
+    },
+    {
+      "scriptId": "4",
+      "url": "file:///app/@kavachlabs/http/index.js",
+      "functions": [
+        {
+          "functionName": "wrapHandler",
+          "ranges": [
+            { "startOffset": 0, "endOffset": 200, "count": 0 }
+          ],
+          "isBlockCoverage": false
+        }
+      ]
+    },
+    {
+      "scriptId": "5",
+      "url": "file:///app/src/ledger.js",
+      "functions": [
+        {
+          "functionName": "handle",
+          "ranges": [
+            { "startOffset": 50, "endOffset": 450, "count": 2 },
+            { "startOffset": 180, "endOffset": 260, "count": 0 }
+          ],
+          "isBlockCoverage": true
+        },
+        {
+          "functionName": "post",
+          "ranges": [
+            { "startOffset": 460, "endOffset": 620, "count": 2 }
+          ],
+          "isBlockCoverage": true
+        },
+        {
+          "functionName": "reject",
+          "ranges": [
+            { "startOffset": 630, "endOffset": 780, "count": 0 },
+            { "startOffset": 700, "endOffset": 760, "count": 0 }
+          ],
+          "isBlockCoverage": false
+        }
+      ]
+    }
+  ]
+}

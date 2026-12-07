@@ -35,6 +35,7 @@ const (
 	RuleIDCommitWithoutCursorRewind   = "commit_without_cursor_rewind"
 	RuleIDAsyncEmitBeforeFallibleCall = "async_emit_before_fallible_call"
 	RuleIDWallClockExpiryCondition    = "wall_clock_expiry_condition"
+	RuleIDBatchFramingEquivalence     = "batch_framing_equivalence"
 )
 
 // Finding confidence levels.
@@ -3346,6 +3347,7 @@ func isPythonBareElapsedTelemetry(line string) bool {
 const (
 	suggestedOffsetSafetyContract = "Add offset_safety invariant (retry_containment: rewind_or_pause) and wire consumer with kavachkgo.WrapCommitLoop / WrapPollClient (or rewind cursor with SetOffsets/Seek / pause+in-place retry)"
 	suggestedAsyncEmitContract    = "Architectural ambiguity (not an automatic bug): declare sinks: (delivery: at_least_once, idempotent: true, dedup_key), set retry_scope: in_process (avoid blanket on_error_emit_count: 0 for checkpointed sagas), and add causal_order if downstream triggers depend on this emit"
+	suggestedBatchFramingContract = "Add a batch_framing_equivalence invariant (kind: batch_framing_equivalence, source: kafka:<topic>) in .kavach/invariants.yaml so batch split/merge preserves per-sink outputs and committed offsets"
 )
 
 type transportTracker struct {
@@ -3455,6 +3457,8 @@ func scanGoTransportFile(col *ruleCollector, tracker *transportTracker, fset *to
 	pkgKey := path.Dir(relPath) + "\x00" + file.Name.Name
 	pkgState := tracker.goPkg(pkgKey)
 	hasKafkaImp, hasNATSImp, hasErrgroupImp := hasGoTransportImport(imports)
+	isGoTest := strings.HasSuffix(strings.ToLower(relPath), "_test.go")
+	emittedBatchSuggestion := false
 
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -3468,7 +3472,71 @@ func scanGoTransportFile(col *ruleCollector, tracker *transportTracker, fset *to
 
 		// 2. Detect async_emit_before_fallible_call inside the function.
 		scanGoFuncAsyncEmit(col, fset, fn, imports, hasErrgroupImp, relPath, lines)
+
+		// 3. Suggest batch_framing_equivalence once per non-test Kafka batch consumer file.
+		if !isGoTest && !emittedBatchSuggestion {
+			if batchLine, batchAPI, ok := detectGoKafkaBatchFunc(fset, fn, hasKafkaImp); ok {
+				col.addRule(RuleKindTransport, RuleIDBatchFramingEquivalence, relPath, batchLine, ConfidenceMedium,
+					fmt.Sprintf("[%s] Kafka batch consumer detected via %s; split/merge framing verifies batch handling equivalence", RuleIDBatchFramingEquivalence, batchAPI),
+					lineAt(lines, batchLine),
+					suggestedBatchFramingContract,
+				)
+				emittedBatchSuggestion = true
+			}
+		}
 	}
+}
+
+var (
+	reGoKafkaBatchType   = regexp.MustCompile(`(?:\[\s*\]\s*\*?\s*(?:kgo\.Record|sarama\.ConsumerMessage|kafka\.Message|confluentkafka\.Message)|\bkgo\.Fetches\b)`)
+	goKafkaBatchCallAPIs = map[string]bool{
+		"PollFetches":       true,
+		"PollRecords":       true,
+		"CommitRecords":     true,
+		"MarkCommitRecords": true,
+		"EachPartition":     true,
+		"EachRecord":        true,
+	}
+)
+
+func detectGoKafkaBatchFunc(fset *token.FileSet, fn *ast.FuncDecl, hasKafkaImp bool) (line int, api string, ok bool) {
+	if fn.Type != nil && fn.Type.Params != nil {
+		for _, field := range fn.Type.Params.List {
+			ts := strings.ReplaceAll(exprText(field.Type), " ", "")
+			if reGoKafkaBatchType.MatchString(ts) {
+				return fset.Position(field.Pos()).Line, ts, true
+			}
+		}
+	}
+	foundLine := 0
+	foundAPI := ""
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if foundLine > 0 || n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			sel, isSel := node.Fun.(*ast.SelectorExpr)
+			if !isSel {
+				return true
+			}
+			m := sel.Sel.Name
+			if goKafkaBatchCallAPIs[m] && (hasKafkaImp || strings.Contains(strings.ToLower(exprText(sel.X)), "kgo") || strings.Contains(strings.ToLower(exprText(sel.X)), "kafka") || strings.Contains(strings.ToLower(exprText(sel.X)), "client") || strings.Contains(strings.ToLower(exprText(sel.X)), "fetches")) {
+				foundLine = fset.Position(sel.Sel.Pos()).Line
+				foundAPI = m
+				return false
+			}
+		case *ast.ValueSpec:
+			ts := strings.ReplaceAll(exprText(node.Type), " ", "")
+			if reGoKafkaBatchType.MatchString(ts) {
+				foundLine = fset.Position(node.Pos()).Line
+				foundAPI = ts
+				return false
+			}
+		}
+		return true
+	})
+	return foundLine, foundAPI, foundLine > 0
 }
 
 func scanGoFuncCommitTransport(tracker *transportTracker, pkgKey string, pkgState *transportPkgState, fset *token.FileSet, fn *ast.FuncDecl, hasKafkaImp, hasNATSImp bool, relPath string, lines []string) {
@@ -4146,7 +4214,24 @@ func scanRustTransportRules(col *ruleCollector, relPath, stripped string, lines,
 			scanRustBlockAsyncEmit(col, relPath, blk, lines, rawLines)
 		}
 	}
+	if hasTransportCtx && !isRustTestPath(relPath) {
+		for i, l := range lines {
+			if i < len(nonTestMask) && !nonTestMask[i] {
+				continue
+			}
+			if m := reRustKafkaBatch.FindString(l); m != "" {
+				col.addRule(RuleKindTransport, RuleIDBatchFramingEquivalence, relPath, i+1, ConfidenceMedium,
+					fmt.Sprintf("[%s] Kafka batch consumer detected via %s; split/merge framing verifies batch handling equivalence", RuleIDBatchFramingEquivalence, strings.TrimSpace(m)),
+					rawLines[i],
+					suggestedBatchFramingContract,
+				)
+				break
+			}
+		}
+	}
 }
+
+var reRustKafkaBatch = regexp.MustCompile(`(?:\bVec\s*<\s*(?:BorrowedMessage|OwnedMessage)\b|&\s*\[\s*BorrowedMessage\b|\.(?:recv_batch|next_batch|store_offsets)\s*\()`)
 
 type funcBlock struct {
 	name      string
@@ -4363,7 +4448,21 @@ func scanTSTransportRules(col *ruleCollector, relPath, stripped string, lines, r
 			scanTSBlockAsyncEmit(col, relPath, blk, lines, rawLines)
 		}
 	}
+	if hasTransportCtx && !isTSTestPath(relPath) {
+		for i, l := range lines {
+			if m := reTSKafkaBatch.FindString(l); m != "" {
+				col.addRule(RuleKindTransport, RuleIDBatchFramingEquivalence, relPath, i+1, ConfidenceMedium,
+					fmt.Sprintf("[%s] Kafka batch consumer detected via %s; split/merge framing verifies batch handling equivalence", RuleIDBatchFramingEquivalence, strings.TrimSpace(m)),
+					rawLines[i],
+					suggestedBatchFramingContract,
+				)
+				break
+			}
+		}
+	}
 }
+
+var reTSKafkaBatch = regexp.MustCompile(`\b(?:eachBatch|eachBatchAutoResolve)\b`)
 
 func scanTSBlockCommitHazard(col *ruleCollector, relPath string, blk funcBlock, lines, rawLines []string) {
 	commitLine := -1
@@ -4439,6 +4538,7 @@ var (
 	rePyPartialFilter = regexp.MustCompile(`(?i)(?:len\s*\([^)]+\)\s*(?:!=|<)\s*len\s*\(|commitable|committable|max_offset|last_ok|processed|unprocessed)`)
 	rePyErrorSkip     = regexp.MustCompile(`(?:\bexcept\b|\bif\s+[^\n]*(?:err|not\s+ok|failed|failure))`)
 	rePyDefStart      = regexp.MustCompile(`^(\s*)(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(`)
+	rePyKafkaBatch    = regexp.MustCompile(`\.(?:consume|getmany)\s*\(|\bcommit\s*\([^)]*\boffsets=`)
 )
 
 func scanPythonTransportRules(col *ruleCollector, relPath, src string, rawLines []string) {
@@ -4464,6 +4564,18 @@ func scanPythonTransportRules(col *ruleCollector, relPath, src string, rawLines 
 	hasRewind := rePyRewindCall.MatchString(joined)
 	hasPause := rePyPauseCall.MatchString(joined)
 	hasInPlaceRetry := hasPause && hasPythonRetryLoop(codeLines)
+	if !isPythonTestPath(relPath) {
+		for i, l := range codeLines {
+			if m := rePyKafkaBatch.FindString(l); m != "" {
+				col.addRule(RuleKindTransport, RuleIDBatchFramingEquivalence, relPath, i+1, ConfidenceMedium,
+					fmt.Sprintf("[%s] Kafka batch consumer detected via %s; split/merge framing verifies batch handling equivalence", RuleIDBatchFramingEquivalence, strings.TrimSpace(m)),
+					rawLines[i],
+					suggestedBatchFramingContract,
+				)
+				break
+			}
+		}
+	}
 	if hasRewind || (hasPause && hasInPlaceRetry) {
 		return
 	}

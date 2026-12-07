@@ -152,6 +152,9 @@ type NormalizedReport struct {
 	LintWarnings         []replay.RuleLintWarning      `json:"lint_warnings,omitempty"`
 	SuppressedDuplicates int                           `json:"suppressed_duplicates,omitempty"`
 	Informational        []replay.InformationalFinding `json:"informational,omitempty"`
+	Climb                *replay.ClimbStats            `json:"climb,omitempty"`
+	Coverage             *replay.CoverageSummary       `json:"coverage,omitempty"`
+	UncoveredHandlers    []replay.UncoveredFunc        `json:"uncovered_handlers,omitempty"`
 	Markdown             string                        `json:"markdown"`
 }
 
@@ -311,6 +314,10 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 		if exp.SuppressedDuplicates > 0 {
 			fmt.Fprintf(&b, "- **Suppressed Idempotent Duplicates**: %d (downgraded to informational on `idempotent: true` sinks)\n", exp.SuppressedDuplicates)
 		}
+		if exp.Climb != nil {
+			fmt.Fprintf(&b, "- **Climb**: target `%s` · rounds `%d` · schedules `%d` · seeds `%d` · max hops `%d` · best score `%.3f`\n",
+				exp.Climb.Target, exp.Climb.Rounds, exp.Climb.Schedules, exp.Climb.SeedsInvested, exp.Climb.MaxHopsReached, exp.Climb.BestScore)
+		}
 		b.WriteByte('\n')
 	case FormatPR:
 		badge := "✅ PASS"
@@ -339,6 +346,10 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 			exp.Seed, exp.Budget, exp.SchedulesRun, exp.CapsulesScanned)
 		if exp.SuppressedDuplicates > 0 {
 			fmt.Fprintf(&b, "- **Suppressed Idempotent Duplicates**: %d (informational)\n", exp.SuppressedDuplicates)
+		}
+		if exp.Climb != nil {
+			fmt.Fprintf(&b, "- **Climb**: target `%s` · rounds `%d` · schedules `%d` · seeds `%d` · max hops `%d` · best score `%.3f`\n",
+				exp.Climb.Target, exp.Climb.Rounds, exp.Climb.Schedules, exp.Climb.SeedsInvested, exp.Climb.MaxHopsReached, exp.Climb.BestScore)
 		}
 		b.WriteByte('\n')
 	}
@@ -384,6 +395,13 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 			fmt.Fprintf(&b, "#### `%s` (`%s`)\n\n", f.ID, f.Status)
 			if f.Kind != "" {
 				fmt.Fprintf(&b, "- **Kind**: `%s`\n", f.Kind)
+			}
+			if f.Hops > 0 {
+				fmt.Fprintf(&b, "- **Hops**: `%d`\n", f.Hops)
+			}
+			if f.Causality != nil && f.Causality.Jump != nil {
+				fmt.Fprintf(&b, "- **Causal Jump**: seq `%d` (prefix `%d`: %.0f%% → %.0f%% across %d replays)\n",
+					f.Causality.Jump.Seq, f.Causality.Jump.Prefix, f.Causality.Jump.Before*100, f.Causality.Jump.After*100, f.Causality.Replays)
 			}
 			if f.RetryDomain != "" {
 				fmt.Fprintf(&b, "- **Retry Domain**: `%s`\n", f.RetryDomain)
@@ -442,6 +460,26 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 
 	appendInvariantCasesTable(&b, "Invariant Coverage (`cases`)", exp.InvariantStats, format == FormatPR)
 
+	if exp.Coverage != nil {
+		b.WriteString("### Subprocess Coverage\n\n")
+		fmt.Fprintf(&b, "- **Mode**: `%s` · **Blocks Covered**: %d / %d (%.1f%%)\n\n",
+			exp.Coverage.Mode, exp.Coverage.BlocksCovered, exp.Coverage.BlocksTotal, exp.Coverage.Pct)
+	}
+	if len(exp.UncoveredHandlers) > 0 {
+		limit := len(exp.UncoveredHandlers)
+		if limit > 10 {
+			limit = 10
+		}
+		b.WriteString("### Top Uncovered Handlers\n\n")
+		b.WriteString("| Function | File | Line | Uncovered Blocks |\n")
+		b.WriteString("| --- | --- | ---: | ---: |\n")
+		for _, uh := range exp.UncoveredHandlers[:limit] {
+			fmt.Fprintf(&b, "| `%s` | `%s` | %d | %d |\n",
+				escapeMDCell(uh.Func), escapeMDCell(uh.File), uh.Line, uh.Blocks)
+		}
+		b.WriteByte('\n')
+	}
+
 	md := b.String()
 	if format == FormatJSON {
 		norm := NormalizedReport{
@@ -454,6 +492,9 @@ func renderExplore(exp *ExploreJSON, format string) (string, error) {
 			Warnings:             exp.Warnings,
 			SuppressedDuplicates: exp.SuppressedDuplicates,
 			Informational:        exp.Informational,
+			Climb:                exp.Climb,
+			Coverage:             exp.Coverage,
+			UncoveredHandlers:    exp.UncoveredHandlers,
 			Markdown:             md,
 		}
 		out, err := json.MarshalIndent(norm, "", "  ")

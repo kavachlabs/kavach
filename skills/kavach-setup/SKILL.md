@@ -13,7 +13,7 @@ description: >
   OCaml, Haskell, Julia, or pure in-memory engines.
 compatibility: Requires the `kavach` CLI on PATH (and `kavach-recorder` for production sidecar recording).
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
 ---
 
 # Instrument a Service with Kavach (`kavach-setup`)

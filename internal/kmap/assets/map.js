@@ -351,6 +351,36 @@
     }
   }
 
+  function isRootCauseStage(st, ov) {
+    if (!st) return false;
+    if (st.metrics && (st.metrics.root_cause === true || st.metrics.root_cause === "true")) return true;
+    return Boolean(ov && ov.mode === "causality" && st.status === "fail");
+  }
+
+  function overlayStageTargetSeq(st) {
+    if (!st || !st.metrics) return null;
+    const raw = st.metrics.fixture_seq !== undefined ? st.metrics.fixture_seq : st.metrics.seq;
+    if (raw === undefined || raw === null) return null;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  }
+
+  function collectRootCauseNodes() {
+    const out = new Set();
+    for (const ov of overlays || []) {
+      for (const lane of ov.lanes || []) {
+        for (const st of lane.stages || []) {
+          if (!isRootCauseStage(st, ov)) continue;
+          for (const nid of st.nodes || []) out.add(nid);
+          for (const it of st.items || []) {
+            for (const nid of it.nodes || []) out.add(nid);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
   function ensureOverlaySelection(mode) {
     const ov = overlayMap.get(mode) || overlays[0];
     if (!ov) return;
@@ -360,7 +390,8 @@
     state.overlayLaneId = lane ? lane.id : null;
     if (lane && lane.stages && lane.stages.length) {
       if (!lane.stages.some((st) => st.id === state.overlayStageId)) {
-        state.overlayStageId = lane.stages[0].id;
+        const rc = lane.stages.find((st) => isRootCauseStage(st, ov));
+        state.overlayStageId = rc ? rc.id : lane.stages[0].id;
       }
     } else {
       state.overlayStageId = null;
@@ -568,12 +599,15 @@
         if (opts.extraCardClasses && opts.extraCardClasses.has(n.id)) {
           for (const ec of opts.extraCardClasses.get(n.id)) cls.push(ec);
         }
+        const isRootCauseCard = opts.extraCardClasses && opts.extraCardClasses.has(n.id) && opts.extraCardClasses.get(n.id).includes("root-cause");
 
         const firstLink = n.links && n.links.length ? n.links[0] : null;
         const flowStepInfo = opts.flowStepsByNode ? opts.flowStepsByNode.get(n.id) : null;
 
         let tagEl = null;
-        if (n.kind === "bug") {
+        if (isRootCauseCard) {
+          tagEl = el("span", { className: "pill fail mono root-cause-badge", text: "Root cause" });
+        } else if (n.kind === "bug") {
           tagEl = el("span", { className: "card-tag bug" }, el("span", { className: "card-tag-dot" }), "Bug");
         } else if (n.kind === "invariant") {
           const ps = n.proof_state || "enforced";
@@ -1292,7 +1326,8 @@
           gInfo ? el("span", { className: "pill", text: gInfo.group.title }) : null,
           n.kind === "invariant" && n.proof_state ? el("span", { className: "pill " + proofStatePillClass(n.proof_state), text: proofStateLabel(n.proof_state) }) : null,
           n.category ? el("span", { className: "pill mono", text: n.category }) : null,
-          n.auto ? el("span", { className: "pill info", text: "auto" }) : null
+          n.auto ? el("span", { className: "pill info", text: "auto" }) : null,
+          collectRootCauseNodes().has(n.id) ? el("span", { className: "pill fail mono root-cause-badge", text: "Root cause" }) : null
         )
       ),
       hasInvariants
@@ -1583,10 +1618,14 @@
       ? { title: activeFlow.title, sub: activeFlow.plain || "" }
       : null;
 
+    const rootCauseNodes = collectRootCauseNodes();
+    const mapExtraClasses = rootCauseNodes.size ? new Map(Array.from(rootCauseNodes).map((nid) => [nid, ["root-cause"]])) : null;
+
     const canvas = buildMapCanvas({
       caption: caption,
       highlightNodes: hlNodes,
       highlightEdges: hlEdges,
+      extraCardClasses: mapExtraClasses,
       flowStepsByNode: activeFlow ? flowStepsByNode : null,
       flowActiveNodeId: flowActiveNodeId,
       selectedNodeId: state.selectedNodeId,
@@ -2015,7 +2054,8 @@
     let activeStage = null;
     if (activeLane) {
       state.overlayLaneId = activeLane.id;
-      activeStage = (activeLane.stages || []).find((st) => st.id === state.overlayStageId) || (activeLane.stages || [])[0] || null;
+      const rcDefault = (activeLane.stages || []).find((st) => isRootCauseStage(st, ov));
+      activeStage = (activeLane.stages || []).find((st) => st.id === state.overlayStageId) || rcDefault || (activeLane.stages || [])[0] || null;
       if (activeStage) state.overlayStageId = activeStage.id;
     }
 
@@ -2043,10 +2083,11 @@
           if (summaryRun) runBadges.push(el("span", { className: "pill " + statusPillClass(summaryRun.status) + " mono", text: summaryRun.verdict }));
         }
 
+        const isRC = isRootCauseStage(st, ov);
         const btn = el(
           "button",
           {
-            className: "stage-card st-" + st.status + (isSel ? " selected" : ""),
+            className: "stage-card st-" + st.status + (isRC ? " root-cause" : "") + (isSel ? " selected" : ""),
             on: {
               click: () => {
                 state.overlayLaneId = lane.id;
@@ -2056,7 +2097,7 @@
               },
             },
           },
-          el("div", { className: "stage-head" }, el("span", { className: "stage-title", text: st.title || st.id }), el("span", { className: "pill " + st.status, text: st.status })),
+          el("div", { className: "stage-head" }, el("span", { className: "stage-title", text: st.title || st.id }), el("span", { className: "pill " + st.status + (isRC ? " root-cause-badge" : ""), text: isRC ? "root cause" : st.status })),
           st.verdict ? el("div", { className: "stage-verdict", text: st.verdict, title: st.verdict }) : null,
           metricChips.length ? el("div", { className: "stage-metrics" }, metricChips) : null,
           runBadges.length ? el("div", { className: "stage-metrics" }, runBadges) : null
@@ -2071,6 +2112,8 @@
     const detailPane = el("div", { className: "stage-detail-pane" });
 
     if (activeStage) {
+      const activeIsRC = isRootCauseStage(activeStage, ov);
+      const targetSeq = overlayStageTargetSeq(activeStage);
       for (const nid of activeStage.nodes || []) hlNodes.add(nid);
       for (const it of activeStage.items || []) {
         for (const nid of it.nodes || []) hlNodes.add(nid);
@@ -2081,7 +2124,7 @@
           "div",
           { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;" },
           el("h3", { style: "margin:0;", text: activeStage.title || activeStage.id }),
-          el("span", { className: "pill " + activeStage.status, text: activeStage.status })
+          el("span", { className: "pill " + activeStage.status + (activeIsRC ? " root-cause-badge" : ""), text: activeIsRC ? "root cause" : activeStage.status })
         )
       );
       if (activeStage.verdict) detailPane.appendChild(el("span", { className: "pill mono", text: activeStage.verdict }));
@@ -2093,12 +2136,13 @@
           const fx = fixtureMap.get(fid);
           if (!fx) continue;
           for (const rn of fx.runs || []) {
+            const seqToOpen = targetSeq || failingSeqForRun(fx, rn);
             btns.appendChild(
               el("button", {
-                className: "btn",
+                className: "btn" + (activeIsRC ? " primary" : ""),
                 title: "Replay " + fx.label + " (" + rn.id + ": " + rn.verdict + ")",
-                text: "Open " + rn.id + " (" + rn.verdict + ")",
-                on: { click: () => jumpToReplay(fx.id, rn.id, failingSeqForRun(fx, rn)) },
+                text: targetSeq ? "Inspect seq " + seqToOpen + " (" + rn.id + ")" : "Open " + rn.id + " (" + rn.verdict + ")",
+                on: { click: () => jumpToReplay(fx.id, rn.id, seqToOpen) },
               })
             );
           }
@@ -2135,8 +2179,14 @@
       }
     }
 
+    const ovExtraClasses =
+      activeStage && isRootCauseStage(activeStage, ov) && hlNodes.size
+        ? new Map(Array.from(hlNodes).map((nid) => [nid, ["root-cause"]]))
+        : null;
+
     const canvas = buildMapCanvas({
       highlightNodes: hlNodes,
+      extraCardClasses: ovExtraClasses,
       selectedNodeId: state.selectedNodeId,
       viewState: overlayMapViewState,
       onSelectNode: (nid) => {

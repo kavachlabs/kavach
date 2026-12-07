@@ -418,25 +418,25 @@ func BuildInvariantsYAML(service string, nodes []kmapcore.Node) string {
 
 // InvariantSummary is one entry returned by ListInvariants / atlas_list_invariants.
 type InvariantSummary struct {
-	ID              string             `json:"id"`
-	Name            string             `json:"name"`
-	Title           string             `json:"title"`
-	Plain           string             `json:"plain,omitempty"`
-	ProofState      string             `json:"proof_state"`
-	Category        string             `json:"category"`
-	RuleKind        string             `json:"rule_kind,omitempty"`
-	FaultHypothesis string             `json:"fault_hypothesis,omitempty"`
+	ID              string              `json:"id"`
+	Name            string              `json:"name"`
+	Title           string              `json:"title"`
+	Plain           string              `json:"plain,omitempty"`
+	ProofState      string              `json:"proof_state"`
+	Category        string              `json:"category"`
+	RuleKind        string              `json:"rule_kind,omitempty"`
+	FaultHypothesis string              `json:"fault_hypothesis,omitempty"`
 	CodeLinks       []kmapcore.CodeLink `json:"code_links,omitempty"`
-	DefaultSelected bool               `json:"default_selected,omitempty"`
+	DefaultSelected bool                `json:"default_selected,omitempty"`
 }
 
 // TraceResult holds the causal subgraph, flows, and bounded source excerpts for
 // a single invariant node (used by atlas_trace_invariant).
 type TraceResult struct {
-	Invariant InvariantSummary                 `json:"invariant"`
-	Nodes     []kmapcore.Node                  `json:"nodes"`
-	Edges     []kmapcore.Edge                  `json:"edges"`
-	Flows     []kmapcore.Flow                  `json:"flows"`
+	Invariant InvariantSummary                  `json:"invariant"`
+	Nodes     []kmapcore.Node                   `json:"nodes"`
+	Edges     []kmapcore.Edge                   `json:"edges"`
+	Flows     []kmapcore.Flow                   `json:"flows"`
 	Evidence  map[string]*kmapcore.NodeEvidence `json:"evidence"`
 }
 

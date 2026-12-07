@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 432" width="760" height="432" role="img">
+<title>Found with Kavach: 21 bugs in 7 open-source backends (fix-verified locally with kavach diff; not yet reported upstream)</title>
+<style>
+svg { --paper: #f6f7f9; --panel: #ffffff; --ink: #15171c; --graphite: #5a606b; --muted: #636974; --rule: #e2e5ea; --rule-strong: #c6ccd5; --well: #eef0f3; --fam-0: #2a78d6; --fam-1: #1baf7a; --fam-2: #eda100; --fam-3: #e87ba4; font-family: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; }
+@media (prefers-color-scheme: dark) { svg { --paper: #1b1e24; --panel: #131519; --ink: #e6e8ec; --graphite: #b4bac3; --muted: #9aa1ab; --rule: #2a2e35; --rule-strong: #3d434c; --well: #23262c; --fam-0: #3987e5; --fam-1: #199e70; --fam-2: #c98500; --fam-3: #d55181; } }
+#light:target, #light-still:target, svg[data-theme="light"] { --paper: #f6f7f9; --panel: #ffffff; --ink: #15171c; --graphite: #5a606b; --muted: #636974; --rule: #e2e5ea; --rule-strong: #c6ccd5; --fam-0: #2a78d6; --fam-1: #1baf7a; --fam-2: #eda100; --fam-3: #e87ba4; }
+#dark:target, #dark-still:target, svg[data-theme="dark"] { --paper: #1b1e24; --panel: #131519; --ink: #e6e8ec; --graphite: #b4bac3; --muted: #9aa1ab; --rule: #2a2e35; --rule-strong: #3d434c; --fam-0: #3987e5; --fam-1: #199e70; --fam-2: #c98500; --fam-3: #d55181; }
+.background { fill: var(--panel); }
+text { fill: var(--ink); }
+.title { font-size: 14px; font-weight: 600; fill: var(--ink); }
+.subtitle { font-size: 11.5px; fill: var(--muted); }
+.label { fill: var(--muted); font-size: 12px; }
+.footnote { fill: var(--muted); font-size: 11px; }
+.fam-0 { fill: var(--fam-0); stroke: var(--fam-0); }
+.fam-1 { fill: var(--fam-1); stroke: var(--fam-1); }
+.fam-2 { fill: var(--fam-2); stroke: var(--fam-2); }
+.fam-3 { fill: var(--fam-3); stroke: var(--fam-3); }
+.grid { stroke: var(--rule); }
+.row-name { font-size: 12px; fill: var(--ink); }
+.count { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.life { fill: var(--rule); }
+.dot { stroke-width: 1.5; fill-opacity: 0.88; }
+a:hover .dot { fill-opacity: 1; stroke-width: 2.2; }
+.end { text-anchor: end; }
+.middle { text-anchor: middle; }
+</style>
+<g id="still"><g id="light-still"><g id="dark-still"><g id="light"><g id="dark">
+<rect class="background" width="760" height="432"/>
+<text x="380" y="28" class="title middle">Found with Kavach — 21 bugs in 7 open-source backends</text>
+<text x="380" y="46" class="subtitle middle">Fix-verified locally with kavach diff (verdict: fixed) · not yet reported upstream</text>
+<circle cx="82.0" cy="69" r="5" class="fam-0"/>
+<text x="92.0" y="73" class="label">retry / duplicate</text>
+<circle cx="232.0" cy="69" r="5" class="fam-1"/>
+<text x="242.0" y="73" class="label">numeric precision</text>
+<circle cx="386.0" cy="69" r="5" class="fam-2"/>
+<text x="396.0" y="73" class="label">validation bypass</text>
+<circle cx="542.0" cy="69" r="5" class="fam-3"/>
+<text x="552.0" y="73" class="label">partial commit / state leak</text>
+<text x="744" y="93" class="count end">bugs</text>
+<line x1="214.00" y1="98" x2="214.00" y2="348" class="grid"/>
+<text x="214.00" y="364" class="label middle">0</text>
+<line x1="310.40" y1="98" x2="310.40" y2="348" class="grid"/>
+<text x="310.40" y="364" class="label middle">2</text>
+<line x1="406.80" y1="98" x2="406.80" y2="348" class="grid"/>
+<text x="406.80" y="364" class="label middle">4</text>
+<line x1="503.20" y1="98" x2="503.20" y2="348" class="grid"/>
+<text x="503.20" y="364" class="label middle">6</text>
+<line x1="599.60" y1="98" x2="599.60" y2="348" class="grid"/>
+<text x="599.60" y="364" class="label middle">8</text>
+<line x1="696.00" y1="98" x2="696.00" y2="348" class="grid"/>
+<text x="696.00" y="364" class="label middle">10</text>
+<text x="455.0" y="382" class="label middle">age of the bug at head_sha (years)</text>
+<text x="744" y="124.0" class="count end">3</text>
+<a href="https://www.thekavachlabs.com/oss/nautechsystems/nautilus_trader" target="_blank" rel="noopener"><text x="202" y="124.0" class="row-name end">nautechsystems/nautilus_trader</text></a>
+<rect x="207.0" y="111.0" width="419.3" height="18" rx="9" class="life"/>
+<text x="631.3" y="124.0" class="count">since 2018</text>
+<a href="https://www.thekavachlabs.com/oss/nautechsystems/nautilus_trader" target="_blank" rel="noopener"><circle cx="220.5" cy="120.0" r="4.8" class="dot fam-3"><title>nautechsystems/nautilus_trader: N2 — OrderMatchingEngine Overwrites Total Quantity on OUO Fill (partial commit/state leak · 2 months) · 47/47 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/nautechsystems/nautilus_trader" target="_blank" rel="noopener"><circle cx="250.4" cy="120.0" r="4.8" class="dot fam-2"><title>nautechsystems/nautilus_trader: N3 — Single-Currency MarginAccount Skips Foreign FX Liquidations (validation bypass · 9 months) · 58/58 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/nautechsystems/nautilus_trader" target="_blank" rel="noopener"><circle cx="305.0" cy="120.0" r="4.8" class="dot fam-3"><title>nautechsystems/nautilus_trader: N1 — OrderManager OUO Partial-Fill Hedge Under-Sizing (partial commit/state leak · 1.9 years) · 45/45 variants fixed locally</title></circle></a>
+<text x="744" y="158.0" class="count end">3</text>
+<a href="https://www.thekavachlabs.com/oss/juspay/hyperswitch" target="_blank" rel="noopener"><text x="202" y="158.0" class="row-name end">juspay/hyperswitch</text></a>
+<rect x="207.0" y="145.0" width="207.4" height="18" rx="9" class="life"/>
+<text x="419.4" y="158.0" class="count">since 2022</text>
+<a href="https://www.thekavachlabs.com/oss/juspay/hyperswitch" target="_blank" rel="noopener"><circle cx="333.4" cy="154.0" r="4.8" class="dot fam-1"><title>juspay/hyperswitch: HS3 — CLF 4-Decimal 100x Scaling &amp; BHD 3-Decimal Truncation (numeric precision · 2.5 years) · 114/114 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/juspay/hyperswitch" target="_blank" rel="noopener"><circle cx="361.0" cy="154.0" r="4.8" class="dot fam-2"><title>juspay/hyperswitch: HS1 — VirInterpreterBackend Numeric NotEqual Double-Negation (validation bypass · 3.0 years) · 37/37 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/juspay/hyperswitch" target="_blank" rel="noopener"><circle cx="362.9" cy="149.0" r="4.8" class="dot fam-1"><title>juspay/hyperswitch: HS2 — IEEE-754 f64 Surcharge &amp; Compounding Tax Overcharge (numeric precision · 3.1 years) · 37/37 variants fixed locally</title></circle></a>
+<text x="744" y="192.0" class="count end">3</text>
+<a href="https://www.thekavachlabs.com/oss/getlago/lago" target="_blank" rel="noopener"><text x="202" y="192.0" class="row-name end">getlago/lago</text></a>
+<rect x="207.0" y="179.0" width="241.7" height="18" rx="9" class="life"/>
+<text x="453.7" y="192.0" class="count">since 2022</text>
+<a href="https://www.thekavachlabs.com/oss/getlago/lago" target="_blank" rel="noopener"><circle cx="214.4" cy="188.0" r="4.8" class="dot fam-1"><title>getlago/lago: L3 — IEEE-754 Unix Float Timestamp 1ms Subtraction Drift (numeric precision · 3 days) · 64/64 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/getlago/lago" target="_blank" rel="noopener"><circle cx="241.2" cy="188.0" r="4.8" class="dot fam-1"><title>getlago/lago: L2 — BadgerDB Cache vs SQL date_trunc Boundary Mismatch (numeric precision · 7 months) · 64/64 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/getlago/lago" target="_blank" rel="noopener"><circle cx="295.6" cy="188.0" r="4.8" class="dot fam-0"><title>getlago/lago: L1 — Non-Atomic Kafka Emit Before Retryable Redis Check (retry/duplicate · 1.7 years) · 64/64 variants fixed locally</title></circle></a>
+<text x="744" y="226.0" class="count end">3</text>
+<a href="https://www.thekavachlabs.com/oss/blnkfinance/blnk" target="_blank" rel="noopener"><text x="202" y="226.0" class="row-name end">blnkfinance/blnk</text></a>
+<rect x="207.0" y="213.0" width="203.0" height="18" rx="9" class="life"/>
+<text x="415.0" y="226.0" class="count">since 2022</text>
+<a href="https://www.thekavachlabs.com/oss/blnkfinance/blnk" target="_blank" rel="noopener"><circle cx="235.2" cy="222.0" r="4.8" class="dot fam-3"><title>blnkfinance/blnk: B3 — Sync Atomic Bulk Split Rollback Drop (partial commit/state leak · 5 months) · 104/104 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/blnkfinance/blnk" target="_blank" rel="noopener"><circle cx="254.6" cy="222.0" r="4.8" class="dot fam-3"><title>blnkfinance/blnk: B1 — Repeated-Identifier Split Overwrite &amp; Misdirection (partial commit/state leak · 10 months) · 52/52 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/blnkfinance/blnk" target="_blank" rel="noopener"><circle cx="294.2" cy="222.0" r="4.8" class="dot fam-2"><title>blnkfinance/blnk: B2 — Mixed Fixed + Percentage Split Over-Allocation (validation bypass · 1.7 years) · 52/52 variants fixed locally</title></circle></a>
+<text x="744" y="260.0" class="count end">3</text>
+<a href="https://www.thekavachlabs.com/oss/hatchet-dev/hatchet" target="_blank" rel="noopener"><text x="202" y="260.0" class="row-name end">hatchet-dev/hatchet</text></a>
+<rect x="207.0" y="247.0" width="155.4" height="18" rx="9" class="life"/>
+<text x="367.4" y="260.0" class="count">since 2023</text>
+<a href="https://www.thekavachlabs.com/oss/hatchet-dev/hatchet" target="_blank" rel="noopener"><circle cx="226.3" cy="256.0" r="4.8" class="dot fam-2"><title>hatchet-dev/hatchet: HT3 — DAG Operator Bypasses Multi-Group AND Event Gates (validation bypass · 3 months) · 47/47 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/hatchet-dev/hatchet" target="_blank" rel="noopener"><circle cx="230.0" cy="251.0" r="4.8" class="dot fam-3"><title>hatchet-dev/hatchet: HT2 — BatchScheduler Partial Commit Leaks unackedSlots (partial commit/state leak · 4 months) · 53/53 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/hatchet-dev/hatchet" target="_blank" rel="noopener"><circle cx="315.2" cy="256.0" r="4.8" class="dot fam-2"><title>hatchet-dev/hatchet: HT1 — Sticky Mode Bypasses Required Worker PCI Labels (validation bypass · 2.1 years) · 62/62 variants fixed locally</title></circle></a>
+<text x="744" y="294.0" class="count end">3</text>
+<a href="https://www.thekavachlabs.com/oss/openmeterio/openmeter" target="_blank" rel="noopener"><text x="202" y="294.0" class="row-name end">openmeterio/openmeter</text></a>
+<rect x="207.0" y="281.0" width="180.2" height="18" rx="9" class="life"/>
+<text x="392.2" y="294.0" class="count">since 2023</text>
+<a href="https://www.thekavachlabs.com/oss/openmeterio/openmeter" target="_blank" rel="noopener"><circle cx="240.0" cy="290.0" r="4.8" class="dot fam-0"><title>openmeterio/openmeter: O1 — Recurring Grant Snapshot Resume Double-Credit (retry/duplicate · 6 months) · 37/37 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/openmeterio/openmeter" target="_blank" rel="noopener"><circle cx="296.9" cy="290.0" r="4.8" class="dot fam-3"><title>openmeterio/openmeter: O3 — Multi-Reset Scheduled Grant Pairing Failure (partial commit/state leak · 1.7 years) · 52/52 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/openmeterio/openmeter" target="_blank" rel="noopener"><circle cx="330.0" cy="290.0" r="4.8" class="dot fam-0"><title>openmeterio/openmeter: O2 — Entitlement Balance History 2x Overage Inflation (retry/duplicate · 2.4 years) · 43/43 variants fixed locally</title></circle></a>
+<text x="744" y="328.0" class="count end">3</text>
+<a href="https://www.thekavachlabs.com/oss/formancehq/ledger" target="_blank" rel="noopener"><text x="202" y="328.0" class="row-name end">formancehq/ledger</text></a>
+<rect x="207.0" y="315.0" width="60.1" height="18" rx="9" class="life"/>
+<text x="272.1" y="328.0" class="count">since 2025</text>
+<a href="https://www.thekavachlabs.com/oss/formancehq/ledger" target="_blank" rel="noopener"><circle cx="248.7" cy="324.0" r="4.8" class="dot fam-1"><title>formancehq/ledger: F3 — v2-to-v3 Mirror Pre-Epoch Timestamp uint64 Underflow (numeric precision · 9 months) · 79/79 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/formancehq/ledger" target="_blank" rel="noopener"><circle cx="249.0" cy="319.0" r="4.8" class="dot fam-2"><title>formancehq/ledger: F2 — CreateLedger Chart-of-Accounts Validation Bypass (validation bypass · 9 months) · 39/39 variants fixed locally</title></circle></a>
+<a href="https://www.thekavachlabs.com/oss/formancehq/ledger" target="_blank" rel="noopener"><circle cx="251.9" cy="329.0" r="4.8" class="dot fam-0"><title>formancehq/ledger: F1 — Skipped Duplicate Order Leaks Metadata Budget (retry/duplicate · 9 months) · 40/40 variants fixed locally</title></circle></a>
+<text x="380" y="402" class="footnote middle">Bug age = oldest line in code_ref (git blame at head_sha) to head_sha commit date.</text>
+<text x="380" y="418" class="footnote middle">Not yet reported upstream; maintainers have not confirmed them.</text>
+</g></g></g></g></g></svg>

@@ -476,15 +476,15 @@ dependencies = ["sqlalchemy>=2.0"]
 		// Depth 4: must be skipped.
 		"apps/workers/audit/nested/go.mod": &fstest.MapFile{Data: []byte(`module github.com/acme/too-deep`)},
 		// Ignored directories: must be skipped.
-		"examples/demo/go.mod":         &fstest.MapFile{Data: []byte(`module github.com/acme/demo`)},
-		"docs/portal/package.json":     &fstest.MapFile{Data: []byte(`{"name": "docs"}`)},
-		"vendor/dep/go.mod":            &fstest.MapFile{Data: []byte(`module github.com/acme/vendor`)},
-		"node_modules/x/package.json":  &fstest.MapFile{Data: []byte(`{"name": "x"}`)},
-		"testdata/fixture/go.mod":      &fstest.MapFile{Data: []byte(`module github.com/acme/fixture`)},
-		"bench/runner/Cargo.toml":      &fstest.MapFile{Data: []byte("[package]\nname = \"bench\"\n")},
-		"dist/bundle/package.json":     &fstest.MapFile{Data: []byte(`{"name": "dist"}`)},
-		"build/out/package.json":       &fstest.MapFile{Data: []byte(`{"name": "build"}`)},
-		"target/debug/Cargo.toml":      &fstest.MapFile{Data: []byte("[package]\nname = \"target\"\n")},
+		"examples/demo/go.mod":        &fstest.MapFile{Data: []byte(`module github.com/acme/demo`)},
+		"docs/portal/package.json":    &fstest.MapFile{Data: []byte(`{"name": "docs"}`)},
+		"vendor/dep/go.mod":           &fstest.MapFile{Data: []byte(`module github.com/acme/vendor`)},
+		"node_modules/x/package.json": &fstest.MapFile{Data: []byte(`{"name": "x"}`)},
+		"testdata/fixture/go.mod":     &fstest.MapFile{Data: []byte(`module github.com/acme/fixture`)},
+		"bench/runner/Cargo.toml":     &fstest.MapFile{Data: []byte("[package]\nname = \"bench\"\n")},
+		"dist/bundle/package.json":    &fstest.MapFile{Data: []byte(`{"name": "dist"}`)},
+		"build/out/package.json":      &fstest.MapFile{Data: []byte(`{"name": "build"}`)},
+		"target/debug/Cargo.toml":     &fstest.MapFile{Data: []byte("[package]\nname = \"target\"\n")},
 	}
 
 	services, err := DiscoverServicesFS(fsys)
@@ -726,7 +726,7 @@ import _ "database/sql"
 
 	t.Run("lago_events_processor_still_wins", func(t *testing.T) {
 		fsys := fstest.MapFS{
-			"package.json": &fstest.MapFile{Data: []byte(`{"name": "lago-root", "private": true}`)},
+			"package.json":       &fstest.MapFile{Data: []byte(`{"name": "lago-root", "private": true}`)},
 			"front/package.json": &fstest.MapFile{Data: []byte(`{"name": "lago-front", "dependencies": {"next": "^15.0.0"}}`)},
 			"events-processor/go.mod": &fstest.MapFile{Data: []byte(`module github.com/getlago/lago/events-processor
 

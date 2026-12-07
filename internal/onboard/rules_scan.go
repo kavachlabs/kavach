@@ -24,6 +24,7 @@ const (
 	RuleIDCommitWithoutCursorRewind   = core.RuleIDCommitWithoutCursorRewind
 	RuleIDAsyncEmitBeforeFallibleCall = core.RuleIDAsyncEmitBeforeFallibleCall
 	RuleIDWallClockExpiryCondition    = core.RuleIDWallClockExpiryCondition
+	RuleIDBatchFramingEquivalence     = core.RuleIDBatchFramingEquivalence
 )
 
 // Finding confidence levels.
