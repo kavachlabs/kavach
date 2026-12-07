@@ -14,7 +14,7 @@ description: >
   `kavach-setup` when they exist.
 compatibility: Requires the `kavach` CLI on PATH.
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
 ---
 
 # Discover, Declare, and Mutation-Test Invariants (`kavach-invariants`)
@@ -22,7 +22,7 @@ metadata:
 The hardest part of deterministic verification is staring at a service and asking: *"What invariants must hold?"* And even after writing one, seeing it pass on a happy-path trace only proves nothing crashed—not that the invariant catches real bugs.
 
 Kavach solves both problems:
-1. **Declarative `.kavach/invariants.yaml` (Zero-Boilerplate Default):** Declare downstream `sinks:` delivery semantics and enforce production guarantees (`causal_order`, `offset_safety`, `at_least_once_emit`, `at_most_once_emit`, `anti_lobotomy`, `non_negative`, `conservation`) purely in YAML—zero handler code changes, evaluated automatically by `kavach replay`, `kavach diff`, `kavach explore`, `kavach-go`, and `@kavachlabs/core`.
+1. **Declarative `.kavach/invariants.yaml` (Zero-Boilerplate Default):** Declare downstream `sinks:` delivery semantics and enforce production guarantees (`causal_order`, `offset_safety`, `at_least_once_emit`, `at_most_once_emit`, `anti_lobotomy`, `non_negative`, `conservation`, plus metamorphic `batch_framing_equivalence` and `fault_absorption_equivalence`) purely in YAML—zero handler code changes, evaluated automatically by `kavach replay`, `kavach diff`, `kavach explore`, `kavach rules check`, `kavach-go`, and `@kavachlabs/core`.
 2. **Code Invariants (When Needed):** Register custom Go (`kv.Invariant`), TypeScript (`kv.invariant`), or Mode-2 handler invariants for internal state-structure checks not visible in emitted payloads.
 3. **Millisecond Mutation Sweep:** Falsify every invariant with `kavach rules check --mutate` and against 1-line mutants using `kavach diff`, recording the verified kill table in `.kavach/plan/invariants.md`.
 
@@ -80,6 +80,8 @@ When a sink is declared `idempotent: true`, `kavach explore` downgrades identica
 | `anti_lobotomy` | `sinks` (list) or `sink`, optional `min_ratio_vs_baseline` (float, default `1.0`) | Blocks "fix by swallowing errors / returning early / dropping work." Fails if a step or session emits fewer outputs to any listed sink than `baseline * min_ratio_vs_baseline`. |
 | `non_negative` | `sink`, `field` (JSONPath; `key` accepted as alias) | Every numeric value extracted from `field` (supports nested paths and wildcards like `$.accounts[*].balance`) on matching outputs must be `>= 0`. |
 | `conservation` | `sink`, `field` (JSONPath; `key` accepted as alias) | Sum of all numeric values extracted from `field` across matching outputs in a step must equal `0` (tolerance `1e-9`)—catches unbalanced double-entry transfers or money creation/destruction. |
+| `batch_framing_equivalence` | `name`, `source` (`kafka:<topic>`); optional `sinks`, `ignore_fields`, `commit_sink` | Splits multi-record `kafka-batch:<topic>` inputs into single-record steps (or merges consecutive `kafka:<topic>` singles into batches) and checks per-sink canonical payload multisets (minus `ignore_fields`) and final `commit_sink` partition offsets match baseline. |
+| `fault_absorption_equivalence` | `name`; optional `sinks`, `ignore_fields`, `gateways`, `commit_sink` | Injects one transient fault in an in-process retry schedule per matching gateway read; when faulted runs finish with no step failure, verifies per-sink payloads and `commit_sink` offsets match baseline (`fault_not_absorbed` and unmatched/nondeterministic runs are recorded as inconclusive, never violations). |
 
 *Sink matching rule:* Exact match (e.g. `kafka:events_charged_in_advance`, `pg:exec`, `redis:zadd`, `http:response`), bare suffix without prefix (e.g. `events_charged_in_advance` matches `kafka:events_charged_in_advance`), or `*` for all sinks.
 
@@ -147,6 +149,20 @@ invariants:
     kind: conservation
     sink: ledger.entries
     field: $.delta_cents
+
+  - name: events_batch_equivalence
+    kind: batch_framing_equivalence
+    source: kafka:events
+    sinks: [kafka:events_enriched]
+    ignore_fields: [$.processed_at]
+    commit_sink: kafka:commit
+
+  - name: gateway_fault_absorption
+    kind: fault_absorption_equivalence
+    sinks: [kafka:charged]
+    ignore_fields: [$.attempt_ts]
+    gateways: [redis:get, http:POST /v1/charges] # optional; defaults to all non-seed/non-commit gateways
+    commit_sink: kafka:commit # optional
 ```
 
 ---
@@ -199,7 +215,7 @@ Add code invariants only when a rule inspects in-memory structures (secondary in
    kavach rules check <capsule.kavach> --bin "/tmp/baseline" --mutate --strict-vacuous
    kavach replay <capsule.kavach> --bin "/tmp/baseline"
    ```
-   Expect `passed: true` (`0` vacuous, `0` blind) and `ok` (or `fixed` on a fixed incident fixture).
+   Expect `passed: true` (`0` vacuous, `0` blind) and `ok` (or `fixed` on a fixed incident fixture). Metamorphic rules (`batch_framing_equivalence`, `fault_absorption_equivalence`) report `holds` / `violated` / `vacuous` (`mutation_status: skipped` under `--mutate`), and surface non-absorbing or nondeterministic runs under `inconclusive` without failing.
 
 ### Step 3: Falsify Each Invariant (Millisecond Mutation Sweep)
 
