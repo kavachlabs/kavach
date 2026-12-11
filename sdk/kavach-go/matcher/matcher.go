@@ -2,8 +2,6 @@ package matcher
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,7 +75,7 @@ func (g GatewayCall) Canonicalize() GatewayCall {
 	}
 	if out.Gateway == "" {
 		switch {
-		case out.Driver != "" && (out.Driver == "pg" || out.Driver == "sql" || out.Driver == "postgres"):
+		case out.Driver == "pg" || out.Driver == "sql" || out.Driver == "postgres":
 			out.Gateway = out.Driver + ":" + SQLKind(out.NormalizedOp)
 		case out.Driver == "redis" && out.NormalizedOp != "":
 			out.Gateway = "redis:" + strings.ToLower(out.NormalizedOp)
@@ -88,9 +86,7 @@ func (g GatewayCall) Canonicalize() GatewayCall {
 		}
 	}
 	if len(out.KeyArgs) > 0 {
-		cp := make([]string, len(out.KeyArgs))
-		copy(cp, out.KeyArgs)
-		out.KeyArgs = cp
+		out.KeyArgs = slices.Clone(out.KeyArgs)
 	}
 	if out.OpFingerprint == "" {
 		out.OpFingerprint = ComputeFingerprint(out.Driver, out.NormalizedOp, out.KeyArgs)
@@ -175,11 +171,10 @@ func NewStepTable(stepSeq uint64, recordedGateways []GatewayCall, recordedOutput
 		c := g.Canonicalize()
 		meta := classifyCallSpanMeta(c)
 		meta.call = c
+		meta.spanID = spanID
 		if meta.isMutating {
-			meta.spanID = spanID
 			spanID++
 		} else {
-			meta.spanID = spanID
 			k := spanKeyTuple{
 				spanID:           meta.spanID,
 				canonicalGateway: meta.canonicalGateway,
@@ -191,14 +186,10 @@ func NewStepTable(stepSeq uint64, recordedGateways []GatewayCall, recordedOutput
 		}
 		gws[i] = meta
 	}
-	outs := make([]OutputRecord, len(recordedOutputs))
-	for i, o := range recordedOutputs {
-		outs[i] = OutputRecord{Sink: o.Sink, Key: o.Key, Data: cloneBytes(o.Data), Scope: o.Scope}
-	}
 	return &StepTable{
 		stepSeq:         stepSeq,
 		gateways:        gws,
-		recordedOutputs: outs,
+		recordedOutputs: cloneOutputRecords(recordedOutputs),
 	}
 }
 
@@ -208,6 +199,19 @@ func (t *StepTable) InjectFault(rule FaultRule) {
 	defer t.mu.Unlock()
 	r := rule
 	t.faults = append(t.faults, &r)
+}
+
+func (t *StepTable) recordReorderedLocked(call GatewayCall, recordedIdx, callIdx int, detail string) {
+	t.reorderedCount++
+	t.telemetry = append(t.telemetry, TelemetryNote{
+		Kind:        "reordered_gateway",
+		Driver:      call.Driver,
+		Gateway:     call.Gateway,
+		Normalized:  call.NormalizedOp,
+		RecordedIdx: recordedIdx,
+		CallIdx:     callIdx,
+		Detail:      detail,
+	})
 }
 
 // MatchGateway resolves an outbound gateway call against this step's recorded
@@ -261,10 +265,10 @@ func (t *StepTable) MatchGateway(req GatewayCall) ([]byte, error, MatchTier) {
 		if t.seqCursor < len(t.gateways) && !t.gateways[t.seqCursor].isMutating &&
 			canMatchReadSlot(t.gateways, t.seqCursor) &&
 			strictMatch(t.gateways[t.seqCursor].call, call) {
-			t.gateways[t.seqCursor].consumed = true
-			rec := t.gateways[t.seqCursor].call
+			rec := &t.gateways[t.seqCursor]
+			rec.consumed = true
 			t.seqCursor++
-			return gatewayResult(rec), gatewayErr(rec), TierStrictSeq
+			return gatewayResult(rec.call), gatewayErr(rec.call), TierStrictSeq
 		}
 
 		// Read-Span Partial-Order Tier: match within active read span by
@@ -273,41 +277,20 @@ func (t *StepTable) MatchGateway(req GatewayCall) ([]byte, error, MatchTier) {
 			t.gateways[idx].consumed = true
 			t.readSpanMatchCount++
 			if idx != t.seqCursor {
-				t.reorderedCount++
-				t.telemetry = append(t.telemetry, TelemetryNote{
-					Kind:        "reordered_gateway",
-					Driver:      call.Driver,
-					Gateway:     call.Gateway,
-					Normalized:  call.NormalizedOp,
-					RecordedIdx: idx,
-					CallIdx:     callIdx,
-					Detail:      fmt.Sprintf("matched recorded gateway #%d within read span", idx),
-				})
+				t.recordReorderedLocked(call, idx, callIdx, fmt.Sprintf("matched recorded gateway #%d within read span", idx))
 			}
 			return gatewayResult(t.gateways[idx].call), gatewayErr(t.gateways[idx].call), TierReadSpan
 		}
 
 		// Tier 2: Barrier-guarded KeyedTemplate fallback for read-only calls.
 		for i := range t.gateways {
-			if t.gateways[i].consumed || t.gateways[i].isMutating {
-				continue
-			}
-			if !canMatchReadSlot(t.gateways, i) {
+			if t.gateways[i].consumed || t.gateways[i].isMutating || !canMatchReadSlot(t.gateways, i) {
 				continue
 			}
 			if keyedTemplateMatch(t.gateways[i].call, call) {
 				t.gateways[i].consumed = true
 				if i != t.seqCursor {
-					t.reorderedCount++
-					t.telemetry = append(t.telemetry, TelemetryNote{
-						Kind:        "reordered_gateway",
-						Driver:      call.Driver,
-						Gateway:     call.Gateway,
-						Normalized:  call.NormalizedOp,
-						RecordedIdx: i,
-						CallIdx:     callIdx,
-						Detail:      fmt.Sprintf("matched recorded gateway #%d out of order via KeyedTemplate", i),
-					})
+					t.recordReorderedLocked(call, i, callIdx, fmt.Sprintf("matched recorded gateway #%d out of order via KeyedTemplate", i))
 				}
 				return gatewayResult(t.gateways[i].call), gatewayErr(t.gateways[i].call), TierKeyedTemplate
 			}
@@ -329,16 +312,7 @@ func (t *StepTable) MatchGateway(req GatewayCall) ([]byte, error, MatchTier) {
 			}
 			if keyedTemplateMatch(t.gateways[i].call, call) {
 				t.gateways[i].consumed = true
-				t.reorderedCount++
-				t.telemetry = append(t.telemetry, TelemetryNote{
-					Kind:        "reordered_gateway",
-					Driver:      call.Driver,
-					Gateway:     call.Gateway,
-					Normalized:  call.NormalizedOp,
-					RecordedIdx: i,
-					CallIdx:     callIdx,
-					Detail:      fmt.Sprintf("matched recorded gateway #%d out of order via KeyedTemplate", i),
-				})
+				t.recordReorderedLocked(call, i, callIdx, fmt.Sprintf("matched recorded gateway #%d out of order via KeyedTemplate", i))
 				return gatewayResult(t.gateways[i].call), gatewayErr(t.gateways[i].call), TierKeyedTemplate
 			}
 		}
@@ -347,10 +321,9 @@ func (t *StepTable) MatchGateway(req GatewayCall) ([]byte, error, MatchTier) {
 	// Tier 3: Hard fail with clear UnmatchedGateway diagnostics.
 	avail := make([]string, 0, len(t.gateways))
 	for i, g := range t.gateways {
-		if g.consumed {
-			continue
+		if !g.consumed {
+			avail = append(avail, fmt.Sprintf("#%d(%s %q keys=%v)", i, g.call.Gateway, g.call.NormalizedOp, g.call.KeyArgs))
 		}
-		avail = append(avail, fmt.Sprintf("#%d(%s %q keys=%v)", i, g.call.Gateway, g.call.NormalizedOp, g.call.KeyArgs))
 	}
 	return nil, &UnmatchedGatewayError{
 		Driver:       call.Driver,
@@ -371,10 +344,7 @@ func strictMatch(rec, call GatewayCall) bool {
 	if rec.OpFingerprint != "" && call.OpFingerprint != "" && rec.OpFingerprint == call.OpFingerprint {
 		return true
 	}
-	if rec.Gateway == call.Gateway && len(rec.Request) > 0 && bytes.Equal(rec.Request, call.Request) {
-		return true
-	}
-	return false
+	return rec.Gateway == call.Gateway && len(rec.Request) > 0 && bytes.Equal(rec.Request, call.Request)
 }
 
 func keyedTemplateMatch(rec, call GatewayCall) bool {
@@ -382,15 +352,9 @@ func keyedTemplateMatch(rec, call GatewayCall) bool {
 		return false
 	}
 	if rec.NormalizedOp != "" && call.NormalizedOp != "" {
-		if rec.NormalizedOp != call.NormalizedOp {
-			return false
-		}
-		return slices.Equal(rec.KeyArgs, call.KeyArgs)
+		return rec.NormalizedOp == call.NormalizedOp && slices.Equal(rec.KeyArgs, call.KeyArgs)
 	}
-	if rec.Gateway != "" && rec.Gateway == call.Gateway {
-		return slices.Equal(rec.KeyArgs, call.KeyArgs)
-	}
-	return false
+	return rec.Gateway != "" && rec.Gateway == call.Gateway && slices.Equal(rec.KeyArgs, call.KeyArgs)
 }
 
 func driverCompatible(rec, call GatewayCall) bool {
@@ -411,8 +375,7 @@ func gatewayErr(rec GatewayCall) error {
 	if rec.Error == "" {
 		return nil
 	}
-	code := DetectFaultCode(rec.Error)
-	if code != "" {
+	if code := DetectFaultCode(rec.Error); code != "" {
 		return &FaultError{Code: code, Message: rec.Error, Driver: rec.Driver, Gateway: rec.Gateway}
 	}
 	return errors.New(rec.Error)
@@ -435,22 +398,14 @@ func (t *StepTable) RecordOutput(out OutputRecord) {
 func (t *StepTable) EmittedOutputs() []OutputRecord {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make([]OutputRecord, len(t.emittedOutputs))
-	for i, o := range t.emittedOutputs {
-		out[i] = OutputRecord{Sink: o.Sink, Key: o.Key, Data: cloneBytes(o.Data), Scope: o.Scope}
-	}
-	return out
+	return cloneOutputRecords(t.emittedOutputs)
 }
 
 // RecordedOutputs returns the recorded baseline outputs for this step.
 func (t *StepTable) RecordedOutputs() []OutputRecord {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make([]OutputRecord, len(t.recordedOutputs))
-	for i, o := range t.recordedOutputs {
-		out[i] = OutputRecord{Sink: o.Sink, Key: o.Key, Data: cloneBytes(o.Data), Scope: o.Scope}
-	}
-	return out
+	return cloneOutputRecords(t.recordedOutputs)
 }
 
 // ReorderedCount returns how many gateway calls matched out of strict sequence order.
@@ -471,9 +426,7 @@ func (t *StepTable) ReadSpanMatchCount() int {
 func (t *StepTable) Telemetry() []TelemetryNote {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make([]TelemetryNote, len(t.telemetry))
-	copy(out, t.telemetry)
-	return out
+	return slices.Clone(t.telemetry)
 }
 
 // UnconsumedGateways returns any recorded gateway calls not consumed during replay.
@@ -536,431 +489,17 @@ func (t *StepTable) CompareOutputsMultiset() error {
 	return nil
 }
 
+func cloneOutputRecords(src []OutputRecord) []OutputRecord {
+	out := make([]OutputRecord, len(src))
+	for i, o := range src {
+		out[i] = OutputRecord{Sink: o.Sink, Key: o.Key, Data: cloneBytes(o.Data), Scope: o.Scope}
+	}
+	return out
+}
+
 func cloneBytes(b []byte) []byte {
 	if len(b) == 0 {
 		return nil
 	}
-	cp := make([]byte, len(b))
-	copy(cp, b)
-	return cp
-}
-
-var readSpanRedisReadOnly = map[string]bool{
-	"GET": true, "MGET": true, "HGET": true, "HGETALL": true, "HMGET": true,
-	"HEXISTS": true, "HLEN": true, "HKEYS": true, "HVALS": true,
-	"SMEMBERS": true, "SISMEMBER": true, "SMISMEMBER": true, "SCARD": true,
-	"ZRANGE": true, "ZRANGEBYSCORE": true, "ZREVRANGE": true, "ZREVRANK": true,
-	"ZSCORE": true, "ZCARD": true, "ZRANK": true, "ZCOUNT": true,
-	"LRANGE": true, "LLEN": true, "LINDEX": true,
-	"EXISTS": true, "TTL": true, "PTTL": true, "PING": true,
-	"KEYS": true, "SCAN": true, "HSCAN": true, "SSCAN": true, "ZSCAN": true,
-	"TYPE": true, "DBSIZE": true, "INFO": true, "ECHO": true,
-	"STRLEN": true, "GETRANGE": true, "GETBIT": true, "BITCOUNT": true,
-	"PFCOUNT": true, "XRANGE": true, "XLEN": true, "SUBSTR": true, "RANDOMKEY": true,
-}
-
-func driverFamilyOf(driver, gateway string) string {
-	drv := strings.ToLower(strings.TrimSpace(driver))
-	if drv == "" && gateway != "" {
-		if idx := strings.IndexByte(gateway, ':'); idx >= 0 {
-			drv = strings.ToLower(strings.TrimSpace(gateway[:idx]))
-		} else {
-			drv = strings.ToLower(strings.TrimSpace(gateway))
-		}
-	}
-	switch drv {
-	case "pg", "pgx", "postgres", "postgresql", "sql", "mysql", "sqlite":
-		return "sql"
-	case "http", "https":
-		return "http"
-	case "kafka", "nats", "sqs", "sns", "rabbitmq", "amqp", "pubsub":
-		return "queue"
-	default:
-		return drv
-	}
-}
-
-func canonicalGatewayForSpan(driver, gateway, normOp string) string {
-	fam := driverFamilyOf(driver, gateway)
-	s := strings.TrimSpace(gateway)
-	if fam == "sql" || fam == "redis" {
-		return strings.ToLower(s)
-	}
-	if fam == "http" {
-		drv := strings.ToLower(strings.TrimSpace(driver))
-		if drv == "" {
-			drv = "http"
-		}
-		if idx := strings.IndexByte(s, ':'); idx >= 0 {
-			drv = strings.ToLower(strings.TrimSpace(s[:idx]))
-			rest := strings.TrimSpace(s[idx+1:])
-			fields := strings.Fields(rest)
-			if len(fields) >= 2 {
-				return drv + ":" + strings.ToUpper(fields[0]) + " " + strings.Join(fields[1:], " ")
-			}
-			if len(fields) == 1 {
-				return drv + ":" + strings.ToUpper(fields[0])
-			}
-			return drv
-		}
-		if normOp != "" {
-			return drv + ":" + normOp
-		}
-		return drv
-	}
-	return strings.ToLower(s)
-}
-
-func classifyCallSpanMeta(call GatewayCall) recordedGateway {
-	c := call
-	if c.Op == "" && c.NormalizedOp == "" && len(c.KeyArgs) == 0 && len(c.Request) > 0 && c.Request[0] == '{' {
-		c = ParseGatewayRequest(c.Gateway, c.Request)
-	}
-	fam := driverFamilyOf(c.Driver, c.Gateway)
-	normOp := c.NormalizedOp
-	if fam == "redis" && normOp != "" {
-		fields := strings.Fields(normOp)
-		if len(fields) > 0 {
-			normOp = strings.ToUpper(fields[0])
-		}
-	}
-	canonGW := canonicalGatewayForSpan(c.Driver, c.Gateway, normOp)
-	keyArgs := extractMatcherKeyArgs(c, fam)
-	keyHash := computeKeyHash(keyArgs)
-	mut := isCallMutating(c, fam, normOp)
-	return recordedGateway{
-		canonicalGateway: canonGW,
-		normalizedOp:     normOp,
-		keyHash:          keyHash,
-		isMutating:       mut,
-		driverFamily:     fam,
-	}
-}
-
-func extractMatcherKeyArgs(c GatewayCall, fam string) []string {
-	if len(c.KeyArgs) > 0 {
-		return c.KeyArgs
-	}
-	if fam == "http" && c.Op != "" {
-		fields := strings.Fields(c.Op)
-		if len(fields) >= 2 {
-			return []string{fields[1]}
-		}
-	}
-	if fam == "sql" && c.Op != "" {
-		if lits := extractInlineSQLArgs(c.Op); len(lits) > 0 {
-			return lits
-		}
-	}
-	if fam == "redis" && c.Op != "" {
-		fields := strings.Fields(c.Op)
-		if len(fields) > 1 {
-			return fields[1:]
-		}
-	}
-	return nil
-}
-
-func computeKeyHash(args []string) string {
-	h := sha256.New()
-	var lenBuf [4]byte
-	for _, a := range args {
-		n := len(a)
-		lenBuf[0] = byte(n >> 24)
-		lenBuf[1] = byte(n >> 16)
-		lenBuf[2] = byte(n >> 8)
-		lenBuf[3] = byte(n)
-		h.Write(lenBuf[:])
-		h.Write([]byte(a))
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-func isCallMutating(c GatewayCall, fam, normOp string) bool {
-	rest := ""
-	if idx := strings.IndexByte(c.Gateway, ':'); idx >= 0 {
-		rest = strings.TrimSpace(c.Gateway[idx+1:])
-	}
-	firstTok := func(s string) string {
-		fields := strings.Fields(s)
-		if len(fields) == 0 {
-			return ""
-		}
-		tok := fields[0]
-		if sl := strings.IndexByte(tok, '/'); sl > 0 {
-			tok = tok[:sl]
-		}
-		return tok
-	}
-	switch fam {
-	case "sql":
-		suffix := strings.ToLower(firstTok(rest))
-		switch suffix {
-		case "insert", "update", "delete", "upsert", "exec", "copy", "ddl", "tx_commit", "commit", "create", "alter", "drop", "truncate", "merge", "replace", "lock":
-			return true
-		}
-		sqlText := c.Op
-		if sqlText == "" {
-			sqlText = normOp
-		}
-		if sqlText != "" {
-			return isSQLTextMutating(sqlText)
-		}
-		switch suffix {
-		case "select", "query", "ping", "explain", "describe", "show", "begin", "tx_begin", "rollback", "tx_rollback":
-			return false
-		default:
-			return suffix != ""
-		}
-	case "redis":
-		cmd := strings.ToUpper(firstTok(normOp))
-		if cmd == "" {
-			cmd = strings.ToUpper(firstTok(c.Op))
-		}
-		if cmd == "" {
-			cmd = strings.ToUpper(firstTok(rest))
-		}
-		if cmd == "" {
-			return true
-		}
-		return !readSpanRedisReadOnly[cmd]
-	case "http":
-		method := strings.ToUpper(firstTok(normOp))
-		if method == "" {
-			method = strings.ToUpper(firstTok(c.Op))
-		}
-		if method == "" {
-			method = strings.ToUpper(firstTok(rest))
-		}
-		switch method {
-		case "GET", "HEAD", "OPTIONS", "TRACE":
-			return false
-		case "POST", "PUT", "PATCH", "DELETE":
-			return true
-		default:
-			return false
-		}
-	case "queue":
-		op := strings.ToLower(firstTok(rest))
-		if op == "" {
-			op = strings.ToLower(firstTok(normOp))
-		}
-		switch op {
-		case "fetch", "poll", "consume", "read", "get", "list", "describe", "metadata":
-			return false
-		default:
-			return true
-		}
-	default:
-		op := strings.ToLower(firstTok(rest))
-		if op == "" {
-			op = strings.ToLower(firstTok(normOp))
-		}
-		switch op {
-		case "write", "put", "post", "delete", "del", "insert", "update", "upsert", "exec", "commit", "lock", "set", "incr", "decr", "eval", "emit", "produce", "publish", "send":
-			return true
-		default:
-			return false
-		}
-	}
-}
-
-func isSQLTextMutating(sql string) bool {
-	upper := stripSQLCommentsAndLiteralsUpper(sql)
-	if upper == "" {
-		return false
-	}
-	tokens := strings.FieldsFunc(upper, func(r rune) bool {
-		return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
-	})
-	if len(tokens) == 0 {
-		return false
-	}
-	for i := 0; i < len(tokens); i++ {
-		if tokens[i] == "FOR" {
-			if i+1 < len(tokens) && (tokens[i+1] == "UPDATE" || tokens[i+1] == "SHARE") {
-				return true
-			}
-			if i+2 < len(tokens) && tokens[i+1] == "KEY" && tokens[i+2] == "SHARE" {
-				return true
-			}
-			if i+3 < len(tokens) && tokens[i+1] == "NO" && tokens[i+2] == "KEY" && tokens[i+3] == "UPDATE" {
-				return true
-			}
-		}
-		if tokens[i] == "LOCK" && (i == 0 || (i+1 < len(tokens) && (tokens[i+1] == "TABLE" || tokens[i+1] == "IN"))) {
-			return true
-		}
-	}
-	switch tokens[0] {
-	case "SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "VALUES", "PING", "BEGIN", "TX_BEGIN", "ROLLBACK", "TX_ROLLBACK":
-		return false
-	case "WITH":
-		for _, tok := range tokens[1:] {
-			switch tok {
-			case "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT":
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-}
-
-func stripSQLCommentsAndLiteralsUpper(sql string) string {
-	var b strings.Builder
-	b.Grow(len(sql))
-	n := len(sql)
-	for i := 0; i < n; {
-		c := sql[i]
-		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if c == '\'' {
-			i++
-			for i < n {
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if c >= 'a' && c <= 'z' {
-			b.WriteByte(c - 'a' + 'A')
-		} else {
-			b.WriteByte(c)
-		}
-		i++
-	}
-	return b.String()
-}
-
-func extractInlineSQLArgs(sql string) []string {
-	var args []string
-	n := len(sql)
-	for i := 0; i < n; {
-		c := sql[i]
-		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			continue
-		}
-		if c == '\'' {
-			start := i
-			i++
-			for i < n {
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			args = append(args, sql[start:i])
-			continue
-		}
-		if c >= '0' && c <= '9' && (i == 0 || !isIdentChar(sql[i-1])) {
-			j := i
-			for j < n && sql[j] >= '0' && sql[j] <= '9' {
-				j++
-			}
-			if j < n && sql[j] == '.' && j+1 < n && sql[j+1] >= '0' && sql[j+1] <= '9' {
-				j++
-				for j < n && sql[j] >= '0' && sql[j] <= '9' {
-					j++
-				}
-			}
-			if j == n || !isIdentChar(sql[j]) {
-				args = append(args, sql[i:j])
-				i = j
-				continue
-			}
-		}
-		i++
-	}
-	return args
-}
-
-func canMatchReadSlot(slots []recordedGateway, idx int) bool {
-	if idx < 0 || idx >= len(slots) || slots[idx].isMutating {
-		return false
-	}
-	target := slots[idx]
-	// Never match a post-barrier read before an earlier mutating barrier runs.
-	for b := 0; b < idx; b++ {
-		if slots[b].isMutating && !slots[b].consumed {
-			return false
-		}
-	}
-	// Never match a pre-barrier read after a same-driver mutating barrier has run.
-	for b := idx + 1; b < len(slots); b++ {
-		if slots[b].isMutating && slots[b].consumed && slots[b].driverFamily == target.driverFamily {
-			return false
-		}
-	}
-	return true
-}
-
-func matchReadSpanSlot(slots []recordedGateway, call recordedGateway) int {
-	consumedInSpan := make(map[int]int)
-	for _, s := range slots {
-		if s.consumed && !s.isMutating &&
-			s.canonicalGateway == call.canonicalGateway &&
-			s.normalizedOp == call.normalizedOp &&
-			s.keyHash == call.keyHash {
-			consumedInSpan[s.spanID]++
-		}
-	}
-	for i, s := range slots {
-		if s.consumed || s.isMutating {
-			continue
-		}
-		if !canMatchReadSlot(slots, i) {
-			continue
-		}
-		if s.canonicalGateway == call.canonicalGateway &&
-			s.normalizedOp == call.normalizedOp &&
-			s.keyHash == call.keyHash &&
-			s.perKeyOrdinal == consumedInSpan[s.spanID] {
-			return i
-		}
-	}
-	return -1
+	return slices.Clone(b)
 }

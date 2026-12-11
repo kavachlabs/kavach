@@ -300,7 +300,7 @@ func PromoteJournal(j *journal.Journal, opts PromoteOptions) (*PromoteResult, er
 		if !keep {
 			continue
 		}
-		nr := cloneRecord(r)
+		nr := r.Clone()
 		nr.Seq = uint64(len(retained))
 		seqMap[r.Seq] = nr.Seq
 		retained = append(retained, nr)
@@ -443,25 +443,6 @@ func PromoteFile(path string, opts PromoteOptions) ([]*PromoteResult, error) {
 	}
 	pr.Source = path
 	return []*PromoteResult{pr}, nil
-}
-
-func cloneRecord(r journal.Record) journal.Record {
-	nr := r
-	nr.Data = clone(r.Data)
-	nr.Request = clone(r.Request)
-	nr.Response = clone(r.Response)
-	nr.Value = clone(r.Value)
-	if len(r.Facts) > 0 {
-		nr.Facts = make([]journal.Fact, len(r.Facts))
-		for i, f := range r.Facts {
-			nr.Facts[i] = journal.Fact{
-				Key:   f.Key,
-				Form:  f.Form,
-				Value: clone(f.Value),
-			}
-		}
-	}
-	return nr
 }
 
 func cloneMeta(m journal.Meta) journal.Meta {

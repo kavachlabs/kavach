@@ -2,13 +2,10 @@ package replay
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/kavachlabs/kavach/journal"
 	kavach "github.com/kavachlabs/kavach/sdk/go"
@@ -53,24 +50,15 @@ func (e *replayEnv) matchGateway(gateway string, request []byte) (journal.Record
 
 		reqTpl := gatewayKeyedTemplate(gateway, request)
 		if !slots[nextIdx].isMutating && canMatchReadSlot(e.gwUsed, slots, nextIdx) &&
-			sameGatewayName(e.gateways[nextIdx].Gateway, gateway) &&
-			gatewayKeyedTemplate(e.gateways[nextIdx].Gateway, e.gateways[nextIdx].Request) == reqTpl {
+			gatewayTemplateMatches(e.gateways[nextIdx], gateway, reqTpl) {
 			e.gwUsed[nextIdx] = true
 			return e.gateways[nextIdx], true, nextIdx
 		}
-		for i, r := range e.gateways {
-			if e.gwUsed[i] || i == nextIdx || slots[i].isMutating {
-				continue
-			}
-			if !canMatchReadSlot(e.gwUsed, slots, i) {
-				continue
-			}
-			if sameGatewayName(r.Gateway, gateway) &&
-				gatewayKeyedTemplate(r.Gateway, r.Request) == reqTpl {
-				e.gwUsed[i] = true
-				e.reorderedGateways++
-				return r, true, nextIdx
-			}
+		if rec, ok := e.takeReorderedGateway(nextIdx, func(i int, r journal.Record) bool {
+			return !slots[i].isMutating && canMatchReadSlot(e.gwUsed, slots, i) &&
+				gatewayTemplateMatches(r, gateway, reqTpl)
+		}); ok {
+			return rec, true, nextIdx
 		}
 		return journal.Record{}, false, nextIdx
 	}
@@ -80,757 +68,41 @@ func (e *replayEnv) matchGateway(gateway string, request []byte) (journal.Record
 		e.gwUsed[nextIdx] = true
 		return e.gateways[nextIdx], true, nextIdx
 	}
-
-	for i, r := range e.gateways {
-		if e.gwUsed[i] || i == nextIdx || !slots[i].isMutating {
-			continue
-		}
-		if gatewayStrictMatch(r, gateway, request) {
-			e.gwUsed[i] = true
-			e.reorderedGateways++
-			return r, true, nextIdx
-		}
+	if rec, ok := e.takeReorderedGateway(nextIdx, func(i int, r journal.Record) bool {
+		return slots[i].isMutating && gatewayStrictMatch(r, gateway, request)
+	}); ok {
+		return rec, true, nextIdx
 	}
 
 	reqTpl := gatewayKeyedTemplate(gateway, request)
-	if slots[nextIdx].isMutating && sameGatewayName(e.gateways[nextIdx].Gateway, gateway) &&
-		gatewayKeyedTemplate(e.gateways[nextIdx].Gateway, e.gateways[nextIdx].Request) == reqTpl {
+	if slots[nextIdx].isMutating && gatewayTemplateMatches(e.gateways[nextIdx], gateway, reqTpl) {
 		e.gwUsed[nextIdx] = true
 		return e.gateways[nextIdx], true, nextIdx
 	}
-	for i, r := range e.gateways {
-		if e.gwUsed[i] || i == nextIdx || !slots[i].isMutating {
-			continue
-		}
-		if sameGatewayName(r.Gateway, gateway) &&
-			gatewayKeyedTemplate(r.Gateway, r.Request) == reqTpl {
-			e.gwUsed[i] = true
-			e.reorderedGateways++
-			return r, true, nextIdx
-		}
+	if rec, ok := e.takeReorderedGateway(nextIdx, func(i int, r journal.Record) bool {
+		return slots[i].isMutating && gatewayTemplateMatches(r, gateway, reqTpl)
+	}); ok {
+		return rec, true, nextIdx
 	}
 
 	return journal.Record{}, false, nextIdx
 }
 
-type gatewaySpanSlot struct {
-	canonicalGateway string
-	normalizedOp     string
-	keyHash          string
-	perKeyOrdinal    int
-	spanID           int
-	isMutating       bool
-	driverFamily     string
+func gatewayTemplateMatches(rec journal.Record, gateway, reqTpl string) bool {
+	return sameGatewayName(rec.Gateway, gateway) &&
+		gatewayKeyedTemplate(rec.Gateway, rec.Request) == reqTpl
 }
 
-type spanKeyTuple struct {
-	spanID           int
-	canonicalGateway string
-	normalizedOp     string
-	keyHash          string
-}
-
-func buildGatewaySpans(recs []journal.Record) []gatewaySpanSlot {
-	slots := make([]gatewaySpanSlot, len(recs))
-	spanID := 0
-	ordinals := make(map[spanKeyTuple]int, len(recs))
-	for i, r := range recs {
-		s := classifyReplayGatewayCall(r.Gateway, r.Request)
-		if s.isMutating {
-			s.spanID = spanID
-			spanID++
-		} else {
-			s.spanID = spanID
-			k := spanKeyTuple{
-				spanID:           s.spanID,
-				canonicalGateway: s.canonicalGateway,
-				normalizedOp:     s.normalizedOp,
-				keyHash:          s.keyHash,
-			}
-			s.perKeyOrdinal = ordinals[k]
-			ordinals[k] = s.perKeyOrdinal + 1
-		}
-		slots[i] = s
-	}
-	return slots
-}
-
-func canMatchReadSlot(used []bool, slots []gatewaySpanSlot, idx int) bool {
-	if idx < 0 || idx >= len(slots) || slots[idx].isMutating {
-		return false
-	}
-	target := slots[idx]
-	// Never match a post-barrier read before an earlier mutating barrier runs.
-	for b := 0; b < idx; b++ {
-		if slots[b].isMutating && !used[b] {
-			return false
-		}
-	}
-	// Never match a pre-barrier read after a same-driver mutating barrier has run.
-	for b := idx + 1; b < len(slots); b++ {
-		if slots[b].isMutating && used[b] && slots[b].driverFamily == target.driverFamily {
-			return false
-		}
-	}
-	return true
-}
-
-func matchReadSpanSlot(used []bool, slots []gatewaySpanSlot, call gatewaySpanSlot) int {
-	// Track how many slots in each span have already been consumed for this key tuple.
-	consumedInSpan := make(map[int]int)
-	for i, s := range slots {
-		if used[i] && !s.isMutating &&
-			s.canonicalGateway == call.canonicalGateway &&
-			s.normalizedOp == call.normalizedOp &&
-			s.keyHash == call.keyHash {
-			consumedInSpan[s.spanID]++
-		}
-	}
-	for i, s := range slots {
-		if used[i] || s.isMutating {
+func (e *replayEnv) takeReorderedGateway(skipIdx int, match func(i int, r journal.Record) bool) (journal.Record, bool) {
+	for i, r := range e.gateways {
+		if e.gwUsed[i] || i == skipIdx || !match(i, r) {
 			continue
 		}
-		if !canMatchReadSlot(used, slots, i) {
-			continue
-		}
-		if s.canonicalGateway == call.canonicalGateway &&
-			s.normalizedOp == call.normalizedOp &&
-			s.keyHash == call.keyHash &&
-			s.perKeyOrdinal == consumedInSpan[s.spanID] {
-			return i
-		}
+		e.gwUsed[i] = true
+		e.reorderedGateways++
+		return r, true
 	}
-	return -1
-}
-
-var readSpanRedisReadOnly = map[string]bool{
-	"GET": true, "MGET": true, "HGET": true, "HGETALL": true, "HMGET": true,
-	"HEXISTS": true, "HLEN": true, "HKEYS": true, "HVALS": true,
-	"SMEMBERS": true, "SISMEMBER": true, "SMISMEMBER": true, "SCARD": true,
-	"ZRANGE": true, "ZRANGEBYSCORE": true, "ZREVRANGE": true, "ZREVRANK": true,
-	"ZSCORE": true, "ZCARD": true, "ZRANK": true, "ZCOUNT": true,
-	"LRANGE": true, "LLEN": true, "LINDEX": true,
-	"EXISTS": true, "TTL": true, "PTTL": true, "PING": true,
-	"KEYS": true, "SCAN": true, "HSCAN": true, "SSCAN": true, "ZSCAN": true,
-	"TYPE": true, "DBSIZE": true, "INFO": true, "ECHO": true,
-	"STRLEN": true, "GETRANGE": true, "GETBIT": true, "BITCOUNT": true,
-	"PFCOUNT": true, "XRANGE": true, "XLEN": true, "SUBSTR": true, "RANDOMKEY": true,
-}
-
-func replayDriverFamily(gateway string) string {
-	drv := driverOf(gateway)
-	switch drv {
-	case "pg", "pgx", "postgres", "postgresql", "sql", "mysql", "sqlite":
-		return "sql"
-	case "http", "https":
-		return "http"
-	case "kafka", "nats", "sqs", "sns", "rabbitmq", "amqp", "pubsub":
-		return "queue"
-	default:
-		return drv
-	}
-}
-
-func canonicalSpanGateway(gateway string) string {
-	s := strings.TrimSpace(gateway)
-	if s == "" {
-		return ""
-	}
-	drv := driverOf(s)
-	fam := replayDriverFamily(s)
-	if fam == "sql" || fam == "redis" {
-		return strings.ToLower(s)
-	}
-	if fam == "http" {
-		if idx := strings.IndexByte(s, ':'); idx >= 0 {
-			rest := strings.TrimSpace(s[idx+1:])
-			fields := strings.Fields(rest)
-			if len(fields) >= 2 {
-				return drv + ":" + strings.ToUpper(fields[0]) + " " + strings.Join(fields[1:], " ")
-			}
-			if len(fields) == 1 {
-				return drv + ":" + strings.ToUpper(fields[0])
-			}
-			return drv
-		}
-		return drv
-	}
-	return strings.ToLower(s)
-}
-
-func classifyReplayGatewayCall(gateway string, request []byte) gatewaySpanSlot {
-	fam := replayDriverFamily(gateway)
-	canonGW := canonicalSpanGateway(gateway)
-	normOp, _ := gatewayNormalizedOpForSpan(gateway, request)
-	keyArgs := extractReplayKeyArgs(gateway, request)
-	keyHash := computeKeyHash(keyArgs)
-	mut := isReplayGatewayMutating(gateway, normOp, request)
-	return gatewaySpanSlot{
-		canonicalGateway: canonGW,
-		normalizedOp:     normOp,
-		keyHash:          keyHash,
-		isMutating:       mut,
-		driverFamily:     fam,
-	}
-}
-
-func gatewayNormalizedOpForSpan(gateway string, req []byte) (string, bool) {
-	trimmed := bytes.TrimSpace(req)
-	drv := driverOf(gateway)
-	fam := replayDriverFamily(gateway)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
-		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		if dec.Decode(&m) == nil {
-			if fam == "sql" {
-				for _, k := range []string{"normalized_op", "sql", "query", "statement", "op"} {
-					if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-						return normalizeSQLForSpan(s), true
-					}
-				}
-				return "", false
-			}
-			if drv == "redis" {
-				for _, k := range []string{"normalized_op", "cmd", "command", "op"} {
-					if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-						fields := strings.Fields(strings.TrimSpace(s))
-						if len(fields) > 0 {
-							return strings.ToUpper(fields[0]), true
-						}
-					}
-				}
-				if idx := strings.IndexByte(gateway, ':'); idx >= 0 {
-					cmd := strings.ToUpper(strings.TrimSpace(gateway[idx+1:]))
-					if cmd != "" {
-						return cmd, true
-					}
-				}
-				return "", false
-			}
-			if s, ok := m["normalized_op"].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s), true
-			}
-			if fam == "http" {
-				method, _ := m["method"].(string)
-				urlStr, _ := m["url"].(string)
-				if urlStr == "" {
-					urlStr, _ = m["path"].(string)
-				}
-				if method != "" && urlStr != "" {
-					if qi := strings.IndexByte(urlStr, '?'); qi >= 0 {
-						urlStr = urlStr[:qi]
-					}
-					return strings.ToUpper(strings.TrimSpace(method)) + " " + urlStr, true
-				}
-			}
-		}
-	}
-	if len(trimmed) > 0 && trimmed[0] == '[' && drv == "redis" {
-		var arr []any
-		if json.Unmarshal(trimmed, &arr) == nil && len(arr) > 0 {
-			if s, ok := arr[0].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.ToUpper(strings.TrimSpace(s)), true
-			}
-		}
-	}
-	if fam == "sql" && len(trimmed) > 0 && trimmed[0] != '{' {
-		return normalizeSQLForSpan(string(trimmed)), true
-	}
-	if drv == "redis" && len(trimmed) > 0 && trimmed[0] != '{' && trimmed[0] != '[' {
-		fields := strings.Fields(string(trimmed))
-		if len(fields) > 0 {
-			return strings.ToUpper(fields[0]), true
-		}
-	}
-	if fam == "http" {
-		if idx := strings.IndexByte(gateway, ':'); idx >= 0 {
-			rest := strings.TrimSpace(gateway[idx+1:])
-			fields := strings.Fields(rest)
-			if len(fields) >= 2 {
-				u := fields[1]
-				if qi := strings.IndexByte(u, '?'); qi >= 0 {
-					u = u[:qi]
-				}
-				return strings.ToUpper(fields[0]) + " " + u, true
-			}
-		}
-	}
-	return gatewayNormalizedOp(gateway, req)
-}
-
-func extractReplayKeyArgs(gateway string, req []byte) []string {
-	trimmed := bytes.TrimSpace(req)
-	drv := driverOf(gateway)
-	fam := replayDriverFamily(gateway)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	if trimmed[0] == '{' {
-		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		if dec.Decode(&m) == nil {
-			for _, field := range []string{"key_args", "args", "params"} {
-				if arr, ok := m[field].([]any); ok && len(arr) > 0 {
-					out := make([]string, len(arr))
-					for i, v := range arr {
-						out[i] = canonicalArgString(v)
-					}
-					return out
-				}
-			}
-			if key, ok := m["key"]; ok && key != nil {
-				return []string{canonicalArgString(key)}
-			}
-			if keys, ok := m["keys"].([]any); ok && len(keys) > 0 {
-				out := make([]string, len(keys))
-				for i, v := range keys {
-					out[i] = canonicalArgString(v)
-				}
-				return out
-			}
-			if fam == "http" {
-				var out []string
-				if u, ok := m["url"].(string); ok && u != "" {
-					out = append(out, u)
-				} else if p, ok := m["path"].(string); ok && p != "" {
-					out = append(out, p)
-				}
-				if q, ok := m["query"].(string); ok && q != "" {
-					out = append(out, q)
-				}
-				if b, ok := m["body"]; ok && b != nil {
-					out = append(out, mustCanonical(b))
-				}
-				if len(out) > 0 {
-					return out
-				}
-			}
-			if fam == "sql" {
-				for _, k := range []string{"sql", "query", "statement", "op"} {
-					if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-						if lits := extractInlineSQLArgs(s); len(lits) > 0 {
-							return lits
-						}
-					}
-				}
-				return nil
-			}
-			return []string{mustCanonical(m)}
-		}
-	}
-	if trimmed[0] == '[' && drv == "redis" {
-		var arr []any
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		if dec.Decode(&arr) == nil && len(arr) > 1 {
-			out := make([]string, len(arr)-1)
-			for i, v := range arr[1:] {
-				out[i] = canonicalArgString(v)
-			}
-			return out
-		}
-	}
-	if drv == "redis" {
-		fields := strings.Fields(string(trimmed))
-		if len(fields) > 1 {
-			return fields[1:]
-		}
-		return nil
-	}
-	if fam == "sql" {
-		return extractInlineSQLArgs(string(trimmed))
-	}
-	if fam == "http" {
-		if idx := strings.IndexByte(gateway, ':'); idx >= 0 {
-			fields := strings.Fields(gateway[idx+1:])
-			if len(fields) >= 2 {
-				return []string{fields[1]}
-			}
-		}
-	}
-	return []string{string(req)}
-}
-
-func canonicalArgString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case json.Number:
-		return x.String()
-	default:
-		return mustCanonical(x)
-	}
-}
-
-func computeKeyHash(args []string) string {
-	h := sha256.New()
-	var lenBuf [4]byte
-	for _, a := range args {
-		n := len(a)
-		lenBuf[0] = byte(n >> 24)
-		lenBuf[1] = byte(n >> 16)
-		lenBuf[2] = byte(n >> 8)
-		lenBuf[3] = byte(n)
-		h.Write(lenBuf[:])
-		h.Write([]byte(a))
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-func isReplayGatewayMutating(gateway, normOp string, req []byte) bool {
-	fam := replayDriverFamily(gateway)
-	rest := ""
-	if idx := strings.IndexByte(gateway, ':'); idx >= 0 {
-		rest = strings.TrimSpace(gateway[idx+1:])
-	}
-	switch fam {
-	case "sql":
-		suffix := strings.ToLower(firstTargetToken(rest))
-		switch suffix {
-		case "insert", "update", "delete", "upsert", "exec", "copy", "ddl", "tx_commit", "commit", "create", "alter", "drop", "truncate", "merge", "replace", "lock":
-			return true
-		}
-		sqlText := normOp
-		if sqlText == "" {
-			sqlText = extractSQLFromRequest(req)
-		}
-		if sqlText != "" {
-			return isSQLTextMutating(sqlText)
-		}
-		switch suffix {
-		case "select", "query", "ping", "explain", "describe", "show", "begin", "tx_begin", "rollback", "tx_rollback":
-			return false
-		default:
-			return suffix != ""
-		}
-	case "redis":
-		cmd := strings.ToUpper(normOp)
-		if cmd == "" {
-			cmd = strings.ToUpper(firstTargetToken(rest))
-		}
-		if cmd == "" {
-			return true
-		}
-		return !readSpanRedisReadOnly[cmd]
-	case "http":
-		method := strings.ToUpper(firstTargetToken(normOp))
-		if method == "" {
-			method = strings.ToUpper(firstTargetToken(rest))
-		}
-		switch method {
-		case "GET", "HEAD", "OPTIONS", "TRACE":
-			return false
-		case "POST", "PUT", "PATCH", "DELETE":
-			return true
-		default:
-			return false
-		}
-	case "queue":
-		op := strings.ToLower(firstTargetToken(rest))
-		if op == "" {
-			op = strings.ToLower(firstTargetToken(normOp))
-		}
-		switch op {
-		case "fetch", "poll", "consume", "read", "get", "list", "describe", "metadata":
-			return false
-		default:
-			return true
-		}
-	default:
-		op := strings.ToLower(firstTargetToken(rest))
-		if op == "" {
-			op = strings.ToLower(firstTargetToken(normOp))
-		}
-		switch op {
-		case "write", "put", "post", "delete", "del", "insert", "update", "upsert", "exec", "commit", "lock", "set", "incr", "decr", "eval", "emit", "produce", "publish", "send":
-			return true
-		default:
-			return false
-		}
-	}
-}
-
-func extractSQLFromRequest(req []byte) string {
-	trimmed := bytes.TrimSpace(req)
-	if len(trimmed) == 0 {
-		return ""
-	}
-	if trimmed[0] == '{' {
-		var m map[string]any
-		if json.Unmarshal(trimmed, &m) == nil {
-			for _, k := range []string{"normalized_op", "sql", "query", "statement", "op"} {
-				if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-					return s
-				}
-			}
-		}
-		return ""
-	}
-	return string(trimmed)
-}
-
-func isSQLTextMutating(sql string) bool {
-	upper := stripSQLCommentsAndLiteralsUpper(sql)
-	if upper == "" {
-		return false
-	}
-	tokens := strings.FieldsFunc(upper, func(r rune) bool {
-		return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
-	})
-	if len(tokens) == 0 {
-		return false
-	}
-	for i := 0; i < len(tokens); i++ {
-		if tokens[i] == "FOR" {
-			if i+1 < len(tokens) && (tokens[i+1] == "UPDATE" || tokens[i+1] == "SHARE") {
-				return true
-			}
-			if i+2 < len(tokens) && tokens[i+1] == "KEY" && tokens[i+2] == "SHARE" {
-				return true
-			}
-			if i+3 < len(tokens) && tokens[i+1] == "NO" && tokens[i+2] == "KEY" && tokens[i+3] == "UPDATE" {
-				return true
-			}
-		}
-		if tokens[i] == "LOCK" && (i == 0 || (i+1 < len(tokens) && (tokens[i+1] == "TABLE" || tokens[i+1] == "IN"))) {
-			return true
-		}
-	}
-	switch tokens[0] {
-	case "SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "VALUES", "PING", "BEGIN", "TX_BEGIN", "ROLLBACK", "TX_ROLLBACK":
-		return false
-	case "WITH":
-		for _, tok := range tokens[1:] {
-			switch tok {
-			case "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT":
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-}
-
-func stripSQLCommentsAndLiteralsUpper(sql string) string {
-	var b strings.Builder
-	b.Grow(len(sql))
-	n := len(sql)
-	for i := 0; i < n; {
-		c := sql[i]
-		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if c == '\'' {
-			i++
-			for i < n {
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if c >= 'a' && c <= 'z' {
-			b.WriteByte(c - 'a' + 'A')
-		} else {
-			b.WriteByte(c)
-		}
-		i++
-	}
-	return b.String()
-}
-
-func normalizeSQLForSpan(sql string) string {
-	var b strings.Builder
-	b.Grow(len(sql))
-	n := len(sql)
-	inSpace := false
-	writeSpace := func() {
-		if b.Len() > 0 && !inSpace {
-			b.WriteByte(' ')
-			inSpace = true
-		}
-	}
-	for i := 0; i < n; {
-		c := sql[i]
-		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			writeSpace()
-			continue
-		}
-		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			writeSpace()
-			continue
-		}
-		if unicode.IsSpace(rune(c)) {
-			writeSpace()
-			i++
-			continue
-		}
-		if c == '\'' {
-			i++
-			for i < n {
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			b.WriteByte('?')
-			inSpace = false
-			continue
-		}
-		if c == '$' && i+1 < n && sql[i+1] >= '0' && sql[i+1] <= '9' {
-			i++
-			for i < n && sql[i] >= '0' && sql[i] <= '9' {
-				i++
-			}
-			b.WriteByte('?')
-			inSpace = false
-			continue
-		}
-		if c >= '0' && c <= '9' && (i == 0 || !isSQLIdentChar(sql[i-1])) {
-			j := i
-			for j < n && sql[j] >= '0' && sql[j] <= '9' {
-				j++
-			}
-			if j < n && sql[j] == '.' && j+1 < n && sql[j+1] >= '0' && sql[j+1] <= '9' {
-				j++
-				for j < n && sql[j] >= '0' && sql[j] <= '9' {
-					j++
-				}
-			}
-			if j == n || !isSQLIdentChar(sql[j]) {
-				b.WriteByte('?')
-				inSpace = false
-				i = j
-				continue
-			}
-		}
-		if isSQLIdentChar(c) && (i == 0 || !isSQLIdentChar(sql[i-1])) {
-			j := i
-			for j < n && isSQLIdentChar(sql[j]) {
-				j++
-			}
-			word := sql[i:j]
-			upper := strings.ToUpper(word)
-			if sqlKeywords[upper] {
-				b.WriteString(upper)
-			} else {
-				b.WriteString(word)
-			}
-			inSpace = false
-			i = j
-			continue
-		}
-		b.WriteByte(c)
-		inSpace = false
-		i++
-	}
-	out := strings.TrimSpace(b.String())
-	out = strings.TrimRight(out, ";")
-	return strings.TrimSpace(out)
-}
-
-func isSQLIdentChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
-
-func extractInlineSQLArgs(sql string) []string {
-	var args []string
-	n := len(sql)
-	for i := 0; i < n; {
-		c := sql[i]
-		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			continue
-		}
-		if c == '\'' {
-			start := i
-			i++
-			for i < n {
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			args = append(args, sql[start:i])
-			continue
-		}
-		if c >= '0' && c <= '9' && (i == 0 || !isSQLIdentChar(sql[i-1])) {
-			j := i
-			for j < n && sql[j] >= '0' && sql[j] <= '9' {
-				j++
-			}
-			if j < n && sql[j] == '.' && j+1 < n && sql[j+1] >= '0' && sql[j+1] <= '9' {
-				j++
-				for j < n && sql[j] >= '0' && sql[j] <= '9' {
-					j++
-				}
-			}
-			if j == n || !isSQLIdentChar(sql[j]) {
-				args = append(args, sql[i:j])
-				i = j
-				continue
-			}
-		}
-		i++
-	}
-	return args
+	return journal.Record{}, false
 }
 
 func (e *replayEnv) nextUnusedGateway() int {
@@ -900,11 +172,57 @@ func (e *replayEnv) lenientFallbackGateway(gateway string, request []byte) (jour
 }
 
 func isSQLGateway(gateway string) bool {
-	switch driverOf(gateway) {
-	case "pg", "pgx", "postgres", "postgresql", "sql", "mysql", "sqlite":
-		return true
+	return replayDriverFamily(gateway) == "sql"
+}
+
+func decodeJSONObjectUseNumber(b []byte) (map[string]any, bool) {
+	if len(b) == 0 || b[0] != '{' {
+		return nil, false
 	}
-	return false
+	var m map[string]any
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if dec.Decode(&m) != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+func decodeJSONArrayUseNumber(b []byte) ([]any, bool) {
+	if len(b) == 0 || b[0] != '[' {
+		return nil, false
+	}
+	var arr []any
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if dec.Decode(&arr) != nil {
+		return nil, false
+	}
+	return arr, true
+}
+
+func firstNonEmptyStringField(m map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func extractHTTPMethodPathFromMap(m map[string]any) (string, bool) {
+	method, _ := m["method"].(string)
+	urlStr, _ := m["url"].(string)
+	if urlStr == "" {
+		urlStr, _ = m["path"].(string)
+	}
+	if method == "" || urlStr == "" {
+		return "", false
+	}
+	if qi := strings.IndexByte(urlStr, '?'); qi >= 0 {
+		urlStr = urlStr[:qi]
+	}
+	return strings.ToUpper(strings.TrimSpace(method)) + " " + urlStr, true
 }
 
 // gatewayNormalizedOp extracts the operation template (independent of key_args
@@ -916,45 +234,28 @@ func gatewayNormalizedOp(gateway string, req []byte) (string, bool) {
 		return "", false
 	}
 	drv := driverOf(gateway)
-	if trimmed[0] == '{' {
-		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		if dec.Decode(&m) == nil {
-			if isSQLGateway(gateway) {
-				for _, k := range []string{"normalized_op", "sql", "query", "statement", "op"} {
-					if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-						return normalizeSQLText(s), true
-					}
-				}
-				return "", false
-			}
-			if drv == "redis" {
-				for _, k := range []string{"normalized_op", "cmd", "command", "op"} {
-					if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-						return strings.ToUpper(strings.TrimSpace(s)), true
-					}
-				}
-				return "", false
-			}
-			if s, ok := m["normalized_op"].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s), true
-			}
-			if drv == "http" || drv == "https" {
-				method, _ := m["method"].(string)
-				urlStr, _ := m["url"].(string)
-				if urlStr == "" {
-					urlStr, _ = m["path"].(string)
-				}
-				if method != "" && urlStr != "" {
-					if qi := strings.IndexByte(urlStr, '?'); qi >= 0 {
-						urlStr = urlStr[:qi]
-					}
-					return strings.ToUpper(strings.TrimSpace(method)) + " " + urlStr, true
-				}
+	if m, ok := decodeJSONObjectUseNumber(trimmed); ok {
+		if isSQLGateway(gateway) {
+			if s, found := firstNonEmptyStringField(m, "normalized_op", "sql", "query", "statement", "op"); found {
+				return normalizeSQLText(s), true
 			}
 			return "", false
 		}
+		if drv == "redis" {
+			if s, found := firstNonEmptyStringField(m, "normalized_op", "cmd", "command", "op"); found {
+				return strings.ToUpper(strings.TrimSpace(s)), true
+			}
+			return "", false
+		}
+		if s, found := firstNonEmptyStringField(m, "normalized_op"); found {
+			return strings.TrimSpace(s), true
+		}
+		if drv == "http" || drv == "https" {
+			if op, found := extractHTTPMethodPathFromMap(m); found {
+				return op, true
+			}
+		}
+		return "", false
 	}
 	if isSQLGateway(gateway) {
 		return normalizeSQLText(string(trimmed)), true
@@ -1079,46 +380,33 @@ func normalizeRedisTemplate(gateway string, req []byte) string {
 	if idx := strings.IndexByte(gateway, ':'); idx >= 0 {
 		cmdFromGW = strings.ToUpper(strings.TrimSpace(gateway[idx+1:]))
 	}
-	if req[0] == '{' {
-		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(req))
-		dec.UseNumber()
-		if dec.Decode(&m) == nil {
-			cmd := cmdFromGW
-			for _, k := range []string{"normalized_op", "cmd", "command", "op"} {
-				if s, ok := m[k].(string); ok && s != "" {
-					cmd = strings.ToUpper(strings.TrimSpace(s))
-					break
-				}
-			}
-			if key, ok := m["key"]; ok && key != nil {
-				return "redis:" + cmd + ":" + mustCanonical(key)
-			}
-			if keys, ok := m["keys"]; ok && keys != nil {
-				return "redis:" + cmd + ":" + mustCanonical(keys)
-			}
-			if args, ok := m["args"].([]any); ok {
-				return redisCmdArgsKey(cmd, args)
-			}
-			if args, ok := m["key_args"].([]any); ok {
-				return redisCmdArgsKey(cmd, args)
-			}
-			return "redis:" + cmd + ":" + mustCanonical(m)
+	if m, ok := decodeJSONObjectUseNumber(req); ok {
+		cmd := cmdFromGW
+		if s, found := firstNonEmptyStringField(m, "normalized_op", "cmd", "command", "op"); found {
+			cmd = strings.ToUpper(strings.TrimSpace(s))
 		}
+		if key, ok := m["key"]; ok && key != nil {
+			return "redis:" + cmd + ":" + mustCanonical(key)
+		}
+		if keys, ok := m["keys"]; ok && keys != nil {
+			return "redis:" + cmd + ":" + mustCanonical(keys)
+		}
+		if args, ok := m["args"].([]any); ok {
+			return redisCmdArgsKey(cmd, args)
+		}
+		if args, ok := m["key_args"].([]any); ok {
+			return redisCmdArgsKey(cmd, args)
+		}
+		return "redis:" + cmd + ":" + mustCanonical(m)
 	}
-	if req[0] == '[' {
-		var arr []any
-		dec := json.NewDecoder(bytes.NewReader(req))
-		dec.UseNumber()
-		if dec.Decode(&arr) == nil && len(arr) > 0 {
-			cmd := cmdFromGW
-			rest := arr
-			if s, ok := arr[0].(string); ok {
-				cmd = strings.ToUpper(strings.TrimSpace(s))
-				rest = arr[1:]
-			}
-			return redisCmdArgsKey(cmd, rest)
+	if arr, ok := decodeJSONArrayUseNumber(req); ok && len(arr) > 0 {
+		cmd := cmdFromGW
+		rest := arr
+		if s, ok := arr[0].(string); ok {
+			cmd = strings.ToUpper(strings.TrimSpace(s))
+			rest = arr[1:]
 		}
+		return redisCmdArgsKey(cmd, rest)
 	}
 	// Plain text Redis command, e.g. "ZADD subscription_refreshed_v2 1700000 sub|1".
 	fields := strings.Fields(string(req))
@@ -1144,29 +432,24 @@ func redisCmdArgsKey(cmd string, args []any) string {
 }
 
 func normalizeSQLTemplate(req []byte) string {
-	if req[0] == '{' {
-		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(req))
-		dec.UseNumber()
-		if dec.Decode(&m) == nil {
-			clean := make(map[string]any, len(m))
-			for k, v := range m {
-				switch k {
-				case "duration_ms", "latency_ms", "trace_id", "span_id", "request_id", "op_fingerprint", "fingerprint", "driver":
-					continue
-				case "normalized_op", "sql", "query", "statement", "op":
-					if s, ok := v.(string); ok {
-						clean["sql"] = normalizeSQLText(s)
-						continue
-					}
-				case "params", "args", "key_args":
-					clean["args"] = v
+	if m, ok := decodeJSONObjectUseNumber(req); ok {
+		clean := make(map[string]any, len(m))
+		for k, v := range m {
+			switch k {
+			case "duration_ms", "latency_ms", "trace_id", "span_id", "request_id", "op_fingerprint", "fingerprint", "driver":
+				continue
+			case "normalized_op", "sql", "query", "statement", "op":
+				if s, ok := v.(string); ok {
+					clean["sql"] = normalizeSQLText(s)
 					continue
 				}
-				clean[k] = v
+			case "params", "args", "key_args":
+				clean["args"] = v
+				continue
 			}
-			return "sql:" + mustCanonical(clean)
+			clean[k] = v
 		}
+		return "sql:" + mustCanonical(clean)
 	}
 	return "sql:" + normalizeSQLText(string(req))
 }
@@ -1185,39 +468,34 @@ func normalizeSQLText(s string) string {
 }
 
 func normalizeHTTPTemplate(req []byte) string {
-	if req[0] == '{' {
-		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(req))
-		dec.UseNumber()
-		if dec.Decode(&m) == nil {
-			clean := make(map[string]any, len(m))
-			for k, v := range m {
-				switch k {
-				case "method":
-					if s, ok := v.(string); ok {
-						clean[k] = strings.ToUpper(strings.TrimSpace(s))
-						continue
-					}
-				case "headers":
-					if hm, ok := v.(map[string]any); ok {
-						ch := map[string]any{}
-						for hk, hv := range hm {
-							lk := strings.ToLower(hk)
-							if volatileHTTPHeaders[lk] {
-								continue
-							}
-							ch[lk] = hv
-						}
-						clean[k] = ch
-						continue
-					}
-				case "duration_ms", "latency_ms", "trace_id", "span_id", "request_id":
+	if m, ok := decodeJSONObjectUseNumber(req); ok {
+		clean := make(map[string]any, len(m))
+		for k, v := range m {
+			switch k {
+			case "method":
+				if s, ok := v.(string); ok {
+					clean[k] = strings.ToUpper(strings.TrimSpace(s))
 					continue
 				}
-				clean[k] = v
+			case "headers":
+				if hm, ok := v.(map[string]any); ok {
+					ch := map[string]any{}
+					for hk, hv := range hm {
+						lk := strings.ToLower(hk)
+						if volatileHTTPHeaders[lk] {
+							continue
+						}
+						ch[lk] = hv
+					}
+					clean[k] = ch
+					continue
+				}
+			case "duration_ms", "latency_ms", "trace_id", "span_id", "request_id":
+				continue
 			}
-			return "http:" + mustCanonical(clean)
+			clean[k] = v
 		}
+		return "http:" + mustCanonical(clean)
 	}
 	return string(req)
 }
@@ -1283,10 +561,7 @@ func writeCanonicalJSON(buf *bytes.Buffer, v any) {
 // emitted concurrently (e.g. via errgroup) to finish in any relative order
 // without causing false divergence.
 func sameOutputsPerSink(want, got []kavach.Output) bool {
-	if len(want) != len(got) {
-		return false
-	}
-	if len(want) <= 1 {
+	if len(want) != len(got) || len(want) <= 1 {
 		return false
 	}
 	wantBySink := make(map[string][][]byte)

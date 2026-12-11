@@ -80,6 +80,400 @@ func cloneShrinkSteps(in []shrinkStep) []shrinkStep {
 	return out
 }
 
+type shrinkCachedEval struct {
+	matched bool
+	res     *Result
+	journal *journal.Journal
+}
+
+type shrinkRunner struct {
+	orig               *journal.Journal
+	replayFn           ReplayFunc
+	opts               ShrinkOptions
+	declRules          []kconfig.InvariantRule
+	snap               *journal.Record
+	env                *journal.Record
+	origSteps          []*step
+	targetFailure      string
+	initStatus         Status
+	antiLobotomyTarget bool
+	origVariantKind    string
+	origVariantID      int
+
+	current         []shrinkStep
+	bestJ           *journal.Journal
+	bestRes         *Result
+	evalCount       int
+	budgetExhausted bool
+	cache           map[[32]byte]shrinkCachedEval
+}
+
+func (sr *shrinkRunner) matches(res *Result) bool {
+	if res == nil || res.Passed() {
+		return false
+	}
+	if sr.targetFailure != "" {
+		return failureMatches(failureOf(res), sr.targetFailure)
+	}
+	return res.Status == sr.initStatus
+}
+
+func (sr *shrinkRunner) baselineFor(cand []shrinkStep) map[string]int {
+	if sr.opts.BaselineOutputs != nil && (sr.antiLobotomyTarget || len(cand) == len(sr.origSteps)) {
+		return sr.opts.BaselineOutputs
+	}
+	var hasOutputs bool
+	counts := map[string]int{}
+	for _, s := range cand {
+		if len(s.outputs) > 0 {
+			hasOutputs = true
+			for _, o := range s.outputs {
+				counts[o.Sink]++
+			}
+		}
+	}
+	if hasOutputs {
+		return counts
+	}
+	return nil
+}
+
+func (sr *shrinkRunner) buildCandidateJournal(cand []shrinkStep, mutation string) *journal.Journal {
+	vsteps := make([]vstep, len(cand))
+	hasInc := false
+	for i, s := range cand {
+		vs := s.v
+		if vs.incident {
+			hasInc = true
+		}
+		vsteps[i] = vs
+	}
+	if !hasInc && len(vsteps) > 0 {
+		vsteps[len(vsteps)-1].incident = true
+	}
+	kind := sr.origVariantKind
+	if kind == "" && hasAnyGatewayFault(vsteps) {
+		kind = KindGatewayFault
+	}
+	info := journal.Variant{
+		ID:       sr.origVariantID,
+		Mutation: mutation,
+		Failure:  sr.targetFailure,
+		Kind:     kind,
+	}
+	return buildVariant(sr.orig.Header.Meta, sr.snap, sr.env, vsteps, info)
+}
+
+func (sr *shrinkRunner) testCand(cand []shrinkStep, mutation string) (bool, *journal.Journal, *Result, error) {
+	if len(cand) == 0 {
+		return false, nil, nil, nil
+	}
+	key := shrinkCandidateKey(cand)
+	if cached, ok := sr.cache[key]; ok {
+		return cached.matched, cached.journal, cached.res, nil
+	}
+	if sr.opts.MaxEvaluations > 0 && sr.evalCount >= sr.opts.MaxEvaluations {
+		sr.budgetExhausted = true
+		return false, nil, nil, nil
+	}
+	cj := sr.buildCandidateJournal(cand, mutation)
+	sr.evalCount++
+	res, err := sr.replayFn(cj)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	if res == nil {
+		return false, nil, nil, errors.New("kavach: replay returned nil result during shrinking")
+	}
+	applyDeclarativeInvariantsWithJournal(res, sr.declRules, sr.baselineFor(cand), cj)
+	ok := sr.matches(res)
+	sr.cache[key] = shrinkCachedEval{matched: ok, res: res, journal: cj}
+	return ok, cj, res, nil
+}
+
+func (sr *shrinkRunner) tryAccept(cand []shrinkStep) (bool, error) {
+	ok, cj, res, err := sr.testCand(cand, "shrunk")
+	if err != nil || !ok {
+		return false, err
+	}
+	sr.current = cand
+	sr.bestJ = cj
+	sr.bestRes = res
+	return true, nil
+}
+
+func (sr *shrinkRunner) computeCausality(shrunkJ *journal.Journal) (*CausalityResult, error) {
+	if !sr.opts.Causality || shrunkJ == nil {
+		return nil, nil
+	}
+	cOpts := sr.opts.CausalityOptions
+	if cOpts.InvariantsPath == "" && sr.opts.InvariantsPath != "" {
+		cOpts.InvariantsPath = sr.opts.InvariantsPath
+	}
+	if len(cOpts.Invariants) == 0 && len(sr.opts.Invariants) > 0 {
+		cOpts.Invariants = append([]kconfig.InvariantRule(nil), sr.opts.Invariants...)
+	}
+	causalReplayFn := sr.replayFn
+	if sr.antiLobotomyTarget || sr.opts.BaselineOutputs != nil {
+		if base := sr.baselineFor(sr.current); len(base) > 0 {
+			causalReplayFn = func(cj *journal.Journal) (*Result, error) {
+				r, err := sr.replayFn(cj)
+				if err != nil || r == nil {
+					return r, err
+				}
+				applyDeclarativeInvariantsWithJournal(r, sr.declRules, base, cj)
+				return r, nil
+			}
+		}
+	}
+	return AnalyzeCausality(shrunkJ, causalReplayFn, cOpts)
+}
+
+// Phase 1: Deterministic ddmin over steps + trim trailing steps after failure.
+func (sr *shrinkRunner) shrinkSteps() error {
+	if len(sr.current) > 1 && !sr.budgetExhausted {
+		if _, _, err := ddminSlice(sr.current, func(sub []shrinkStep) (bool, error) {
+			if sr.budgetExhausted || len(sub) == 0 {
+				return false, nil
+			}
+			return sr.tryAccept(cloneShrinkSteps(sub))
+		}); err != nil {
+			return err
+		}
+	}
+	if len(sr.current) > 1 && !sr.budgetExhausted && sr.bestRes.Seq != nil && len(sr.bestRes.Steps) > 0 && len(sr.bestRes.Steps) < len(sr.current) {
+		if _, err := sr.tryAccept(cloneShrinkSteps(sr.current[:len(sr.bestRes.Steps)])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Phase 1b: Minimize unrelated records inside kafka-batch:<topic> JSON arrays.
+func (sr *shrinkRunner) shrinkBatchRecords() (bool, error) {
+	minimized := false
+	for si := range sr.current {
+		if sr.budgetExhausted {
+			break
+		}
+		if !strings.HasPrefix(sr.current[si].v.input.Source, kafkaBatchSourcePrefix) {
+			continue
+		}
+		elems, ok := parseBatchRawElements(sr.current[si].v.input.Data)
+		if !ok || len(elems) <= 1 {
+			continue
+		}
+		part := parseKafkaPartitionFromPos(sr.current[si].v.input.Position, batchRecordsFromRaw(elems))
+		_, changed, err := ddminSlice(elems, func(sub []batchRawElem) (bool, error) {
+			if sr.budgetExhausted || len(sub) == 0 {
+				return false, nil
+			}
+			cand := cloneShrinkSteps(sr.current)
+			cand[si].v.input.Data = encodeBatchRawElements(sub)
+			cand[si].v.input.Position = formatBatchRawPosition(part, sub)
+			return sr.tryAccept(cand)
+		})
+		if err != nil {
+			return minimized, err
+		}
+		if changed {
+			minimized = true
+		}
+	}
+	return minimized, nil
+}
+
+// Phase 2: Minimize redundant gateway faults where a known healthy response exists.
+func (sr *shrinkRunner) shrinkGatewayFaults(healthy map[string][]byte) (bool, error) {
+	if sr.budgetExhausted || len(healthy) == 0 {
+		return false, nil
+	}
+	type faultSlot struct {
+		stepIdx int
+		readIdx int
+		resp    []byte
+	}
+	var slots []faultSlot
+	for si, s := range sr.current {
+		for ri, r := range s.v.reads {
+			if r.Type == journal.TypeGateway && r.Error != "" {
+				if resp, ok := healthy[gatewayReqKey(r.Gateway, r.Request)]; ok {
+					slots = append(slots, faultSlot{stepIdx: si, readIdx: ri, resp: resp})
+				}
+			}
+		}
+	}
+	minimized := false
+	for _, sl := range slots {
+		if sr.budgetExhausted {
+			break
+		}
+		cand := cloneShrinkSteps(sr.current)
+		cand[sl.stepIdx].v.reads[sl.readIdx].Error = ""
+		cand[sl.stepIdx].v.reads[sl.readIdx].Response = append([]byte(nil), sl.resp...)
+		ok, err := sr.tryAccept(cand)
+		if err != nil {
+			return minimized, err
+		}
+		if ok {
+			minimized = true
+		}
+	}
+	return minimized, nil
+}
+
+func setStepClocks(cand []shrinkStep, si int, nanos int64) {
+	for ri := range cand[si].v.reads {
+		if cand[si].v.reads[ri].Type == journal.TypeClock {
+			cand[si].v.reads[ri].UnixNanos = nanos
+		}
+	}
+}
+
+// Phase 3: Minimize redundant clock shifts / skews.
+func (sr *shrinkRunner) shrinkClocks() (bool, error) {
+	if sr.budgetExhausted {
+		return false, nil
+	}
+	firstClock, hasClock, hasDistinct := clockRangeSummary(sr.current)
+	if !hasClock || !hasDistinct {
+		return false, nil
+	}
+	// 3a. Try flattening all clock reads to the initial clock value.
+	flat := cloneShrinkSteps(sr.current)
+	for si := range flat {
+		setStepClocks(flat, si, firstClock)
+	}
+	if ok, err := sr.tryAccept(flat); err != nil {
+		return false, err
+	} else if ok {
+		return true, nil
+	}
+
+	// 3b. Try normalizing intra-step clock skews and backward cross-step skews per step.
+	minimized := false
+	var prevMax int64
+	hasPrev := false
+	for si := range sr.current {
+		if sr.budgetExhausted {
+			break
+		}
+		var stepFirst int64
+		stepHas, stepHasMultiple := false, false
+		for _, r := range sr.current[si].v.reads {
+			if r.Type == journal.TypeClock {
+				if !stepHas {
+					stepFirst = r.UnixNanos
+					stepHas = true
+				} else if r.UnixNanos != stepFirst {
+					stepHasMultiple = true
+				}
+			}
+		}
+		if stepHasMultiple {
+			cand := cloneShrinkSteps(sr.current)
+			setStepClocks(cand, si, stepFirst)
+			if ok, err := sr.tryAccept(cand); err != nil {
+				return minimized, err
+			} else if ok {
+				minimized = true
+			}
+		}
+		if hasPrev && stepHas && stepFirst < prevMax {
+			cand := cloneShrinkSteps(sr.current)
+			setStepClocks(cand, si, prevMax)
+			if ok, err := sr.tryAccept(cand); err != nil {
+				return minimized, err
+			} else if ok {
+				minimized = true
+			}
+		}
+		for _, r := range sr.current[si].v.reads {
+			if r.Type == journal.TypeClock && (!hasPrev || r.UnixNanos > prevMax) {
+				prevMax = r.UnixNanos
+				hasPrev = true
+			}
+		}
+	}
+	return minimized, nil
+}
+
+// Phase 4: Optional payload field minimization (ShrinkFields: true).
+func (sr *shrinkRunner) shrinkFields() (bool, error) {
+	if !sr.opts.ShrinkFields || sr.budgetExhausted {
+		return false, nil
+	}
+	minimized := false
+	for si := range sr.current {
+		if sr.budgetExhausted {
+			break
+		}
+		if strings.HasPrefix(sr.current[si].v.input.Source, kafkaBatchSourcePrefix) {
+			var recs []kafkaBatchRecord
+			if json.Unmarshal(sr.current[si].v.input.Data, &recs) == nil && len(recs) > 0 {
+				for ri := range recs {
+					if sr.budgetExhausted || recs[ri].ValueB64 == "" {
+						continue
+					}
+					rawVal, err := base64.StdEncoding.DecodeString(recs[ri].ValueB64)
+					if err != nil {
+						continue
+					}
+					root, ok := parseJSONNode(rawVal)
+					if !ok || root.kind != nodeObject || len(root.fields) == 0 {
+						continue
+					}
+					shrunkNode, changed, err := shrinkJSONNode(root, func(candNode *jsonNode) (bool, error) {
+						if sr.budgetExhausted {
+							return false, nil
+						}
+						cand := cloneShrinkSteps(sr.current)
+						candRecs := cloneKafkaBatchRecords(recs)
+						candRecs[ri].ValueB64 = base64.StdEncoding.EncodeToString(candNode.encode())
+						enc, mErr := json.Marshal(candRecs)
+						if mErr != nil {
+							return false, nil
+						}
+						cand[si].v.input.Data = enc
+						matched, err := sr.tryAccept(cand)
+						if err != nil || !matched {
+							return false, err
+						}
+						recs = candRecs
+						return true, nil
+					})
+					if err != nil {
+						return minimized, err
+					}
+					if changed && shrunkNode != nil {
+						minimized = true
+					}
+				}
+			}
+			continue
+		}
+		root, ok := parseJSONNode(sr.current[si].v.input.Data)
+		if !ok || root.kind != nodeObject || len(root.fields) == 0 {
+			continue
+		}
+		shrunkNode, changed, err := shrinkJSONNode(root, func(candNode *jsonNode) (bool, error) {
+			if sr.budgetExhausted {
+				return false, nil
+			}
+			cand := cloneShrinkSteps(sr.current)
+			cand[si].v.input.Data = candNode.encode()
+			return sr.tryAccept(cand)
+		})
+		if err != nil {
+			return minimized, err
+		}
+		if changed && shrunkNode != nil {
+			minimized = true
+		}
+	}
+	return minimized, nil
+}
+
 // ShrinkWith deterministically minimizes j using ddmin (delta debugging) while
 // preserving the exact failure class via failureMatches. It minimizes steps,
 // redundant gateway faults, redundant clock shifts, and optionally payload fields.
@@ -107,7 +501,6 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 		initBaseline = baselineForJournal(j)
 	}
 
-	evalCount := 1
 	initRes, err := replayFn(j)
 	if err != nil {
 		return nil, fmt.Errorf("kavach: initial replay: %w", err)
@@ -124,27 +517,13 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 	if targetFailure == "" {
 		targetFailure = failureOf(initRes)
 	}
-	initStatus := initRes.Status
-	antiLobotomyTarget := isAntiLobotomyFailure(targetFailure, declRules)
 
-	matches := func(res *Result) bool {
-		if res == nil || res.Passed() {
-			return false
-		}
-		if targetFailure != "" {
-			return failureMatches(failureOf(res), targetFailure)
-		}
-		return res.Status == initStatus
-	}
-
-	origVariantKind := ""
-	origVariantID := 1
+	origVariantKind, origVariantID := "", 1
 	var origIncidentSeq uint64
 	if j.Header.Meta.Variant != nil {
 		origVariantKind = j.Header.Meta.Variant.Kind
-		origVariantID = j.Header.Meta.Variant.ID
-		if origVariantID == 0 {
-			origVariantID = 1
+		if j.Header.Meta.Variant.ID != 0 {
+			origVariantID = j.Header.Meta.Variant.ID
 		}
 		origIncidentSeq = j.Header.Meta.Variant.Incident
 	}
@@ -169,134 +548,35 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 		current[len(current)-1].v.incident = true
 	}
 
-	// Collect healthy gateway responses observed anywhere in the original
-	// journal so Phase 2 can test restoring faulted gateway calls.
-	healthyGatewayResponses := collectHealthyGatewayResponses(origSteps)
-
-	// Determine baseline outputs for a candidate step slice.
-	baselineFor := func(cand []shrinkStep) map[string]int {
-		if opts.BaselineOutputs != nil && (antiLobotomyTarget || len(cand) == len(origSteps)) {
-			return opts.BaselineOutputs
-		}
-		var hasOutputs bool
-		counts := map[string]int{}
-		for _, s := range cand {
-			if len(s.outputs) > 0 {
-				hasOutputs = true
-				for _, o := range s.outputs {
-					counts[o.Sink]++
-				}
-			}
-		}
-		if hasOutputs {
-			return counts
-		}
-		return nil
-	}
-
-	buildCandidateJournal := func(cand []shrinkStep, mutation string) *journal.Journal {
-		vsteps := make([]vstep, len(cand))
-		hasInc := false
-		for i, s := range cand {
-			vs := s.v
-			if vs.incident {
-				hasInc = true
-			}
-			vsteps[i] = vs
-		}
-		if !hasInc && len(vsteps) > 0 {
-			vsteps[len(vsteps)-1].incident = true
-		}
-		kind := origVariantKind
-		if kind == "" && hasAnyGatewayFault(vsteps) {
-			kind = KindGatewayFault
-		}
-		info := journal.Variant{
-			ID:       origVariantID,
-			Mutation: mutation,
-			Failure:  targetFailure,
-			Kind:     kind,
-		}
-		return buildVariant(j.Header.Meta, snap, env, vsteps, info)
-	}
-
-	type cachedEval struct {
-		matched bool
-		res     *Result
-		journal *journal.Journal
-	}
-	cache := map[[32]byte]cachedEval{}
-
-	bestJ := j
-	bestRes := initRes
-	budgetExhausted := false
-
-	testCand := func(cand []shrinkStep, mutation string) (bool, *journal.Journal, *Result, error) {
-		if len(cand) == 0 {
-			return false, nil, nil, nil
-		}
-		key := shrinkCandidateKey(cand)
-		if cached, ok := cache[key]; ok {
-			return cached.matched, cached.journal, cached.res, nil
-		}
-		if opts.MaxEvaluations > 0 && evalCount >= opts.MaxEvaluations {
-			budgetExhausted = true
-			return false, nil, nil, nil
-		}
-		cj := buildCandidateJournal(cand, mutation)
-		evalCount++
-		res, err := replayFn(cj)
-		if err != nil {
-			return false, nil, nil, err
-		}
-		if res == nil {
-			return false, nil, nil, errors.New("kavach: replay returned nil result during shrinking")
-		}
-		applyDeclarativeInvariantsWithJournal(res, declRules, baselineFor(cand), cj)
-		ok := matches(res)
-		cache[key] = cachedEval{matched: ok, res: res, journal: cj}
-		return ok, cj, res, nil
-	}
-
-	computeCausality := func(shrunkJ *journal.Journal, cur []shrinkStep) (*CausalityResult, error) {
-		if !opts.Causality || shrunkJ == nil {
-			return nil, nil
-		}
-		cOpts := opts.CausalityOptions
-		if cOpts.InvariantsPath == "" && opts.InvariantsPath != "" {
-			cOpts.InvariantsPath = opts.InvariantsPath
-		}
-		if len(cOpts.Invariants) == 0 && len(opts.Invariants) > 0 {
-			cOpts.Invariants = append([]kconfig.InvariantRule(nil), opts.Invariants...)
-		}
-		causalReplayFn := replayFn
-		if antiLobotomyTarget || opts.BaselineOutputs != nil {
-			if base := baselineFor(cur); len(base) > 0 {
-				causalReplayFn = func(cj *journal.Journal) (*Result, error) {
-					r, err := replayFn(cj)
-					if err != nil || r == nil {
-						return r, err
-					}
-					applyDeclarativeInvariantsWithJournal(r, declRules, base, cj)
-					return r, nil
-				}
-			}
-		}
-		return AnalyzeCausality(shrunkJ, causalReplayFn, cOpts)
+	sr := &shrinkRunner{
+		orig:               j,
+		replayFn:           replayFn,
+		opts:               opts,
+		declRules:          declRules,
+		snap:               snap,
+		env:                env,
+		origSteps:          origSteps,
+		targetFailure:      targetFailure,
+		initStatus:         initRes.Status,
+		antiLobotomyTarget: isAntiLobotomyFailure(targetFailure, declRules),
+		origVariantKind:    origVariantKind,
+		origVariantID:      origVariantID,
+		current:            current,
+		bestJ:              j,
+		bestRes:            initRes,
+		evalCount:          1,
+		cache:              map[[32]byte]shrinkCachedEval{},
 	}
 
 	// Ensure our baseline shrink representation reproduces on the replay function
 	// (if the original journal was recorded with outputs/markers, verify our
 	// stripped variant representation still triggers the same failure).
-	if ok, cj, res, err := testCand(current, "shrunk"); err != nil {
+	if ok, err := sr.tryAccept(sr.current); err != nil {
 		return nil, err
-	} else if ok {
-		bestJ = cj
-		bestRes = res
-	} else {
+	} else if !ok {
 		// Cannot safely strip recorded outputs/markers without changing replay;
 		// return original journal as minimal.
-		causalRes, err := computeCausality(j, current)
+		causalRes, err := sr.computeCausality(j)
 		if err != nil {
 			return nil, err
 		}
@@ -308,398 +588,67 @@ func ShrinkWith(j *journal.Journal, replayFn ReplayFunc, opts ShrinkOptions) (*S
 			ShrunkSteps:     len(origSteps),
 			OriginalRecords: len(j.Records),
 			ShrunkRecords:   len(j.Records),
-			Evaluations:     evalCount,
+			Evaluations:     sr.evalCount,
 			Causality:       causalRes,
 		}, nil
 	}
 
-	// Phase 1: Deterministic ddmin over steps.
-	if len(current) > 1 && !budgetExhausted {
-		n := 2
-		for len(current) >= 2 && !budgetExhausted {
-			if n > len(current) {
-				n = len(current)
-			}
-			chunkSize := (len(current) + n - 1) / n
-			reduced := false
-
-			// 1a. Try keeping each single chunk.
-			for i := 0; i < len(current) && !budgetExhausted; i += chunkSize {
-				end := i + chunkSize
-				if end > len(current) {
-					end = len(current)
-				}
-				if end-i == len(current) {
-					continue
-				}
-				sub := cloneShrinkSteps(current[i:end])
-				ok, cj, res, err := testCand(sub, "shrunk")
-				if err != nil {
-					return nil, err
-				}
-				if ok {
-					current = sub
-					bestJ = cj
-					bestRes = res
-					n = 2
-					reduced = true
-					break
-				}
-			}
-			if reduced || budgetExhausted {
-				continue
-			}
-
-			// 1b. Try removing each single chunk (complement).
-			for i := 0; i < len(current) && !budgetExhausted; i += chunkSize {
-				end := i + chunkSize
-				if end > len(current) {
-					end = len(current)
-				}
-				comp := make([]shrinkStep, 0, len(current)-(end-i))
-				comp = append(comp, cloneShrinkSteps(current[:i])...)
-				comp = append(comp, cloneShrinkSteps(current[end:])...)
-				if len(comp) == 0 {
-					continue
-				}
-				ok, cj, res, err := testCand(comp, "shrunk")
-				if err != nil {
-					return nil, err
-				}
-				if ok {
-					current = comp
-					bestJ = cj
-					bestRes = res
-					if n > 2 {
-						n--
-					}
-					reduced = true
-					break
-				}
-			}
-			if reduced || budgetExhausted {
-				continue
-			}
-
-			if n >= len(current) {
-				break
-			}
-			n *= 2
-		}
+	if err := sr.shrinkSteps(); err != nil {
+		return nil, err
 	}
-
-	// Trim any trailing steps strictly after the failing step if present.
-	if len(current) > 1 && !budgetExhausted && bestRes.Seq != nil && len(bestRes.Steps) > 0 && len(bestRes.Steps) < len(current) {
-		prefix := cloneShrinkSteps(current[:len(bestRes.Steps)])
-		ok, cj, res, err := testCand(prefix, "shrunk")
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			current = prefix
-			bestJ = cj
-			bestRes = res
-		}
+	minimizedBatchRecords, err := sr.shrinkBatchRecords()
+	if err != nil {
+		return nil, err
 	}
-
-	// Phase 1b: Minimize unrelated records inside kafka-batch:<topic> JSON
-	// arrays using ddmin while updating Position to "<part>:<first>-<last>".
-	minimizedBatchRecords := false
-	if !budgetExhausted {
-		for si := range current {
-			if budgetExhausted {
-				break
-			}
-			if !strings.HasPrefix(current[si].v.input.Source, kafkaBatchSourcePrefix) {
-				continue
-			}
-			elems, ok := parseBatchRawElements(current[si].v.input.Data)
-			if !ok || len(elems) <= 1 {
-				continue
-			}
-			part := parseKafkaPartitionFromPos(current[si].v.input.Position, batchRecordsFromRaw(elems))
-			_, changed, err := ddminSlice(elems, func(sub []batchRawElem) (bool, error) {
-				if budgetExhausted || len(sub) == 0 {
-					return false, nil
-				}
-				cand := cloneShrinkSteps(current)
-				cand[si].v.input.Data = encodeBatchRawElements(sub)
-				cand[si].v.input.Position = formatBatchRawPosition(part, sub)
-				matched, cj, res, err := testCand(cand, "shrunk")
-				if err != nil {
-					return false, err
-				}
-				if matched {
-					current = cand
-					bestJ = cj
-					bestRes = res
-					return true, nil
-				}
-				return false, nil
-			})
-			if err != nil {
-				return nil, err
-			}
-			if changed {
-				minimizedBatchRecords = true
-			}
-		}
+	minimizedFaults, err := sr.shrinkGatewayFaults(collectHealthyGatewayResponses(origSteps))
+	if err != nil {
+		return nil, err
 	}
-
-	// Phase 2: Minimize redundant gateway faults (restore faulted gateway reads
-	// where a known healthy response exists for the same (gateway, request)).
-	minimizedFaults := false
-	if !budgetExhausted && len(healthyGatewayResponses) > 0 {
-		type faultSlot struct {
-			stepIdx int
-			readIdx int
-			resp    []byte
-		}
-		var slots []faultSlot
-		for si, s := range current {
-			for ri, r := range s.v.reads {
-				if r.Type == journal.TypeGateway && r.Error != "" {
-					if resp, ok := healthyGatewayResponses[gatewayReqKey(r.Gateway, r.Request)]; ok {
-						slots = append(slots, faultSlot{stepIdx: si, readIdx: ri, resp: resp})
-					}
-				}
-			}
-		}
-		for _, sl := range slots {
-			if budgetExhausted {
-				break
-			}
-			cand := cloneShrinkSteps(current)
-			cand[sl.stepIdx].v.reads[sl.readIdx].Error = ""
-			cand[sl.stepIdx].v.reads[sl.readIdx].Response = append([]byte(nil), sl.resp...)
-			ok, cj, res, err := testCand(cand, "shrunk")
-			if err != nil {
-				return nil, err
-			}
-			if ok {
-				current = cand
-				bestJ = cj
-				bestRes = res
-				minimizedFaults = true
-			}
-		}
+	minimizedClocks, err := sr.shrinkClocks()
+	if err != nil {
+		return nil, err
 	}
-
-	// Phase 3: Minimize redundant clock shifts / skews.
-	minimizedClocks := false
-	if !budgetExhausted {
-		firstClock, hasClock := firstClockNanos(current)
-		if hasClock && hasDistinctClocks(current) {
-			// 3a. Try flattening all clock reads to the initial clock value.
-			flat := cloneShrinkSteps(current)
-			for si := range flat {
-				for ri := range flat[si].v.reads {
-					if flat[si].v.reads[ri].Type == journal.TypeClock {
-						flat[si].v.reads[ri].UnixNanos = firstClock
-					}
-				}
-			}
-			ok, cj, res, err := testCand(flat, "shrunk")
-			if err != nil {
-				return nil, err
-			}
-			if ok {
-				current = flat
-				bestJ = cj
-				bestRes = res
-				minimizedClocks = true
-			} else {
-				// 3b. Try normalizing intra-step clock skews and backward cross-step skews per step.
-				var prevMax int64
-				hasPrev := false
-				for si := range current {
-					if budgetExhausted {
-						break
-					}
-					stepFirst := int64(0)
-					stepHas := false
-					stepHasMultiple := false
-					for _, r := range current[si].v.reads {
-						if r.Type == journal.TypeClock {
-							if !stepHas {
-								stepFirst = r.UnixNanos
-								stepHas = true
-							} else if r.UnixNanos != stepFirst {
-								stepHasMultiple = true
-							}
-						}
-					}
-					if stepHasMultiple {
-						cand := cloneShrinkSteps(current)
-						for ri := range cand[si].v.reads {
-							if cand[si].v.reads[ri].Type == journal.TypeClock {
-								cand[si].v.reads[ri].UnixNanos = stepFirst
-							}
-						}
-						ok, cj, res, err := testCand(cand, "shrunk")
-						if err != nil {
-							return nil, err
-						}
-						if ok {
-							current = cand
-							bestJ = cj
-							bestRes = res
-							minimizedClocks = true
-						}
-					}
-					if hasPrev && stepHas && stepFirst < prevMax {
-						cand := cloneShrinkSteps(current)
-						for ri := range cand[si].v.reads {
-							if cand[si].v.reads[ri].Type == journal.TypeClock {
-								cand[si].v.reads[ri].UnixNanos = prevMax
-							}
-						}
-						ok, cj, res, err := testCand(cand, "shrunk")
-						if err != nil {
-							return nil, err
-						}
-						if ok {
-							current = cand
-							bestJ = cj
-							bestRes = res
-							minimizedClocks = true
-						}
-					}
-					for _, r := range current[si].v.reads {
-						if r.Type == journal.TypeClock && (!hasPrev || r.UnixNanos > prevMax) {
-							prevMax = r.UnixNanos
-							hasPrev = true
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Phase 4: Optional payload field minimization (ShrinkFields: true).
-	minimizedFields := false
-	if opts.ShrinkFields && !budgetExhausted {
-		for si := range current {
-			if budgetExhausted {
-				break
-			}
-			if strings.HasPrefix(current[si].v.input.Source, kafkaBatchSourcePrefix) {
-				var recs []kafkaBatchRecord
-				if json.Unmarshal(current[si].v.input.Data, &recs) == nil && len(recs) > 0 {
-					for ri := range recs {
-						if budgetExhausted || recs[ri].ValueB64 == "" {
-							continue
-						}
-						rawVal, err := base64.StdEncoding.DecodeString(recs[ri].ValueB64)
-						if err != nil {
-							continue
-						}
-						root, ok := parseJSONNode(rawVal)
-						if !ok || root.kind != nodeObject || len(root.fields) == 0 {
-							continue
-						}
-						shrunkNode, changed, err := shrinkJSONNode(root, func(candNode *jsonNode) (bool, error) {
-							if budgetExhausted {
-								return false, nil
-							}
-							cand := cloneShrinkSteps(current)
-							candRecs := cloneKafkaBatchRecords(recs)
-							candRecs[ri].ValueB64 = base64.StdEncoding.EncodeToString(candNode.encode())
-							enc, mErr := json.Marshal(candRecs)
-							if mErr != nil {
-								return false, nil
-							}
-							cand[si].v.input.Data = enc
-							matched, cj, res, err := testCand(cand, "shrunk")
-							if err != nil {
-								return false, err
-							}
-							if matched {
-								current = cand
-								recs = candRecs
-								bestJ = cj
-								bestRes = res
-								return true, nil
-							}
-							return false, nil
-						})
-						if err != nil {
-							return nil, err
-						}
-						if changed && shrunkNode != nil {
-							minimizedFields = true
-						}
-					}
-				}
-				continue
-			}
-			root, ok := parseJSONNode(current[si].v.input.Data)
-			if !ok || root.kind != nodeObject || len(root.fields) == 0 {
-				continue
-			}
-			shrunkNode, changed, err := shrinkJSONNode(root, func(candNode *jsonNode) (bool, error) {
-				if budgetExhausted {
-					return false, nil
-				}
-				cand := cloneShrinkSteps(current)
-				cand[si].v.input.Data = candNode.encode()
-				matched, cj, res, err := testCand(cand, "shrunk")
-				if err != nil {
-					return false, err
-				}
-				if matched {
-					current = cand
-					bestJ = cj
-					bestRes = res
-					return true, nil
-				}
-				return false, nil
-			})
-			if err != nil {
-				return nil, err
-			}
-			if changed && shrunkNode != nil {
-				minimizedFields = true
-			}
-		}
+	minimizedFields, err := sr.shrinkFields()
+	if err != nil {
+		return nil, err
 	}
 
 	// Align final incident marker and mutation label cleanly on bestJ.
-	if len(current) > 0 {
-		incIdx := len(current) - 1
-		if bestRes != nil && bestRes.Seq != nil {
-			for i := range bestRes.Steps {
-				if bestRes.Steps[i].Seq == *bestRes.Seq && i < len(current) {
+	if len(sr.current) > 0 {
+		incIdx := len(sr.current) - 1
+		if sr.bestRes != nil && sr.bestRes.Seq != nil {
+			for i := range sr.bestRes.Steps {
+				if sr.bestRes.Steps[i].Seq == *sr.bestRes.Seq && i < len(sr.current) {
 					incIdx = i
 					break
 				}
 			}
 		}
-		for i := range current {
-			current[i].v.incident = i == incIdx
+		for i := range sr.current {
+			sr.current[i].v.incident = i == incIdx
 		}
-		mutationDesc := fmt.Sprintf("shrunk (%d→%d steps)", len(origSteps), len(current))
+		mutationDesc := fmt.Sprintf("shrunk (%d→%d steps)", len(origSteps), len(sr.current))
 		if j.Header.Meta.Variant != nil && j.Header.Meta.Variant.Mutation != "" && !strings.HasPrefix(j.Header.Meta.Variant.Mutation, "shrunk") {
-			mutationDesc = fmt.Sprintf("shrunk (%d→%d steps) from %s", len(origSteps), len(current), j.Header.Meta.Variant.Mutation)
+			mutationDesc = fmt.Sprintf("shrunk (%d→%d steps) from %s", len(origSteps), len(sr.current), j.Header.Meta.Variant.Mutation)
 		}
-		bestJ = buildCandidateJournal(current, mutationDesc)
+		sr.bestJ = sr.buildCandidateJournal(sr.current, mutationDesc)
 	}
 
-	causalRes, err := computeCausality(bestJ, current)
+	causalRes, err := sr.computeCausality(sr.bestJ)
 	if err != nil {
 		return nil, err
 	}
 
 	return &ShrinkResult{
-		Shrunk:                bestJ,
-		Result:                bestRes,
+		Shrunk:                sr.bestJ,
+		Result:                sr.bestRes,
 		Failure:               targetFailure,
 		OriginalSteps:         len(origSteps),
-		ShrunkSteps:           len(current),
+		ShrunkSteps:           len(sr.current),
 		OriginalRecords:       len(j.Records),
-		ShrunkRecords:         len(bestJ.Records),
-		Evaluations:           evalCount,
-		MinimizedSteps:        len(current) < len(origSteps),
+		ShrunkRecords:         len(sr.bestJ.Records),
+		Evaluations:           sr.evalCount,
+		MinimizedSteps:        len(sr.current) < len(origSteps),
 		MinimizedBatchRecords: minimizedBatchRecords,
 		MinimizedFaults:       minimizedFaults,
 		MinimizedClocks:       minimizedClocks,
@@ -992,33 +941,21 @@ func collectHealthyGatewayResponses(steps []*step) map[string][]byte {
 	return out
 }
 
-func firstClockNanos(steps []shrinkStep) (int64, bool) {
+func clockRangeSummary(steps []shrinkStep) (first int64, hasClock, hasDistinct bool) {
 	for _, s := range steps {
 		for _, r := range s.v.reads {
 			if r.Type == journal.TypeClock {
-				return r.UnixNanos, true
-			}
-		}
-	}
-	return 0, false
-}
-
-func hasDistinctClocks(steps []shrinkStep) bool {
-	var first int64
-	seen := false
-	for _, s := range steps {
-		for _, r := range s.v.reads {
-			if r.Type == journal.TypeClock {
-				if !seen {
+				if !hasClock {
 					first = r.UnixNanos
-					seen = true
+					hasClock = true
 				} else if r.UnixNanos != first {
-					return true
+					hasDistinct = true
+					return first, true, true
 				}
 			}
 		}
 	}
-	return false
+	return first, hasClock, false
 }
 
 func isAntiLobotomyFailure(targetFailure string, rules []kconfig.InvariantRule) bool {

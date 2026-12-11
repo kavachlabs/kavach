@@ -1,11 +1,9 @@
 package invariants
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -197,20 +195,17 @@ func (e *Evaluator) Stats() []RuleStat {
 			Kind:  r.Kind,
 			Cases: e.ruleCases[i],
 		}
-		if e.ruleStatus[i] == StatusViolated {
+		switch {
+		case e.ruleStatus[i] == StatusViolated:
 			st.Status = StatusViolated
 			st.Detail = e.ruleDetail[i]
-		} else if r.Kind == KindSometimes {
-			if e.ruleCases[i] > 0 {
-				st.Status = StatusHolds
-			} else {
-				st.Status = StatusNotExercised
-				st.Vacuous = true
-				st.Detail = fmt.Sprintf("sometimes condition never matched across %d step(s)", e.stepsSeen)
-			}
-		} else if e.ruleCases[i] > 0 {
+		case e.ruleCases[i] > 0:
 			st.Status = StatusHolds
-		} else {
+		case r.Kind == KindSometimes:
+			st.Status = StatusNotExercised
+			st.Vacuous = true
+			st.Detail = fmt.Sprintf("sometimes condition never matched across %d step(s)", e.stepsSeen)
+		default:
 			st.Status = StatusVacuous
 			st.Vacuous = true
 			st.Detail = fmt.Sprintf("rule evaluated 0 cases across %d step(s)", e.stepsSeen)
@@ -235,10 +230,7 @@ func (e *Evaluator) SetBaselineCounts(counts map[string]int) {
 // matches "<scheme>:<ruleSink>" (e.g., "events_charged_in_advance" matches
 // "kafka:events_charged_in_advance").
 func SinkMatches(outSink, ruleSink string) bool {
-	if ruleSink == "" || ruleSink == "*" {
-		return true
-	}
-	if outSink == ruleSink {
+	if ruleSink == "" || ruleSink == "*" || outSink == ruleSink {
 		return true
 	}
 	if !strings.Contains(ruleSink, ":") {
@@ -249,28 +241,48 @@ func SinkMatches(outSink, ruleSink string) bool {
 	return false
 }
 
-func ruleMatchesSink(r Rule, sink string) bool {
-	targets := r.TargetSinks()
-	if len(targets) == 0 {
+func matchesSinks(sinks []string, outSink string) bool {
+	if len(sinks) == 0 {
 		return true
 	}
-	for _, t := range targets {
-		if SinkMatches(sink, t) {
+	for _, t := range sinks {
+		if SinkMatches(outSink, t) {
 			return true
 		}
 	}
 	return false
 }
 
-func sinkLabel(r Rule) string {
-	targets := r.TargetSinks()
-	if len(targets) == 0 {
+func ruleMatchesSink(r Rule, sink string) bool {
+	return matchesSinks(r.TargetSinks(), sink)
+}
+
+func formatSinkList(sinks []string) string {
+	switch len(sinks) {
+	case 0:
 		return "any sink"
+	case 1:
+		return fmt.Sprintf("sink %q", sinks[0])
+	default:
+		return fmt.Sprintf("sinks %v", sinks)
 	}
-	if len(targets) == 1 {
-		return fmt.Sprintf("sink %q", targets[0])
+}
+
+func sinkLabel(r Rule) string {
+	return formatSinkList(r.TargetSinks())
+}
+
+func ruleField(r Rule, fallbackKey bool) string {
+	if r.Field != "" {
+		return r.Field
 	}
-	return fmt.Sprintf("sinks %v", targets)
+	if r.Expr != "" {
+		return r.Expr
+	}
+	if fallbackKey {
+		return r.Key
+	}
+	return ""
 }
 
 func (e *Evaluator) markViolatedLocked(idx int, v *Violation) *Violation {
@@ -308,8 +320,7 @@ func (e *Evaluator) CheckStep(s StepSnapshot) *Violation {
 	stepIdx := e.stepsSeen
 	e.stepsSeen++
 
-	curTimeNS := s.TimeNanos
-	curHasClock := s.HasClock
+	curTimeNS, curHasClock := s.TimeNanos, s.HasClock
 	if curHasClock {
 		e.lastTimeNS = curTimeNS
 		e.seenClock = true
@@ -325,40 +336,33 @@ func (e *Evaluator) CheckStep(s StepSnapshot) *Violation {
 	failed := s.Err != nil || s.Panicked
 
 	for i, r := range e.rules {
+		var v *Violation
 		switch r.Kind {
 		case KindAtMostOnceEmit:
 			err, cases := e.checkAtMostOnceLocked("rule:"+r.Name, r.TargetSinks(), r.Key, r.OnErrorEmitCount, s)
 			e.ruleCases[i] += cases
 			if err != nil {
-				return e.markViolatedLocked(i, &Violation{Name: r.Name, Kind: r.Kind, Detail: err.Error()})
+				v = &Violation{Name: r.Name, Kind: r.Kind, Detail: err.Error()}
 			}
 		case KindAntiLobotomy:
-			if failed {
-				continue
-			}
-			if v := e.checkAntiLobotomyStepLocked(i, r, s); v != nil {
-				return e.markViolatedLocked(i, v)
+			if !failed {
+				v = e.checkAntiLobotomyStepLocked(i, r, s)
 			}
 		case KindNonNegative:
-			if v := e.checkNonNegativeLocked(i, r, s); v != nil {
-				return e.markViolatedLocked(i, v)
-			}
+			v = e.checkNonNegativeLocked(i, r, s)
 		case KindConservation:
-			if v := e.checkConservationStepLocked(i, r, s, failed); v != nil {
-				return e.markViolatedLocked(i, v)
-			}
+			v = e.checkConservationStepLocked(i, r, s, failed)
 		case KindSometimes:
 			if matchSometimesStep(r, s) {
 				e.ruleCases[i]++
 			}
 		case KindEventually:
-			if v := e.checkEventuallyStepLocked(i, r, s, stepIdx, curTimeNS, curHasClock); v != nil {
-				return e.markViolatedLocked(i, v)
-			}
+			v = e.checkEventuallyStepLocked(i, r, s, stepIdx, curTimeNS, curHasClock)
 		case KindValueKeep:
-			if v := e.checkValueKeepStepLocked(i, r, s); v != nil {
-				return e.markViolatedLocked(i, v)
-			}
+			v = e.checkValueKeepStepLocked(i, r, s)
+		}
+		if v != nil {
+			return e.markViolatedLocked(i, v)
 		}
 	}
 	return nil
@@ -371,21 +375,19 @@ func (e *Evaluator) CheckSession() *Violation {
 	defer e.mu.Unlock()
 
 	for i, r := range e.rules {
+		var v *Violation
 		switch r.Kind {
 		case KindAntiLobotomy:
-			if v := e.checkAntiLobotomySessionLocked(i, r); v != nil {
-				return e.markViolatedLocked(i, v)
-			}
+			v = e.checkAntiLobotomySessionLocked(i, r)
 		case KindConservation:
 			if r.Key != "" {
-				if v := e.checkConservationEndLocked(i, r); v != nil {
-					return e.markViolatedLocked(i, v)
-				}
+				v = e.checkConservationEndLocked(i, r)
 			}
 		case KindEventually:
-			if v := e.checkEventuallyEndLocked(i, r); v != nil {
-				return e.markViolatedLocked(i, v)
-			}
+			v = e.checkEventuallyEndLocked(i, r)
+		}
+		if v != nil {
+			return e.markViolatedLocked(i, v)
 		}
 	}
 	return nil
@@ -398,43 +400,35 @@ func (e *Evaluator) checkAtMostOnceLocked(bucketKey string, sinks []string, keyE
 		e.seenByRule[bucketKey] = seen
 	}
 
-	matches := func(outSink string) bool {
-		if len(sinks) == 0 {
-			return true
-		}
-		for _, want := range sinks {
-			if SinkMatches(outSink, want) {
-				return true
-			}
-		}
-		return false
-	}
-
 	matchingCount := 0
 	cases := 0
 	var dupErr error
+	recordKey := func(sink, ks, keyDesc string) {
+		cases++
+		ck := sink + "\x00" + ks
+		if prevSeq, exists := seen[ck]; exists {
+			if dupErr == nil {
+				if keyDesc != "" {
+					dupErr = fmt.Errorf("duplicate emit to sink %q for key %q=%q (already emitted at step %d)", sink, keyDesc, ks, prevSeq)
+				} else {
+					dupErr = fmt.Errorf("duplicate emit to sink %q (already emitted at step %d)", sink, prevSeq)
+				}
+			}
+		} else {
+			seen[ck] = s.Seq
+		}
+	}
+
 	for _, out := range s.Outputs {
-		if !matches(out.Sink) {
+		if !matchesSinks(sinks, out.Sink) {
 			continue
 		}
 		matchingCount++
 		if keyExpr != "" {
-			vals := extractJSONValues(out.Data, keyExpr)
-			if len(vals) > 0 {
+			if vals := extractJSONValues(out.Data, keyExpr); len(vals) > 0 {
 				for _, val := range vals {
-					ks := formatJSONKey(val)
-					if ks == "" {
-						continue
-					}
-					cases++
-					ck := out.Sink + "\x00" + ks
-					if prevSeq, exists := seen[ck]; exists {
-						if dupErr == nil {
-							dupErr = fmt.Errorf("duplicate emit to sink %q for key %q=%q (already emitted at step %d)",
-								out.Sink, keyExpr, ks, prevSeq)
-						}
-					} else {
-						seen[ck] = s.Seq
+					if ks := formatJSONKey(val); ks != "" {
+						recordKey(out.Sink, ks, keyExpr)
 					}
 				}
 				continue
@@ -447,15 +441,7 @@ func (e *Evaluator) checkAtMostOnceLocked(bucketKey string, sinks []string, keyE
 		if ks == "" {
 			ks = string(out.Data)
 		}
-		cases++
-		ck := out.Sink + "\x00" + ks
-		if prevSeq, exists := seen[ck]; exists {
-			if dupErr == nil {
-				dupErr = fmt.Errorf("duplicate emit to sink %q (already emitted at step %d)", out.Sink, prevSeq)
-			}
-		} else {
-			seen[ck] = s.Seq
-		}
+		recordKey(out.Sink, ks, "")
 	}
 
 	if (s.Err != nil || s.Panicked) && onErrorLimit != nil {
@@ -474,55 +460,62 @@ func (e *Evaluator) checkAtMostOnceLocked(bucketKey string, sinks []string, keyE
 	return dupErr, cases
 }
 
+func minRatioOf(r Rule) float64 {
+	if r.MinRatioVsBaseline != nil {
+		return *r.MinRatioVsBaseline
+	}
+	return 1.0
+}
+
+func checkAntiLobotomyRatio(r Rule, subject string, got, base int, totalWord bool) *Violation {
+	minRatio := minRatioOf(r)
+	ratio := float64(got) / float64(base)
+	if ratio+1e-9 >= minRatio {
+		return nil
+	}
+	noun := "output(s)"
+	if totalWord {
+		noun = "total output(s)"
+	}
+	prefix := ""
+	if subject != "" {
+		prefix = subject + " "
+	}
+	return &Violation{
+		Name:   r.Name,
+		Kind:   r.Kind,
+		Detail: fmt.Sprintf("%semitted %d %s vs baseline %d (ratio %.2f < min %.2f)", prefix, got, noun, base, ratio, minRatio),
+	}
+}
+
+func countOutputsMatching(outs []Output, wantSink string) int {
+	n := 0
+	for _, o := range outs {
+		if SinkMatches(o.Sink, wantSink) {
+			n++
+		}
+	}
+	return n
+}
+
 func (e *Evaluator) checkAntiLobotomyStepLocked(idx int, r Rule, s StepSnapshot) *Violation {
 	if len(s.BaselineOutputs) == 0 {
 		return nil
 	}
-	minRatio := 1.0
-	if r.MinRatioVsBaseline != nil {
-		minRatio = *r.MinRatioVsBaseline
-	}
 	sinks := r.TargetSinks()
 	if len(sinks) == 0 {
-		base := len(s.BaselineOutputs)
-		got := len(s.Outputs)
 		e.ruleCases[idx]++
-		ratio := float64(got) / float64(base)
-		if ratio+1e-9 < minRatio {
-			return &Violation{
-				Name: r.Name,
-				Kind: r.Kind,
-				Detail: fmt.Sprintf("step %d emitted %d total output(s) vs baseline %d (ratio %.2f < min %.2f)",
-					s.Seq, got, base, ratio, minRatio),
-			}
-		}
-		return nil
+		return checkAntiLobotomyRatio(r, fmt.Sprintf("step %d", s.Seq), len(s.Outputs), len(s.BaselineOutputs), true)
 	}
 	for _, wantSink := range sinks {
-		base := 0
-		for _, o := range s.BaselineOutputs {
-			if SinkMatches(o.Sink, wantSink) {
-				base++
-			}
-		}
+		base := countOutputsMatching(s.BaselineOutputs, wantSink)
 		if base == 0 {
 			continue
 		}
 		e.ruleCases[idx]++
-		got := 0
-		for _, o := range s.Outputs {
-			if SinkMatches(o.Sink, wantSink) {
-				got++
-			}
-		}
-		ratio := float64(got) / float64(base)
-		if ratio+1e-9 < minRatio {
-			return &Violation{
-				Name: r.Name,
-				Kind: r.Kind,
-				Detail: fmt.Sprintf("step %d sink %q emitted %d output(s) vs baseline %d (ratio %.2f < min %.2f)",
-					s.Seq, wantSink, got, base, ratio, minRatio),
-			}
+		got := countOutputsMatching(s.Outputs, wantSink)
+		if v := checkAntiLobotomyRatio(r, fmt.Sprintf("step %d sink %q", s.Seq, wantSink), got, base, false); v != nil {
+			return v
 		}
 	}
 	return nil
@@ -531,10 +524,6 @@ func (e *Evaluator) checkAntiLobotomyStepLocked(idx int, r Rule, s StepSnapshot)
 func (e *Evaluator) checkAntiLobotomySessionLocked(idx int, r Rule) *Violation {
 	if len(e.baselineBySink) == 0 {
 		return nil
-	}
-	minRatio := 1.0
-	if r.MinRatioVsBaseline != nil {
-		minRatio = *r.MinRatioVsBaseline
 	}
 	sinks := r.TargetSinks()
 	if len(sinks) > 0 {
@@ -545,14 +534,8 @@ func (e *Evaluator) checkAntiLobotomySessionLocked(idx int, r Rule) *Violation {
 			}
 			e.ruleCases[idx]++
 			gotCount := countMatchingSinks(e.emittedBySink, wantSink)
-			ratio := float64(gotCount) / float64(baseCount)
-			if ratio+1e-9 < minRatio {
-				return &Violation{
-					Name: r.Name,
-					Kind: r.Kind,
-					Detail: fmt.Sprintf("sink %q emitted %d output(s) vs baseline %d (ratio %.2f < min %.2f)",
-						wantSink, gotCount, baseCount, ratio, minRatio),
-				}
+			if v := checkAntiLobotomyRatio(r, fmt.Sprintf("sink %q", wantSink), gotCount, baseCount, false); v != nil {
+				return v
 			}
 		}
 		return nil
@@ -568,27 +551,13 @@ func (e *Evaluator) checkAntiLobotomySessionLocked(idx int, r Rule) *Violation {
 		if e.ruleCases[idx] == 0 {
 			e.ruleCases[idx] = 1
 		}
-		ratio := float64(totalGot) / float64(totalBase)
-		if ratio+1e-9 < minRatio {
-			return &Violation{
-				Name: r.Name,
-				Kind: r.Kind,
-				Detail: fmt.Sprintf("emitted %d total output(s) vs baseline %d (ratio %.2f < min %.2f)",
-					totalGot, totalBase, ratio, minRatio),
-			}
-		}
+		return checkAntiLobotomyRatio(r, "", totalGot, totalBase, true)
 	}
 	return nil
 }
 
 func (e *Evaluator) checkNonNegativeLocked(idx int, r Rule, s StepSnapshot) *Violation {
-	field := r.Field
-	if field == "" {
-		field = r.Expr
-	}
-	if field == "" {
-		field = r.Key
-	}
+	field := ruleField(r, true)
 	if field == "" {
 		return nil
 	}
@@ -615,10 +584,7 @@ func (e *Evaluator) checkNonNegativeLocked(idx int, r Rule, s StepSnapshot) *Vio
 }
 
 func (e *Evaluator) checkConservationStepLocked(idx int, r Rule, s StepSnapshot, failed bool) *Violation {
-	field := r.Field
-	if field == "" {
-		field = r.Expr
-	}
+	field := ruleField(r, false)
 	if field == "" {
 		return nil
 	}
@@ -636,14 +602,12 @@ func (e *Evaluator) checkConservationStepLocked(idx int, r Rule, s StepSnapshot,
 				continue
 			}
 			for _, dv := range extractJSONValues(out.Data, field) {
-				num, ok := toFloat64(dv)
-				if !ok {
-					continue
+				if num, ok := toFloat64(dv); ok {
+					e.groupSums[idx][groupKey] += num
+					e.groupSeqs[idx][groupKey] = s.Seq
+					e.groupCount[idx][groupKey]++
+					e.ruleCases[idx]++
 				}
-				e.groupSums[idx][groupKey] += num
-				e.groupSeqs[idx][groupKey] = s.Seq
-				e.groupCount[idx][groupKey]++
-				e.ruleCases[idx]++
 			}
 		}
 		return nil
@@ -651,19 +615,16 @@ func (e *Evaluator) checkConservationStepLocked(idx int, r Rule, s StepSnapshot,
 	if failed {
 		return nil
 	}
-	sum := 0.0
-	count := 0
+	sum, count := 0.0, 0
 	for _, out := range s.Outputs {
 		if !ruleMatchesSink(r, out.Sink) {
 			continue
 		}
 		for _, dv := range extractJSONValues(out.Data, field) {
-			num, ok := toFloat64(dv)
-			if !ok {
-				continue
+			if num, ok := toFloat64(dv); ok {
+				sum += num
+				count++
 			}
-			sum += num
-			count++
 		}
 	}
 	e.ruleCases[idx] += count
@@ -681,21 +642,19 @@ func (e *Evaluator) checkConservationEndLocked(idx int, r Rule) *Violation {
 	var best *Violation
 	var bestSeq uint64
 	for gk, sum := range e.groupSums[idx] {
-		if e.groupCount[idx][gk] == 0 {
+		if e.groupCount[idx][gk] == 0 || math.Abs(sum) <= 1e-9 {
 			continue
 		}
-		if math.Abs(sum) > 1e-9 {
-			seq := e.groupSeqs[idx][gk]
-			v := &Violation{
-				Name: r.Name,
-				Kind: r.Kind,
-				Detail: fmt.Sprintf("conservation violated on %s for %s=%s field %s: sum of %d delta(s) = %g (want 0)",
-					sinkLabel(r), r.Key, gk, r.Field, e.groupCount[idx][gk], sum),
-			}
-			if best == nil || seq < bestSeq || (seq == bestSeq && v.Detail < best.Detail) {
-				best = v
-				bestSeq = seq
-			}
+		seq := e.groupSeqs[idx][gk]
+		v := &Violation{
+			Name: r.Name,
+			Kind: r.Kind,
+			Detail: fmt.Sprintf("conservation violated on %s for %s=%s field %s: sum of %d delta(s) = %g (want 0)",
+				sinkLabel(r), r.Key, gk, r.Field, e.groupCount[idx][gk], sum),
+		}
+		if best == nil || seq < bestSeq || (seq == bestSeq && v.Detail < best.Detail) {
+			best = v
+			bestSeq = seq
 		}
 	}
 	return best
@@ -748,8 +707,7 @@ func eventuallyExpiredReason(r Rule, a eventuallyAnchor, stepIdx int, curTimeNS 
 	}
 	if r.WithinMS > 0 && a.hasClock && curHasClock {
 		elapsedNS := curTimeNS - a.timeNS
-		limitNS := r.WithinMS * int64(time.Millisecond)
-		if elapsedNS > limitNS {
+		if elapsedNS > r.WithinMS*int64(time.Millisecond) {
 			return fmt.Sprintf("exceeded within_ms=%d (%dms elapsed)", r.WithinMS, elapsedNS/int64(time.Millisecond))
 		}
 	}
@@ -757,10 +715,7 @@ func eventuallyExpiredReason(r Rule, a eventuallyAnchor, stepIdx int, curTimeNS 
 }
 
 func (e *Evaluator) checkValueKeepStepLocked(idx int, r Rule, s StepSnapshot) *Violation {
-	field := r.Field
-	if field == "" {
-		field = r.Expr
-	}
+	field := ruleField(r, false)
 	if field == "" {
 		return nil
 	}
@@ -769,7 +724,7 @@ func (e *Evaluator) checkValueKeepStepLocked(idx int, r Rule, s StepSnapshot) *V
 		if !ruleMatchesSink(r, out.Sink) {
 			continue
 		}
-		var groupKey string
+		groupKey := "<global>"
 		if r.Key != "" {
 			keyVals := extractJSONValues(out.Data, r.Key)
 			if len(keyVals) == 0 {
@@ -779,23 +734,15 @@ func (e *Evaluator) checkValueKeepStepLocked(idx int, r Rule, s StepSnapshot) *V
 			if groupKey == "" {
 				continue
 			}
-		} else {
-			if !json.Valid(out.Data) {
-				continue
-			}
-			groupKey = "<global>"
+		} else if !json.Valid(out.Data) {
+			continue
 		}
 		fieldVals := extractJSONValues(out.Data, field)
 		if len(fieldVals) == 0 {
 			entry, exists := state[groupKey]
 			if exists && r.OnceSet {
 				e.ruleCases[idx]++
-				entry.hops = append(entry.hops, valueKeepHop{
-					seq:     s.Seq,
-					sink:    out.Sink,
-					present: false,
-					value:   "<absent>",
-				})
+				entry.hops = append(entry.hops, valueKeepHop{seq: s.Seq, sink: out.Sink, value: "<absent>"})
 				return &Violation{
 					Name: r.Name,
 					Kind: r.Kind,
@@ -807,41 +754,20 @@ func (e *Evaluator) checkValueKeepStepLocked(idx int, r Rule, s StepSnapshot) *V
 		}
 		e.ruleCases[idx]++
 		canon, disp := canonicalJSONValue(fieldVals[0])
+		hop := valueKeepHop{seq: s.Seq, sink: out.Sink, present: true, value: disp}
 		entry, exists := state[groupKey]
 		if !exists {
-			entry = &valueKeepEntry{
-				canonical: canon,
-				display:   disp,
-				hops: []valueKeepHop{{
-					seq:     s.Seq,
-					sink:    out.Sink,
-					present: true,
-					value:   disp,
-				}},
-			}
+			entry = &valueKeepEntry{canonical: canon, display: disp, hops: []valueKeepHop{hop}}
 			state[groupKey] = entry
-			if r.Value != "" && !valueMatchesExpected(fieldVals[0], disp, r.Value) {
+		} else {
+			entry.hops = append(entry.hops, hop)
+			if canon != entry.canonical {
 				return &Violation{
 					Name: r.Name,
 					Kind: r.Kind,
-					Detail: fmt.Sprintf("value_keep violated on %s field %s: expected %q, got %s (lineage: %s)",
-						formatValueKeepKeyLabel(r.Key, groupKey), field, r.Value, disp, formatValueKeepLineage(entry.hops)),
+					Detail: fmt.Sprintf("value_keep violated on %s field %s: silently mutated from %s to %s (lineage: %s)",
+						formatValueKeepKeyLabel(r.Key, groupKey), field, entry.display, disp, formatValueKeepLineage(entry.hops)),
 				}
-			}
-			continue
-		}
-		entry.hops = append(entry.hops, valueKeepHop{
-			seq:     s.Seq,
-			sink:    out.Sink,
-			present: true,
-			value:   disp,
-		})
-		if canon != entry.canonical {
-			return &Violation{
-				Name: r.Name,
-				Kind: r.Kind,
-				Detail: fmt.Sprintf("value_keep violated on %s field %s: silently mutated from %s to %s (lineage: %s)",
-					formatValueKeepKeyLabel(r.Key, groupKey), field, entry.display, disp, formatValueKeepLineage(entry.hops)),
 			}
 		}
 		if r.Value != "" && !valueMatchesExpected(fieldVals[0], disp, r.Value) {
@@ -879,460 +805,4 @@ func countMatchingSinks(counts map[string]int, wantSink string) int {
 		}
 	}
 	return total
-}
-
-// --- Pattern matching for sometimes and eventually (matching replay/invariants.go) ---
-
-func matchSometimesStep(r Rule, s StepSnapshot) bool {
-	if r.Match != "" {
-		return matchRulePatternStep(r, r.Match, s)
-	}
-	if r.Expr != "" {
-		return matchRulePatternStep(r, r.Expr, s)
-	}
-	if r.Field != "" {
-		for _, o := range s.Outputs {
-			if !ruleMatchesSink(r, o.Sink) {
-				continue
-			}
-			if matchFieldAndValue(o.Data, r.Field, r.Value) {
-				return true
-			}
-		}
-		if len(r.TargetSinks()) == 0 && s.Input != nil && matchFieldAndValue(s.Input.Data, r.Field, r.Value) {
-			return true
-		}
-		return false
-	}
-	if r.Target != "" {
-		return matchRulePatternStep(r, r.Target, s)
-	}
-	if len(r.TargetSinks()) > 0 {
-		for _, o := range s.Outputs {
-			if ruleMatchesSink(r, o.Sink) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func matchFieldAndValue(data []byte, field, expected string) bool {
-	vals := extractJSONValues(data, field)
-	if len(vals) == 0 {
-		return false
-	}
-	for _, v := range vals {
-		if expected == "" {
-			if v != nil {
-				return true
-			}
-			continue
-		}
-		_, disp := canonicalJSONValue(v)
-		if valueMatchesExpected(v, disp, expected) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchRulePatternStep(r Rule, pattern string, s StepSnapshot) bool {
-	pattern = strings.TrimSpace(pattern)
-	if pattern == "" {
-		return false
-	}
-	hasInputPrefix := strings.HasPrefix(pattern, "input:")
-	hasOutputPrefix := strings.HasPrefix(pattern, "output:")
-
-	if !hasInputPrefix {
-		for _, o := range s.Outputs {
-			if !ruleMatchesSink(r, o.Sink) {
-				continue
-			}
-			if matchExpr(pattern, o.Sink, o.Data, false) {
-				return true
-			}
-		}
-	}
-	if !hasOutputPrefix && s.Input != nil {
-		if matchExpr(pattern, s.Input.Source, s.Input.Data, true) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchExpr(expr, sink string, data []byte, isInput bool) bool {
-	expr = strings.TrimSpace(expr)
-	if expr == "" {
-		return false
-	}
-	if strings.HasPrefix(expr, "input:") {
-		if !isInput {
-			return false
-		}
-		expr = strings.TrimSpace(strings.TrimPrefix(expr, "input:"))
-	} else if strings.HasPrefix(expr, "output:") {
-		if isInput {
-			return false
-		}
-		expr = strings.TrimSpace(strings.TrimPrefix(expr, "output:"))
-	}
-
-	if clauses := splitLogicalExpr(expr, "||"); len(clauses) > 1 {
-		for _, cl := range clauses {
-			if matchExpr(cl, sink, data, isInput) {
-				return true
-			}
-		}
-		return false
-	}
-	if clauses := splitLogicalExpr(expr, "&&"); len(clauses) > 1 {
-		for _, cl := range clauses {
-			if !matchExpr(cl, sink, data, isInput) {
-				return false
-			}
-		}
-		return true
-	}
-
-	if !isInput && strings.HasPrefix(expr, "sink:") && !strings.ContainsAny(expr, " \t=<>!") {
-		return SinkMatches(sink, strings.TrimPrefix(expr, "sink:"))
-	}
-
-	if lhs, op, rhs, ok := splitComparisonExpr(expr); ok {
-		vals := extractJSONValues(data, lhs)
-		if len(vals) == 0 {
-			return false
-		}
-		for _, v := range vals {
-			if evalComparison(v, op, rhs) {
-				return true
-			}
-		}
-		return false
-	}
-
-	if strings.HasPrefix(expr, "$.") || strings.HasPrefix(expr, "$[") {
-		for _, v := range extractJSONValues(data, expr) {
-			if v == nil {
-				continue
-			}
-			if b, ok := v.(bool); ok {
-				if b {
-					return true
-				}
-				continue
-			}
-			return true
-		}
-		return false
-	}
-
-	if !isInput && !strings.ContainsAny(expr, " \t=<>!$") && SinkMatches(sink, expr) {
-		return true
-	}
-	if !strings.ContainsAny(expr, " \t=<>!") {
-		for _, v := range extractJSONValues(data, expr) {
-			if v == nil {
-				continue
-			}
-			if b, ok := v.(bool); ok {
-				if b {
-					return true
-				}
-				continue
-			}
-			return true
-		}
-	}
-	return bytes.Contains(data, []byte(expr))
-}
-
-func splitLogicalExpr(s, sep string) []string {
-	var parts []string
-	inSingle, inDouble, escaped := false, false, false
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inDouble {
-			if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		if c == '"' {
-			inDouble = true
-			continue
-		}
-		if c == '\'' {
-			inSingle = true
-			continue
-		}
-		if strings.HasPrefix(s[i:], sep) {
-			parts = append(parts, strings.TrimSpace(s[start:i]))
-			i += len(sep) - 1
-			start = i + 1
-		}
-	}
-	if len(parts) == 0 {
-		return nil
-	}
-	parts = append(parts, strings.TrimSpace(s[start:]))
-	return parts
-}
-
-func splitComparisonExpr(s string) (lhs, op, rhs string, ok bool) {
-	ops := []string{"==", "!=", ">=", "<=", ">", "<"}
-	inSingle, inDouble, escaped := false, false, false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inDouble {
-			if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		if c == '"' {
-			inDouble = true
-			continue
-		}
-		if c == '\'' {
-			inSingle = true
-			continue
-		}
-		for _, candidateOp := range ops {
-			if strings.HasPrefix(s[i:], candidateOp) {
-				l := strings.TrimSpace(s[:i])
-				r := strings.TrimSpace(s[i+len(candidateOp):])
-				if l != "" && r != "" {
-					return l, candidateOp, r, true
-				}
-			}
-		}
-	}
-	return "", "", "", false
-}
-
-func evalComparison(val any, op, rawRHS string) bool {
-	rhs := unquoteExprLiteral(rawRHS)
-	if op == "==" || op == "!=" {
-		eq := false
-		switch {
-		case val == nil:
-			eq = strings.EqualFold(rhs, "null")
-		case isBoolVal(val):
-			b, _ := val.(bool)
-			eq = strings.EqualFold(rhs, strconv.FormatBool(b))
-		default:
-			if lf, lok := toFloat64(val); lok {
-				if rf, rok := strconv.ParseFloat(rhs, 64); rok == nil {
-					eq = math.Abs(lf-rf) <= 1e-9
-					break
-				}
-			}
-			eq = formatJSONKey(val) == rhs
-		}
-		if op == "==" {
-			return eq
-		}
-		return !eq
-	}
-	lf, lok := toFloat64(val)
-	rf, rok := strconv.ParseFloat(rhs, 64)
-	if !lok || rok != nil {
-		return false
-	}
-	switch op {
-	case ">":
-		return lf > rf
-	case ">=":
-		return lf >= rf
-	case "<":
-		return lf < rf
-	case "<=":
-		return lf <= rf
-	default:
-		return false
-	}
-}
-
-func isBoolVal(v any) bool {
-	_, ok := v.(bool)
-	return ok
-}
-
-func unquoteExprLiteral(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			if u, err := strconv.Unquote(s); err == nil {
-				return u
-			}
-			return s[1 : len(s)-1]
-		}
-	}
-	return s
-}
-
-func extractJSONValues(data []byte, path string) []any {
-	tokens := parsePathTokens(path)
-	if len(tokens) == 0 || len(data) == 0 {
-		return nil
-	}
-	var root any
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil {
-		return nil
-	}
-	cur := []any{root}
-	for _, tok := range tokens {
-		var next []any
-		for _, node := range cur {
-			switch tok.kind {
-			case tokField:
-				if m, ok := node.(map[string]any); ok {
-					if v, exists := m[tok.field]; exists {
-						next = append(next, v)
-					}
-				}
-			case tokIndex:
-				if arr, ok := node.([]any); ok && tok.index >= 0 && tok.index < len(arr) {
-					next = append(next, arr[tok.index])
-				}
-			case tokWildcard:
-				if arr, ok := node.([]any); ok {
-					next = append(next, arr...)
-				} else if m, ok := node.(map[string]any); ok {
-					for _, v := range m {
-						next = append(next, v)
-					}
-				}
-			}
-		}
-		if len(next) == 0 {
-			return nil
-		}
-		cur = next
-	}
-	return cur
-}
-
-func formatJSONKey(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return x
-	case json.Number:
-		return x.String()
-	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case bool:
-		return strconv.FormatBool(x)
-	default:
-		b, err := json.Marshal(x)
-		if err != nil {
-			return fmt.Sprint(x)
-		}
-		return string(b)
-	}
-}
-
-func toFloat64(v any) (float64, bool) {
-	switch x := v.(type) {
-	case json.Number:
-		f, err := x.Float64()
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return 0, false
-		}
-		return f, true
-	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return 0, false
-		}
-		return x, true
-	case int64:
-		return float64(x), true
-	case int:
-		return float64(x), true
-	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return 0, false
-		}
-		return f, true
-	default:
-		return 0, false
-	}
-}
-
-func canonicalJSONValue(v any) (canonical string, display string) {
-	switch x := v.(type) {
-	case nil:
-		return "null", "null"
-	case string:
-		return "s:" + x, strconv.Quote(x)
-	case json.Number:
-		if f, err := x.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return "n:" + strconv.FormatFloat(f, 'g', -1, 64), x.String()
-		}
-		return "n:" + x.String(), x.String()
-	case float64:
-		if !math.IsNaN(x) && !math.IsInf(x, 0) {
-			s := strconv.FormatFloat(x, 'g', -1, 64)
-			return "n:" + s, s
-		}
-		s := strconv.FormatFloat(x, 'f', -1, 64)
-		return "n:" + s, s
-	case bool:
-		b := strconv.FormatBool(x)
-		return "b:" + b, b
-	default:
-		raw, err := json.Marshal(x)
-		if err != nil {
-			s := fmt.Sprint(x)
-			return "o:" + s, s
-		}
-		return "j:" + string(raw), string(raw)
-	}
-}
-
-func valueMatchesExpected(raw any, display, expected string) bool {
-	if s, ok := raw.(string); ok && s == expected {
-		return true
-	}
-	if display == expected {
-		return true
-	}
-	if formatJSONKey(raw) == expected {
-		return true
-	}
-	return false
 }

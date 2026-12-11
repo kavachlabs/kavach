@@ -327,24 +327,11 @@ func checkMessageClaims(mops []msgOp, claims map[string]bool) []HistoryAnomaly {
 	if claims[ClaimNoLoss] {
 		for _, id := range idOrder {
 			tr := byID[id]
-			var okSend *msgOp
-			for i := range tr.sends {
-				if tr.sends[i].paired.kind == HistoryKindOK {
-					okSend = &tr.sends[i]
-					break
-				}
-			}
+			okSend := firstOKMsgOp(tr.sends)
 			if okSend == nil {
 				continue
 			}
-			delivered := false
-			for _, d := range tr.delivers {
-				if d.paired.kind == HistoryKindOK {
-					delivered = true
-					break
-				}
-			}
-			if !delivered {
+			if firstOKMsgOp(tr.delivers) == nil {
 				anomalies = append(anomalies, HistoryAnomaly{
 					Kind:      ClaimNoLoss,
 					Key:       tr.key,
@@ -391,15 +378,7 @@ func checkMessageClaims(mops []msgOp, claims map[string]bool) []HistoryAnomaly {
 	if claims[ClaimNoRedeliveryAfterAck] {
 		for _, id := range idOrder {
 			tr := byID[id]
-			var firstAck *msgOp
-			for i := range tr.acks {
-				if tr.acks[i].paired.kind == HistoryKindOK {
-					if firstAck == nil || tr.acks[i].paired.endPos < firstAck.paired.endPos {
-						cp := tr.acks[i]
-						firstAck = &cp
-					}
-				}
-			}
+			firstAck := earliestOKMsgOp(tr.acks, true)
 			if firstAck == nil {
 				continue
 			}
@@ -436,25 +415,11 @@ func checkMessageClaims(mops []msgOp, claims map[string]bool) []HistoryAnomaly {
 			if tr.key == "" {
 				continue
 			}
-			var okSend *msgOp
-			for i := range tr.sends {
-				if tr.sends[i].paired.kind == HistoryKindOK {
-					okSend = &tr.sends[i]
-					break
-				}
-			}
+			okSend := firstOKMsgOp(tr.sends)
 			if okSend == nil {
 				continue
 			}
-			var firstDel *msgOp
-			for i := range tr.delivers {
-				if tr.delivers[i].paired.kind == HistoryKindOK {
-					if firstDel == nil || tr.delivers[i].paired.startPos < firstDel.paired.startPos {
-						cp := tr.delivers[i]
-						firstDel = &cp
-					}
-				}
-			}
+			firstDel := earliestOKMsgOp(tr.delivers, false)
 			if firstDel == nil {
 				continue
 			}
@@ -583,4 +548,29 @@ func mergePairedWitness(ops ...pairedOp) ([]HistoryEvent, []int, []string) {
 		return events[i].Position < events[j].Position
 	})
 	return events, opsIdx, dedupStrings(procs)
+}
+
+func firstOKMsgOp(ops []msgOp) *msgOp {
+	for i := range ops {
+		if ops[i].paired.kind == HistoryKindOK {
+			return &ops[i]
+		}
+	}
+	return nil
+}
+
+func earliestOKMsgOp(ops []msgOp, byEnd bool) *msgOp {
+	var best *msgOp
+	for i := range ops {
+		if ops[i].paired.kind != HistoryKindOK {
+			continue
+		}
+		if best == nil ||
+			(byEnd && ops[i].paired.endPos < best.paired.endPos) ||
+			(!byEnd && ops[i].paired.startPos < best.paired.startPos) {
+			cp := ops[i]
+			best = &cp
+		}
+	}
+	return best
 }

@@ -250,11 +250,11 @@ func AnalyzeCausality(j *journal.Journal, replayFn ReplayFunc, opts CausalityOpt
 		return nil, errors.New("kavach: AnalyzeCausality requires a non-nil replayFn")
 	}
 
-	declRules, sinks, err := resolveExploreInvariants(opts.InvariantsPath, opts.Invariants, nil)
+	declRules, sinks, err := resolveInvariantsAndSinks(opts.InvariantsPath, opts.Invariants, nil)
 	if err != nil {
 		return nil, err
 	}
-	ignoreFieldsBySink := collectSinkIgnoreFields(declRules)
+	ignoreFieldsBySink := CollectIgnoreFieldsBySink(declRules)
 
 	snap, env, origSteps, err := variantSource(j)
 	if err != nil {

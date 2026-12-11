@@ -1127,14 +1127,29 @@ func tarjanSCC(n int, adj [][]elleEdge) [][]int {
 	return sccs
 }
 
-func shortestCycleInSubgraph(n int, edges []elleEdge, allow func(elleEdge) bool) []elleEdge {
+func buildElleAdj(n int, edges []elleEdge, allow func(elleEdge) bool) [][]elleEdge {
 	adj := make([][]elleEdge, n)
 	for _, e := range edges {
-		if allow(e) {
+		if allow == nil || allow(e) {
 			adj[e.from] = append(adj[e.from], e)
 		}
 	}
-	sccs := tarjanSCC(n, adj)
+	return adj
+}
+
+func reverseElleEdges(edges []elleEdge) {
+	for i, j := 0, len(edges)-1; i < j; i, j = i+1, j-1 {
+		edges[i], edges[j] = edges[j], edges[i]
+	}
+}
+
+func shortestCycleWithReturn(
+	n int,
+	sccAdj, returnAdj [][]elleEdge,
+	startAllow func(elleEdge) bool,
+	allowSelfLoop bool,
+) []elleEdge {
+	sccs := tarjanSCC(n, sccAdj)
 	var best []elleEdge
 
 	for _, scc := range sccs {
@@ -1145,15 +1160,15 @@ func shortestCycleInSubgraph(n int, edges []elleEdge, allow func(elleEdge) bool)
 		for _, v := range scc {
 			inSCC[v] = true
 		}
-		for _, start := range scc {
-			for _, e := range adj[start] {
-				if !inSCC[e.to] {
+		for _, u := range scc {
+			for _, e := range sccAdj[u] {
+				if !inSCC[e.to] || (startAllow != nil && !startAllow(e)) {
 					continue
 				}
-				if e.to == start {
+				if allowSelfLoop && e.to == u {
 					return []elleEdge{e}
 				}
-				rest := bfsShortestReturn(n, adj, inSCC, e.to, start, maxLenLimit(best, 1))
+				rest := bfsShortestReturn(n, returnAdj, inSCC, e.to, u, maxLenLimit(best, 1))
 				if len(rest) > 0 {
 					cand := append([]elleEdge{e}, rest...)
 					if len(best) == 0 || len(cand) < len(best) {
@@ -1164,91 +1179,27 @@ func shortestCycleInSubgraph(n int, edges []elleEdge, allow func(elleEdge) bool)
 		}
 	}
 	return best
+}
+
+func shortestCycleInSubgraph(n int, edges []elleEdge, allow func(elleEdge) bool) []elleEdge {
+	adj := buildElleAdj(n, edges, allow)
+	return shortestCycleWithReturn(n, adj, adj, nil, true)
 }
 
 func shortestG1cCycle(n int, edges []elleEdge) []elleEdge {
-	adj := make([][]elleEdge, n)
-	for _, e := range edges {
-		if e.kind != edgeRW {
-			adj[e.from] = append(adj[e.from], e)
-		}
-	}
-	sccs := tarjanSCC(n, adj)
-	var best []elleEdge
-
-	for _, scc := range sccs {
-		if len(scc) <= 1 {
-			continue
-		}
-		inSCC := make([]bool, n)
-		for _, v := range scc {
-			inSCC[v] = true
-		}
-		// Any G1c cycle must include at least one non-ww edge (e.g. wr, so, rt).
-		for _, u := range scc {
-			for _, e := range adj[u] {
-				if !inSCC[e.to] || e.kind == edgeWW {
-					continue
-				}
-				if e.to == u {
-					return []elleEdge{e}
-				}
-				rest := bfsShortestReturn(n, adj, inSCC, e.to, u, maxLenLimit(best, 1))
-				if len(rest) > 0 {
-					cand := append([]elleEdge{e}, rest...)
-					if len(best) == 0 || len(cand) < len(best) {
-						best = cand
-					}
-				}
-			}
-		}
-	}
-	return best
+	adj := buildElleAdj(n, edges, func(e elleEdge) bool { return e.kind != edgeRW })
+	// Any G1c cycle must include at least one non-ww edge (e.g. wr, so, rt).
+	return shortestCycleWithReturn(n, adj, adj, func(e elleEdge) bool { return e.kind != edgeWW }, true)
 }
 
 func shortestGSingleCycle(n int, edges []elleEdge) []elleEdge {
-	fullAdj := make([][]elleEdge, n)
-	nonRWAdj := make([][]elleEdge, n)
-	for _, e := range edges {
-		fullAdj[e.from] = append(fullAdj[e.from], e)
-		if e.kind != edgeRW {
-			nonRWAdj[e.from] = append(nonRWAdj[e.from], e)
-		}
-	}
-	sccs := tarjanSCC(n, fullAdj)
-	var best []elleEdge
-
-	for _, scc := range sccs {
-		if len(scc) <= 1 {
-			continue
-		}
-		inSCC := make([]bool, n)
-		for _, v := range scc {
-			inSCC[v] = true
-		}
-		for _, u := range scc {
-			for _, rwEdge := range fullAdj[u] {
-				if rwEdge.kind != edgeRW || !inSCC[rwEdge.to] {
-					continue
-				}
-				rest := bfsShortestReturn(n, nonRWAdj, inSCC, rwEdge.to, u, maxLenLimit(best, 1))
-				if len(rest) > 0 {
-					cand := append([]elleEdge{rwEdge}, rest...)
-					if len(best) == 0 || len(cand) < len(best) {
-						best = cand
-					}
-				}
-			}
-		}
-	}
-	return best
+	fullAdj := buildElleAdj(n, edges, nil)
+	nonRWAdj := buildElleAdj(n, edges, func(e elleEdge) bool { return e.kind != edgeRW })
+	return shortestCycleWithReturn(n, fullAdj, nonRWAdj, func(e elleEdge) bool { return e.kind == edgeRW }, false)
 }
 
 func shortestG2Cycle(n int, edges []elleEdge) []elleEdge {
-	fullAdj := make([][]elleEdge, n)
-	for _, e := range edges {
-		fullAdj[e.from] = append(fullAdj[e.from], e)
-	}
+	fullAdj := buildElleAdj(n, edges, nil)
 	sccs := tarjanSCC(n, fullAdj)
 	var best []elleEdge
 
@@ -1323,9 +1274,7 @@ func shortestG2Cycle(n int, edges []elleEdge) []elleEdge {
 						rev = append(rev, parentEdge[sIdx])
 						sIdx = parentState[sIdx]
 					}
-					for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-						rev[i], rev[j] = rev[j], rev[i]
-					}
+					reverseElleEdges(rev)
 					if isSimpleCycle(rev) && (len(best) == 0 || len(rev) < len(best)) {
 						best = rev
 					}
@@ -1403,9 +1352,7 @@ func bfsShortestReturn(n int, adj [][]elleEdge, inSCC []bool, src, dst, maxLen i
 					rev = append(rev, parentEdge[p])
 					p = parent[p]
 				}
-				for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-					rev[i], rev[j] = rev[j], rev[i]
-				}
+				reverseElleEdges(rev)
 				return rev
 			}
 			if !visited[e.to] {

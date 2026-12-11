@@ -1,8 +1,10 @@
 package invariants
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -22,6 +24,25 @@ func ExtractJSONPath(data []byte, expr string) ([]any, bool) {
 	if len(tokens) == 0 {
 		return []any{root}, true
 	}
+	return walkPathTokens(root, tokens)
+}
+
+func extractJSONValues(data []byte, path string) []any {
+	tokens := parsePathTokens(path)
+	if len(tokens) == 0 || len(data) == 0 {
+		return nil
+	}
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return nil
+	}
+	vals, _ := walkPathTokens(root, tokens)
+	return vals
+}
+
+func walkPathTokens(root any, tokens []pathToken) ([]any, bool) {
 	cur := []any{root}
 	for _, tok := range tokens {
 		var next []any
@@ -58,25 +79,10 @@ func ExtractJSONPath(data []byte, expr string) ([]any, bool) {
 // ExtractJSONPathString extracts the first value at expr formatted as a string.
 func ExtractJSONPathString(data []byte, expr string) (string, bool) {
 	vals, ok := ExtractJSONPath(data, expr)
-	if !ok || len(vals) == 0 {
+	if !ok || len(vals) == 0 || vals[0] == nil {
 		return "", false
 	}
-	switch v := vals[0].(type) {
-	case string:
-		return v, true
-	case float64:
-		return strconv.FormatFloat(v, 'f', -1, 64), true
-	case bool:
-		return strconv.FormatBool(v), true
-	case nil:
-		return "", false
-	default:
-		b, err := json.Marshal(v)
-		if err != nil {
-			return fmt.Sprint(v), true
-		}
-		return string(b), true
-	}
+	return formatJSONKey(vals[0]), true
 }
 
 // ExtractJSONPathFloats extracts all numeric values addressed by expr.
@@ -166,4 +172,91 @@ func parsePathTokens(expr string) []pathToken {
 		i = j
 	}
 	return tokens
+}
+
+func formatJSONKey(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return fmt.Sprint(x)
+		}
+		return string(b)
+	}
+}
+
+func toFloat64(v any) (float64, bool) {
+	var f float64
+	switch x := v.(type) {
+	case json.Number:
+		var err error
+		if f, err = x.Float64(); err != nil {
+			return 0, false
+		}
+	case float64:
+		f = x
+	case int64:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case string:
+		var err error
+		if f, err = strconv.ParseFloat(strings.TrimSpace(x), 64); err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func canonicalJSONValue(v any) (canonical string, display string) {
+	switch x := v.(type) {
+	case nil:
+		return "null", "null"
+	case string:
+		return "s:" + x, strconv.Quote(x)
+	case json.Number:
+		if f, err := x.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return "n:" + strconv.FormatFloat(f, 'g', -1, 64), x.String()
+		}
+		return "n:" + x.String(), x.String()
+	case float64:
+		fmtChar := byte('g')
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			fmtChar = 'f'
+		}
+		s := strconv.FormatFloat(x, fmtChar, -1, 64)
+		return "n:" + s, s
+	case bool:
+		b := strconv.FormatBool(x)
+		return "b:" + b, b
+	default:
+		raw, err := json.Marshal(x)
+		if err != nil {
+			s := fmt.Sprint(x)
+			return "o:" + s, s
+		}
+		return "j:" + string(raw), string(raw)
+	}
+}
+
+func valueMatchesExpected(raw any, display, expected string) bool {
+	if s, ok := raw.(string); ok && s == expected {
+		return true
+	}
+	return display == expected || formatJSONKey(raw) == expected
 }

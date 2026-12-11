@@ -552,6 +552,23 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 			res.Steps = append(res.Steps, sr)
 			return res.set(StatusStillFailing, seq, "timeout: "+sr.Timeout), nil
 		}
+		finishProbes := func() (*Result, error) {
+			if err := runProbes(); err != nil {
+				return nil, err
+			}
+			return res, nil
+		}
+		checkSchrodinger := func() (*Result, error, bool) {
+			if !schrodingerPostCommit {
+				return nil, nil, false
+			}
+			if viol := auditSchrodingerCalls(allSchrodingerCalls); viol != nil {
+				res.set(StatusAmbiguousDoubleEffect, viol.Seq, viol.Detail)
+				r, err := finishProbes()
+				return r, err, true
+			}
+			return nil, nil, false
+		}
 		if panicked {
 			sr.Panic = fmt.Sprint(pv)
 			res.Steps = append(res.Steps, sr)
@@ -561,10 +578,7 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 			} else {
 				res.set(StatusStillFailing, seq, "panic: "+sr.Panic)
 			}
-			if err := runProbes(); err != nil {
-				return nil, err
-			}
-			return res, nil
+			return finishProbes()
 		}
 		if herr != nil {
 			sr.Error = herr.Error()
@@ -572,32 +586,17 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 			if v := declEval.checkStep(sr); v != nil {
 				res.Invariant = v.name
 				res.set(StatusInvariantViolated, v.seq, v.detail)
-				if err := runProbes(); err != nil {
-					return nil, err
-				}
-				return res, nil
+				return finishProbes()
 			}
-			// On a fault-injection variant's error-injected attempt that is
-			// immediately followed by a redelivery of the identical input, a
-			// clean error return is expected so the retry attempt can run.
 			if isRetryableFaultAttempt(j, steps, stepIdx) {
 				hist.addStep(st)
 				continue
 			}
-			if schrodingerPostCommit {
-				if viol := auditSchrodingerCalls(allSchrodingerCalls); viol != nil {
-					res.set(StatusAmbiguousDoubleEffect, viol.Seq, viol.Detail)
-					if err := runProbes(); err != nil {
-						return nil, err
-					}
-					return res, nil
-				}
+			if r, err, done := checkSchrodinger(); done {
+				return r, err
 			}
 			res.set(StatusStillFailing, seq, "error: "+sr.Error)
-			if err := runProbes(); err != nil {
-				return nil, err
-			}
-			return res, nil
+			return finishProbes()
 		}
 		res.Steps = append(res.Steps, sr)
 		if !env.lenient {
@@ -608,27 +607,15 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 		if name, ierr := kavach.CheckInvariants(h); ierr != nil {
 			res.Invariant = name
 			res.set(StatusInvariantViolated, seq, ierr.Error())
-			if err := runProbes(); err != nil {
-				return nil, err
-			}
-			return res, nil
+			return finishProbes()
 		}
 		if v := declEval.checkStep(sr); v != nil {
 			res.Invariant = v.name
 			res.set(StatusInvariantViolated, v.seq, v.detail)
-			if err := runProbes(); err != nil {
-				return nil, err
-			}
-			return res, nil
+			return finishProbes()
 		}
-		if schrodingerPostCommit {
-			if viol := auditSchrodingerCalls(allSchrodingerCalls); viol != nil {
-				res.set(StatusAmbiguousDoubleEffect, viol.Seq, viol.Detail)
-				if err := runProbes(); err != nil {
-					return nil, err
-				}
-				return res, nil
-			}
+		if r, err, done := checkSchrodinger(); done {
+			return r, err
 		}
 		if schrodingerMode && env.schrodingerInProcessRetried {
 			skipNextSchrodingerRedelivery = true
@@ -642,10 +629,7 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 				res.Unreached = append(res.Unreached, seq)
 			case d != "":
 				res.set(StatusDiverged, seq, d)
-				if err := runProbes(); err != nil {
-					return nil, err
-				}
-				return res, nil
+				return finishProbes()
 			}
 		}
 		hist.addStep(st)
@@ -653,12 +637,7 @@ func replayJournal(j *journal.Journal, opts Options, open func(snapshot []byte) 
 	if v := declEval.checkEnd(); v != nil {
 		res.Invariant = v.name
 		res.set(StatusInvariantViolated, v.seq, v.detail)
-		if err := runProbes(); err != nil {
-			return nil, err
-		}
-		return res, nil
-	}
-	if res.Recorded != nil && reachedFailure {
+	} else if res.Recorded != nil && reachedFailure {
 		res.Status = StatusFixed
 	} else {
 		res.Status = StatusOK

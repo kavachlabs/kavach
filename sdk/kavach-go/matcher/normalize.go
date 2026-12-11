@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"hash"
 	"strings"
 	"unicode"
 )
@@ -55,47 +56,19 @@ func NormalizeSQL(sql string) string {
 		}
 	}
 	for i := 0; i < n; {
+		if next, ok := skipSQLComment(sql, i); ok {
+			i = next
+			writeSpace()
+			continue
+		}
 		c := sql[i]
-		// Line comment: -- ...
-		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			writeSpace()
-			continue
-		}
-		// Block comment: /* ... */
-		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			writeSpace()
-			continue
-		}
-		// Whitespace
 		if unicode.IsSpace(rune(c)) {
 			writeSpace()
 			i++
 			continue
 		}
-		// Single-quoted string literal -> ?
-		if c == '\'' {
-			i++
-			for i < n {
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
+		if next, ok := scanSQLStringLiteral(sql, i); ok {
+			i = next
 			b.WriteByte('?')
 			inSpace = false
 			continue
@@ -110,24 +83,11 @@ func NormalizeSQL(sql string) string {
 			inSpace = false
 			continue
 		}
-		// Standalone numeric literal (not preceded by identifier char) -> ?
-		if c >= '0' && c <= '9' && (i == 0 || !isIdentChar(sql[i-1])) {
-			j := i
-			for j < n && sql[j] >= '0' && sql[j] <= '9' {
-				j++
-			}
-			if j < n && sql[j] == '.' && j+1 < n && sql[j+1] >= '0' && sql[j+1] <= '9' {
-				j++
-				for j < n && sql[j] >= '0' && sql[j] <= '9' {
-					j++
-				}
-			}
-			if j == n || !isIdentChar(sql[j]) {
-				b.WriteByte('?')
-				inSpace = false
-				i = j
-				continue
-			}
+		if next, ok := scanSQLNumberLiteral(sql, i); ok {
+			i = next
+			b.WriteByte('?')
+			inSpace = false
+			continue
 		}
 		b.WriteByte(c)
 		inSpace = false
@@ -136,6 +96,68 @@ func NormalizeSQL(sql string) string {
 	out := strings.TrimSpace(b.String())
 	out = strings.TrimRight(out, ";")
 	return strings.TrimSpace(out)
+}
+
+func skipSQLComment(sql string, i int) (int, bool) {
+	n := len(sql)
+	if sql[i] == '-' && i+1 < n && sql[i+1] == '-' {
+		for i < n && sql[i] != '\n' {
+			i++
+		}
+		return i, true
+	}
+	if sql[i] == '/' && i+1 < n && sql[i+1] == '*' {
+		i += 2
+		for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
+			i++
+		}
+		if i+1 < n {
+			return i + 2, true
+		}
+		return n, true
+	}
+	return i, false
+}
+
+func scanSQLStringLiteral(sql string, i int) (int, bool) {
+	n := len(sql)
+	if sql[i] != '\'' {
+		return i, false
+	}
+	i++
+	for i < n {
+		if sql[i] == '\'' {
+			if i+1 < n && sql[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1, true
+		}
+		i++
+	}
+	return n, true
+}
+
+func scanSQLNumberLiteral(sql string, i int) (int, bool) {
+	n := len(sql)
+	c := sql[i]
+	if c < '0' || c > '9' || (i > 0 && isIdentChar(sql[i-1])) {
+		return i, false
+	}
+	j := i
+	for j < n && sql[j] >= '0' && sql[j] <= '9' {
+		j++
+	}
+	if j < n && sql[j] == '.' && j+1 < n && sql[j+1] >= '0' && sql[j+1] <= '9' {
+		j++
+		for j < n && sql[j] >= '0' && sql[j] <= '9' {
+			j++
+		}
+	}
+	if j == n || !isIdentChar(sql[j]) {
+		return j, true
+	}
+	return i, false
 }
 
 func isIdentChar(c byte) bool {
@@ -173,23 +195,24 @@ func SQLKind(sql string) string {
 	}
 }
 
+func writeHashPart(h hash.Hash, s string) {
+	var lenBuf [4]byte
+	n := len(s)
+	lenBuf[0] = byte(n >> 24)
+	lenBuf[1] = byte(n >> 16)
+	lenBuf[2] = byte(n >> 8)
+	lenBuf[3] = byte(n)
+	h.Write(lenBuf[:])
+	h.Write([]byte(s))
+}
+
 // ComputeFingerprint computes a deterministic fingerprint for (driver, normalizedOp, keyArgs).
 func ComputeFingerprint(driver, normalizedOp string, keyArgs []string) string {
 	h := sha256.New()
-	writePart := func(s string) {
-		var lenBuf [4]byte
-		n := len(s)
-		lenBuf[0] = byte(n >> 24)
-		lenBuf[1] = byte(n >> 16)
-		lenBuf[2] = byte(n >> 8)
-		lenBuf[3] = byte(n)
-		h.Write(lenBuf[:])
-		h.Write([]byte(s))
-	}
-	writePart(strings.ToLower(strings.TrimSpace(driver)))
-	writePart(normalizedOp)
+	writeHashPart(h, strings.ToLower(strings.TrimSpace(driver)))
+	writeHashPart(h, normalizedOp)
 	for _, k := range keyArgs {
-		writePart(k)
+		writeHashPart(h, k)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:12])
 }

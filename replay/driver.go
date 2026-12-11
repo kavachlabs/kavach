@@ -105,6 +105,21 @@ func runHostWithEnv(j *journal.Journal, command string, opts Options, extraEnv [
 	if err != nil {
 		return nil, err
 	}
+	return runHostRepeated(j, opts, extraEnv,
+		func(service string, snapshot []byte, env []string) (*host, error) {
+			return startHostEnv(words, service, snapshot, env)
+		},
+		func(h *host) { h.close() },
+	)
+}
+
+func runHostRepeated(
+	j *journal.Journal,
+	opts Options,
+	extraEnv []string,
+	acquire func(service string, snapshot []byte, env []string) (*host, error),
+	release func(*host),
+) (*Result, error) {
 	if opts.RebaseTimestamps {
 		j, _ = RebaseJournalTimestamps(j, opts.now())
 		opts.RebaseTimestamps = false
@@ -119,9 +134,9 @@ func runHostWithEnv(j *journal.Journal, command string, opts Options, extraEnv [
 		}
 		return runWithHost(j, iterOpts, genesis,
 			func(service string, snapshot []byte) (*host, error) {
-				return startHostEnv(words, service, snapshot, env)
+				return acquire(service, snapshot, env)
 			},
-			func(h *host) { h.close() },
+			release,
 		)
 	})
 }
@@ -198,26 +213,14 @@ func (p *HostPool) RunWith(j *journal.Journal, opts Options) (*Result, error) {
 	if closed {
 		return nil, errors.New("replay: host pool is closed")
 	}
-	if opts.RebaseTimestamps {
-		j, _ = RebaseJournalTimestamps(j, opts.now())
-		opts.RebaseTimestamps = false
-	}
-	genesis := extractGenesis(j)
-	env := hostEnviron(genesis)
-	key := envKey(env)
-	return runWithRepeat(opts.Repeat, func(iter int) (*Result, error) {
-		iterOpts := opts
-		if iter > 0 {
-			iterOpts.Probes = nil
-			iterOpts.OnHold = nil
-		}
-		return runWithHost(j, iterOpts, genesis,
-			func(service string, snapshot []byte) (*host, error) {
-				return p.acquire(key, service, snapshot, env)
-			},
-			func(h *host) { p.release(key, h) },
-		)
-	})
+	var key string
+	return runHostRepeated(j, opts, nil,
+		func(service string, snapshot []byte, env []string) (*host, error) {
+			key = envKey(env)
+			return p.acquire(key, service, snapshot, env)
+		},
+		func(h *host) { p.release(key, h) },
+	)
 }
 
 // Close ends and closes every idle host process in the pool.
@@ -423,10 +426,6 @@ var (
 	errHostGone = errors.New("host closed its output")
 	errTimeout  = errors.New("timed out")
 )
-
-func startHost(words []string, service string, snapshot []byte, genesis []journal.Fact) (*host, error) {
-	return startHostEnv(words, service, snapshot, hostEnviron(genesis))
-}
 
 func ensureKavachHostEnv(env []string) []string {
 	out := make([]string, 0, len(env)+1)

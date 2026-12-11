@@ -100,13 +100,6 @@ func isSchrodingerVariant(j *journal.Journal) bool {
 		strings.HasPrefix(v.Failure, string(StatusAmbiguousDoubleEffect))
 }
 
-func isSchrodingerPreCommitVariant(j *journal.Journal) bool {
-	if !isSchrodingerVariant(j) {
-		return false
-	}
-	return strings.Contains(j.Header.Meta.Variant.Mutation, schrodingerPreCommitTag)
-}
-
 func isSchrodingerPostCommitVariant(j *journal.Journal) bool {
 	if !isSchrodingerVariant(j) {
 		return false
@@ -783,62 +776,7 @@ func auditSchrodingerPair(attempt1, attempt2 schrodingerCallTrace) *schrodingerV
 // and schrodinger_post_commit fault-injection schedules for every outbound
 // mutating HTTP/RPC call in j.
 func schrodingerFaultBundlesWithOptions(j *journal.Journal, limit int, opts FaultVariantOptions) ([]variantBundle, error) {
-	excluded := excludedKindSet(opts.ExcludeKinds)
-	if excluded[KindSchrodingerFault] {
-		return nil, nil
-	}
-	if limit <= 0 {
-		limit = MaxCandidates
-	}
-	snap, env, steps, err := variantSource(j)
-	if err != nil {
-		return nil, err
-	}
-	if len(steps) == 0 {
-		return nil, nil
-	}
-
-	base := make([]vstep, len(steps))
-	for i, st := range steps {
-		base[i] = vstep{input: st.input, reads: st.reads}
-	}
-
-	var perStep [][]faultCandidate
-	for sIdx := len(steps) - 1; sIdx >= 0; sIdx-- {
-		cs := schrodingerCandidatesForStep(base, steps, sIdx, excluded)
-		if len(cs) > 0 {
-			perStep = append(perStep, cs)
-		}
-	}
-	if len(perStep) == 0 {
-		return nil, nil
-	}
-
-	var out []variantBundle
-	for round := 0; len(out) < limit; round++ {
-		added := false
-		for _, cs := range perStep {
-			if round < len(cs) && len(out) < limit {
-				fc := cs[round]
-				info := journal.Variant{
-					ID:       len(out) + 1,
-					Mutation: fc.cand.mutation,
-					Kind:     KindSchrodingerFault,
-				}
-				vj := buildVariant(j.Header.Meta, snap, env, fc.cand.steps, info)
-				out = append(out, variantBundle{
-					journal:     vj,
-					baseline:    fc.baseline,
-					retryDomain: retryDomainInProcess,
-				})
-				added = true
-			}
-		}
-		if !added {
-			break
-		}
-	}
-	return out, nil
+	return buildPerStepFaultBundles(j, limit, KindSchrodingerFault, RetryDomainInProcess, opts.ExcludeKinds, schrodingerCandidatesForStep)
 }
 
 func schrodingerCandidatesForStep(base []vstep, origSteps []*step, sIdx int, excluded map[string]bool) []faultCandidate {
@@ -862,8 +800,6 @@ func schrodingerCandidatesForStep(base []vstep, origSteps []*step, sIdx int, exc
 	if len(slots) == 0 {
 		return nil
 	}
-	// Order slots from last mutating outbound call to first so the deepest
-	// remote side effect is probed earliest.
 	for l, r := 0, len(slots)-1; l < r; l, r = l+1, r-1 {
 		slots[l], slots[r] = slots[r], slots[l]
 	}
@@ -876,56 +812,22 @@ func schrodingerCandidatesForStep(base []vstep, origSteps []*step, sIdx int, exc
 	fullBaseline := computeStepBaseline(origSteps, 0, len(base), -1)
 
 	makePair := func(sl schSlot, errMsg string, inputOverride []byte, clockDelta time.Duration, suffix string) (pre, post faultCandidate) {
-		targetIn := st.input.Clone()
-		if inputOverride != nil {
-			targetIn.Data = append([]byte(nil), inputOverride...)
-		}
-		buildPairSteps := func() []vstep {
-			out := make([]vstep, 0, len(prefix)+2+len(tail))
-			for _, p := range prefix {
-				cp := p
-				cp.incident = false
-				if clockDelta != 0 {
-					cp.reads = cloneReadsShiftClock(p.reads, clockDelta)
-				}
-				out = append(out, cp)
-			}
-			a1Reads := cloneReadsWithFault(st.reads, sl.readIdx, errMsg)
-			if clockDelta != 0 {
-				a1Reads = cloneReadsShiftClock(a1Reads, clockDelta)
-			}
-			a2Reads := cloneReadsShiftClock(st.reads, clockDelta+100*time.Millisecond)
-			out = append(out,
-				vstep{input: targetIn.Clone(), reads: a1Reads, incident: false},
-				vstep{input: targetIn.Clone(), reads: a2Reads, incident: true},
-			)
-			for _, t := range tail {
-				ct := t
-				ct.incident = false
-				if clockDelta != 0 {
-					ct.reads = cloneReadsShiftClock(t.reads, clockDelta)
-				}
-				out = append(out, ct)
-			}
-			return out
-		}
 		preDesc := fmt.Sprintf("%s on step seq %d (%s #%d): %s -> retry succeeds%s",
 			schrodingerPreCommitTag, st.input.Seq, sl.gateway, sl.callNum, errMsg, suffix)
 		postDesc := fmt.Sprintf("%s on step seq %d (%s #%d): %s -> audit Attempt 2 idempotency%s",
 			schrodingerPostCommitTag, st.input.Seq, sl.gateway, sl.callNum, errMsg, suffix)
 		pre = faultCandidate{
-			cand:     candidate{mutation: preDesc, steps: buildPairSteps()},
+			cand:     candidate{mutation: preDesc, steps: buildRetryAttemptSteps(prefix, tail, st, 1, sl.readIdx, errMsg, inputOverride, clockDelta)},
 			baseline: fullBaseline,
 		}
 		post = faultCandidate{
-			cand:     candidate{mutation: postDesc, steps: buildPairSteps()},
+			cand:     candidate{mutation: postDesc, steps: buildRetryAttemptSteps(prefix, tail, st, 1, sl.readIdx, errMsg, inputOverride, clockDelta)},
 			baseline: fullBaseline,
 		}
 		return pre, post
 	}
 
 	var out []faultCandidate
-	// Group 1: Core paired (pre_commit, post_commit) for every slot x {502, 504, ECONNRESET}.
 	for _, errMsg := range schrodingerFaultErrors {
 		for _, sl := range slots {
 			pre, post := makePair(sl, errMsg, nil, 0, "")
@@ -933,7 +835,6 @@ func schrodingerCandidatesForStep(base []vstep, origSteps []*step, sIdx int, exc
 		}
 	}
 
-	// Group 2: Clock-shifted paired schedules (if clock reads exist and not excluded).
 	if !excluded[KindClock] && hasAnyClockReads(base) {
 		shifts := []struct {
 			d     time.Duration
@@ -953,10 +854,6 @@ func schrodingerCandidatesForStep(base []vstep, origSteps []*step, sIdx int, exc
 		}
 	}
 
-	// Group 3: Sign-preserving input field perturbations paired across Attempt 1 & Attempt 2.
-	// Skip if the immediately preceding step is an error-injected retry attempt
-	// for this same input, because mutating this step's input would break the
-	// preceding attempt's redelivery pairing.
 	prevIsRetryPair := false
 	if sIdx > 0 && bytes.Equal(base[sIdx-1].input.Data, st.input.Data) && base[sIdx-1].input.Source == st.input.Source {
 		for _, r := range base[sIdx-1].reads {
@@ -967,28 +864,10 @@ func schrodingerCandidatesForStep(base []vstep, origSteps []*step, sIdx int, exc
 		}
 	}
 	if !excluded[KindField] && !prevIsRetryPair {
-		fieldCands := fieldMutationsWith(base[:sIdx+1], sIdx, mutationOpts{signPreserving: true})
-		added := 0
-		const maxFieldMuts = 6
-		for _, fc := range fieldCands {
-			if added >= maxFieldMuts {
-				break
-			}
-			if strings.HasSuffix(fc.mutation, " removed") {
-				continue
-			}
-			mutData := fc.steps[sIdx].input.Data
-			if introducesCrossStepKeyCollision(base, sIdx, mutData) {
-				continue
-			}
-			added++
-			mutLabel := fc.mutation
-			if idx := strings.Index(mutLabel, ": "); idx >= 0 {
-				mutLabel = mutLabel[idx+2:]
-			}
+		for _, fm := range collectRetryFieldMutations(base, sIdx, 6) {
 			for _, errMsg := range schrodingerFaultErrors {
 				for _, sl := range slots {
-					pre, post := makePair(sl, errMsg, mutData, 0, " ("+mutLabel+")")
+					pre, post := makePair(sl, errMsg, fm.data, 0, " ("+fm.label+")")
 					out = append(out, pre, post)
 				}
 			}

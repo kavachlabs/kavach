@@ -215,7 +215,7 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 	if opts.RebaseTimestamps {
 		j, _ = RebaseJournalTimestamps(j, replayNow)
 	}
-	declRules, declSinks, err := resolveVerifyInvariantsAndSinks(opts.InvariantsPath, opts.Invariants, opts.Sinks)
+	declRules, declSinks, err := resolveInvariantsAndSinks(opts.InvariantsPath, opts.Invariants, opts.Sinks)
 	if err != nil {
 		return nil, err
 	}
@@ -320,25 +320,7 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 	}); err != nil {
 		return nil, err
 	}
-	var byKind map[string]int
-	for _, c := range checks {
-		if c.Reproduces {
-			v.Reproducing++
-			if c.Kind != "" {
-				if byKind == nil {
-					byKind = map[string]int{}
-				}
-				byKind[c.Kind]++
-			}
-		}
-		if c.Passed {
-			v.Passing++
-		} else if c.Reproduces && v.Variant == 0 {
-			v.Variant, v.Seq = c.ID, c.Seq
-		}
-	}
-	v.ReproducingByKind = byKind
-	v.Variants = checks
+	recordVariantChecks(v, checks)
 
 	var regs []*journal.Journal
 	var neighbours int
@@ -370,24 +352,10 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 	v.Regressions = rchecks
 	v.Neighbours = neighbours
 
+	if applyFailedVariantVerdict(v) {
+		return v, nil
+	}
 	switch {
-	case v.Variant != 0:
-		c := v.Variants[indexOf(v.Variants, v.Variant)]
-		v.Status = StatusVariantFailed
-		v.Verdict = fmt.Sprintf("%s(%d)", StatusVariantFailed, c.ID)
-		if c.Seq != nil {
-			v.Verdict += fmt.Sprintf("@%d", *c.Seq)
-		}
-		v.Detail = fmt.Sprintf("variant %d (%s): %s", c.ID, c.Mutation, c.Detail)
-	case v.Regression != 0:
-		c := v.Regressions[regressionIndex(v.Regressions, v.Regression)]
-		v.Status = StatusRegressed
-		v.Verdict = fmt.Sprintf("%s(%d)", StatusRegressed, c.ID)
-		if c.Seq != nil {
-			v.Seq = c.Seq
-			v.Verdict += fmt.Sprintf("@%d", *c.Seq)
-		}
-		v.Detail = fmt.Sprintf("regression variant %d (%s): %s", c.ID, c.Mutation, c.Detail)
 	case v.Reproducing < min:
 		v.Status, v.Verdict = StatusUnverified, string(StatusUnverified)
 		v.Detail = fmt.Sprintf("the recorded incident is fixed, but only %d of %d variants reproduce it on the old build; %d are required", v.Reproducing, v.Candidates, min)
@@ -525,6 +493,40 @@ func verifyHealthyBaselineFaults(
 		return nil, err
 	}
 
+	recordVariantChecks(v, checks)
+
+	for _, rc := range regPerBundle {
+		if rc == nil {
+			continue
+		}
+		v.Regressions = append(v.Regressions, *rc)
+		v.RegressionCandidates++
+		if rc.Counted {
+			v.RegressionCounted++
+		}
+		if rc.Passed {
+			v.RegressionPassing++
+		} else if rc.Counted && v.Regression == 0 {
+			v.Regression = rc.ID
+		}
+	}
+
+	if applyFailedVariantVerdict(v) {
+		return v, nil
+	}
+	switch {
+	case v.Reproducing > 0 && v.Reproducing < min:
+		v.Status, v.Verdict = StatusUnverified, string(StatusUnverified)
+		v.Detail = fmt.Sprintf("fault-injection variants found a bug fixed by the new build, but only %d of %d variants reproduce it on the old build; %d are required", v.Reproducing, v.Candidates, min)
+	case v.Reproducing > 0:
+		v.Status, v.Verdict = StatusFixed, string(StatusFixed)
+	default:
+		v.Status, v.Verdict = StatusOK, string(StatusOK)
+	}
+	return v, nil
+}
+
+func recordVariantChecks(v *Verification, checks []VariantCheck) {
 	var byKind map[string]int
 	for _, c := range checks {
 		if c.Reproduces {
@@ -544,25 +546,10 @@ func verifyHealthyBaselineFaults(
 	}
 	v.ReproducingByKind = byKind
 	v.Variants = checks
+}
 
-	for _, rc := range regPerBundle {
-		if rc == nil {
-			continue
-		}
-		v.Regressions = append(v.Regressions, *rc)
-		v.RegressionCandidates++
-		if rc.Counted {
-			v.RegressionCounted++
-		}
-		if rc.Passed {
-			v.RegressionPassing++
-		} else if rc.Counted && v.Regression == 0 {
-			v.Regression = rc.ID
-		}
-	}
-
-	switch {
-	case v.Variant != 0:
+func applyFailedVariantVerdict(v *Verification) bool {
+	if v.Variant != 0 {
 		c := v.Variants[indexOf(v.Variants, v.Variant)]
 		v.Status = StatusVariantFailed
 		v.Verdict = fmt.Sprintf("%s(%d)", StatusVariantFailed, c.ID)
@@ -570,7 +557,9 @@ func verifyHealthyBaselineFaults(
 			v.Verdict += fmt.Sprintf("@%d", *c.Seq)
 		}
 		v.Detail = fmt.Sprintf("variant %d (%s): %s", c.ID, c.Mutation, c.Detail)
-	case v.Regression != 0:
+		return true
+	}
+	if v.Regression != 0 {
 		c := v.Regressions[regressionIndex(v.Regressions, v.Regression)]
 		v.Status = StatusRegressed
 		v.Verdict = fmt.Sprintf("%s(%d)", StatusRegressed, c.ID)
@@ -579,19 +568,9 @@ func verifyHealthyBaselineFaults(
 			v.Verdict += fmt.Sprintf("@%d", *c.Seq)
 		}
 		v.Detail = fmt.Sprintf("regression variant %d (%s): %s", c.ID, c.Mutation, c.Detail)
-	case v.Reproducing > 0 && v.Reproducing < min:
-		v.Status, v.Verdict = StatusUnverified, string(StatusUnverified)
-		v.Detail = fmt.Sprintf("fault-injection variants found a bug fixed by the new build, but only %d of %d variants reproduce it on the old build; %d are required", v.Reproducing, v.Candidates, min)
-	case v.Reproducing > 0:
-		v.Status, v.Verdict = StatusFixed, string(StatusFixed)
-	default:
-		v.Status, v.Verdict = StatusOK, string(StatusOK)
+		return true
 	}
-	return v, nil
-}
-
-func interleaveVariantBundles(a, b []variantBundle, limit int) []variantBundle {
-	return interleaveVariantBundleSlices(limit, a, b)
+	return false
 }
 
 func interleaveVariantBundleSlices(limit int, lists ...[]variantBundle) []variantBundle {
@@ -628,49 +607,6 @@ func interleaveVariantBundleSlices(limit int, lists ...[]variantBundle) []varian
 		}
 	}
 	return out
-}
-
-func resolveVerifyInvariantsAndSinks(
-	path string,
-	inlineRules []kconfig.InvariantRule,
-	inlineSinks map[string]kconfig.SinkSpec,
-) ([]kconfig.InvariantRule, map[string]kconfig.SinkSpec, error) {
-	var rules []kconfig.InvariantRule
-	var sinks map[string]kconfig.SinkSpec
-	if path != "" {
-		f, err := kconfig.LoadInvariants(path)
-		if err != nil {
-			return nil, nil, fmt.Errorf("kavach: loading invariants %s: %w", path, err)
-		}
-		rules = append(rules, f.Invariants...)
-		if len(f.Sinks) > 0 {
-			sinks = make(map[string]kconfig.SinkSpec, len(f.Sinks)+len(inlineSinks))
-			for k, v := range f.Sinks {
-				sinks[k] = v
-			}
-		}
-	}
-	for i, r := range inlineRules {
-		if err := r.Validate(); err != nil {
-			return nil, nil, fmt.Errorf("kavach: inline invariant[%d]: %w", i, err)
-		}
-		rules = append(rules, r)
-	}
-	if len(inlineSinks) > 0 {
-		if sinks == nil {
-			sinks = make(map[string]kconfig.SinkSpec, len(inlineSinks))
-		}
-		for name, spec := range inlineSinks {
-			if strings.TrimSpace(name) == "" {
-				return nil, nil, fmt.Errorf("kavach: inline sink name must not be empty")
-			}
-			if err := spec.Validate(); err != nil {
-				return nil, nil, fmt.Errorf("kavach: inline sink %q: %w", name, err)
-			}
-			sinks[name] = spec
-		}
-	}
-	return rules, sinks, nil
 }
 
 func inferVerifyRetryDomain(vj *journal.Journal, explicitDomain string) string {
