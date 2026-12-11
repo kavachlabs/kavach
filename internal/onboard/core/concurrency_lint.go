@@ -4,9 +4,10 @@ import (
 	"go/ast"
 	"go/token"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/kavachlabs/kavach/internal/scanutil"
 )
 
 type parsedGoFile struct {
@@ -43,6 +44,23 @@ func lintGoPackageConcurrency(pkgFiles []parsedGoFile, rep *DoctorReport, seen m
 	}
 }
 
+func recordFieldListTypes(fields *ast.FieldList, namedMaps, dstMaps map[string]bool, dstTypes map[string]string) {
+	if fields == nil {
+		return
+	}
+	for _, field := range fields.List {
+		isMap := isMapASTType(field.Type, namedMaps)
+		st := baseTypeName(field.Type)
+		for _, nm := range field.Names {
+			if isMap {
+				dstMaps[nm.Name] = true
+			} else if st != "" {
+				dstTypes[nm.Name] = st
+			}
+		}
+	}
+}
+
 func buildPkgTypeIndex(files []parsedGoFile) *pkgTypeIndex {
 	idx := &pkgTypeIndex{
 		namedMapTypes:     make(map[string]bool),
@@ -54,14 +72,13 @@ func buildPkgTypeIndex(files []parsedGoFile) *pkgTypeIndex {
 		pkgVarTypes:       make(map[string]string),
 	}
 
-	// Pass 1: collect named map types and struct definitions.
 	type aliasEdge struct{ name, target string }
+	type structEmbed struct{ parent, embed string }
 	var aliases []aliasEdge
-	var structEmbeds []struct {
-		parent string
-		embed  string
-	}
+	var structEmbeds []structEmbed
+	var structTypes []*ast.TypeSpec
 
+	// Pass 1: collect named map types and struct definitions.
 	for _, pf := range files {
 		for _, decl := range pf.file.Decls {
 			gd, ok := decl.(*ast.GenDecl)
@@ -82,28 +99,17 @@ func buildPkgTypeIndex(files []parsedGoFile) *pkgTypeIndex {
 					if t.Fields == nil {
 						continue
 					}
+					structTypes = append(structTypes, ts)
 					mf := make(map[string]bool)
 					ft := make(map[string]string)
 					for _, field := range t.Fields.List {
 						if len(field.Names) == 0 {
 							if emb := baseTypeName(field.Type); emb != "" {
-								structEmbeds = append(structEmbeds, struct {
-									parent string
-									embed  string
-								}{parent: ts.Name.Name, embed: emb})
-							}
-							continue
-						}
-						isMap := isMapASTType(field.Type, idx.namedMapTypes)
-						stName := baseTypeName(field.Type)
-						for _, nm := range field.Names {
-							if isMap {
-								mf[nm.Name] = true
-							} else if stName != "" {
-								ft[nm.Name] = stName
+								structEmbeds = append(structEmbeds, structEmbed{parent: ts.Name.Name, embed: emb})
 							}
 						}
 					}
+					recordFieldListTypes(t.Fields, idx.namedMapTypes, mf, ft)
 					idx.structMapFields[ts.Name.Name] = mf
 					idx.structFieldTypes[ts.Name.Name] = ft
 				}
@@ -112,8 +118,7 @@ func buildPkgTypeIndex(files []parsedGoFile) *pkgTypeIndex {
 	}
 
 	// Transitive named map type aliases (`type MyMap2 MyMap`).
-	changed := true
-	for changed {
+	for changed := true; changed; {
 		changed = false
 		for _, e := range aliases {
 			if idx.namedMapTypes[e.target] && !idx.namedMapTypes[e.name] {
@@ -124,34 +129,19 @@ func buildPkgTypeIndex(files []parsedGoFile) *pkgTypeIndex {
 	}
 
 	// Re-check struct fields that referenced aliases resolved above, plus embedded structs.
-	for _, pf := range files {
-		for _, decl := range pf.file.Decls {
-			gd, ok := decl.(*ast.GenDecl)
-			if !ok || gd.Tok != token.TYPE {
-				continue
-			}
-			for _, spec := range gd.Specs {
-				ts, ok := spec.(*ast.TypeSpec)
-				if !ok || ts.Name == nil {
-					continue
-				}
-				st, ok := ts.Type.(*ast.StructType)
-				if !ok || st.Fields == nil {
-					continue
-				}
-				mf := idx.structMapFields[ts.Name.Name]
-				for _, field := range st.Fields.List {
-					if isMapASTType(field.Type, idx.namedMapTypes) {
-						for _, nm := range field.Names {
-							mf[nm.Name] = true
-						}
-					}
+	for _, ts := range structTypes {
+		st := ts.Type.(*ast.StructType)
+		mf := idx.structMapFields[ts.Name.Name]
+		for _, field := range st.Fields.List {
+			if isMapASTType(field.Type, idx.namedMapTypes) {
+				for _, nm := range field.Names {
+					mf[nm.Name] = true
 				}
 			}
 		}
 	}
 	for _, emb := range structEmbeds {
-		if mf, ok := idx.structMapFields[emb.embed]; ok {
+		if mf := idx.structMapFields[emb.embed]; len(mf) > 0 {
 			dst := idx.structMapFields[emb.parent]
 			if dst == nil {
 				dst = make(map[string]bool)
@@ -163,7 +153,7 @@ func buildPkgTypeIndex(files []parsedGoFile) *pkgTypeIndex {
 				}
 			}
 		}
-		if ft, ok := idx.structFieldTypes[emb.embed]; ok {
+		if ft := idx.structFieldTypes[emb.embed]; len(ft) > 0 {
 			dst := idx.structFieldTypes[emb.parent]
 			if dst == nil {
 				dst = make(map[string]string)
@@ -234,29 +224,14 @@ func buildPkgTypeIndex(files []parsedGoFile) *pkgTypeIndex {
 }
 
 func lintGoFileConcurrency(pf parsedGoFile, idx *pkgTypeIndex, rep *DoctorReport, seen map[string]bool) {
-	imports := map[string]string{}
-	for _, imp := range pf.file.Imports {
-		pkgPath, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			continue
-		}
-		var local string
-		if imp.Name != nil {
-			local = imp.Name.Name
-		} else {
-			local = defaultImportName(pkgPath)
-		}
-		if local != "_" && local != "." && local != "" {
-			imports[local] = pkgPath
-		}
-	}
+	imports, _ := scanutil.ParseGoImports(pf.file)
 
 	for _, decl := range pf.file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
 			continue
 		}
-		fnName := formatFuncName(fn)
+		fnName := scanutil.FormatFuncName(fn)
 		scope := newFuncScopeTypes(idx, imports, fn)
 		collectLocalTypes(fn.Body, scope)
 
@@ -267,13 +242,9 @@ func lintGoFileConcurrency(pf parsedGoFile, idx *pkgTypeIndex, rep *DoctorReport
 			switch x := n.(type) {
 			case *ast.RangeStmt:
 				if scope.isMapExpr(x.X) {
-					ios := collectGoIOSites(x.Body, imports, scope)
-					if len(ios) > 0 {
-						line := pf.fset.Position(x.Pos()).Line
+					if ios := collectGoIOSites(x.Body, imports, scope); len(ios) > 0 {
 						addConcurrencyHazard(rep, seen, CallSite{
-							File:     pf.relPath,
-							Line:     line,
-							Func:     fnName,
+							File: pf.relPath, Line: pf.fset.Position(x.Pos()).Line, Func: fnName,
 							Symbol:   "for range " + goExprSnippet(x.X) + " (" + summarizeIOSites(ios) + ")",
 							Category: "map_range",
 							Detail:   "Randomized Go map iteration encloses gateway/sink calls; read-only calls commute within a read span, writes/emits may reorder",
@@ -283,13 +254,9 @@ func lintGoFileConcurrency(pf parsedGoFile, idx *pkgTypeIndex, rep *DoctorReport
 
 			case *ast.CallExpr:
 				if recv, body, ok := matchErrgroupGoCall(x, imports, scope); ok {
-					ios := collectGoIOSites(body, imports, scope)
-					if len(ios) > 0 {
-						line := pf.fset.Position(x.Pos()).Line
+					if ios := collectGoIOSites(body, imports, scope); len(ios) > 0 {
 						addConcurrencyHazard(rep, seen, CallSite{
-							File:     pf.relPath,
-							Line:     line,
-							Func:     fnName,
+							File: pf.relPath, Line: pf.fset.Position(x.Pos()).Line, Func: fnName,
 							Symbol:   recv + ".Go (" + summarizeIOSites(ios) + ")",
 							Category: "errgroup",
 							Detail:   "Concurrent errgroup.Group.Go executes gateway/sink calls; read-only calls commute within a read span, writes/emits may reorder",
@@ -299,17 +266,13 @@ func lintGoFileConcurrency(pf parsedGoFile, idx *pkgTypeIndex, rep *DoctorReport
 
 			case *ast.GoStmt:
 				if x.Call != nil {
-					ios := collectGoIOSites(x.Call, imports, scope)
-					if len(ios) > 0 {
-						line := pf.fset.Position(x.Pos()).Line
+					if ios := collectGoIOSites(x.Call, imports, scope); len(ios) > 0 {
 						sym := "go func() (" + summarizeIOSites(ios) + ")"
 						if _, isLit := x.Call.Fun.(*ast.FuncLit); !isLit {
 							sym = "go " + summarizeIOSites(ios)
 						}
 						addConcurrencyHazard(rep, seen, CallSite{
-							File:     pf.relPath,
-							Line:     line,
-							Func:     fnName,
+							File: pf.relPath, Line: pf.fset.Position(x.Pos()).Line, Func: fnName,
 							Symbol:   sym,
 							Category: "goroutine",
 							Detail:   "Concurrent goroutine executes gateway/sink calls; read-only calls commute within a read span, writes/emits may reorder",
@@ -330,33 +293,27 @@ func newFuncScopeTypes(idx *pkgTypeIndex, imports map[string]string, fn *ast.Fun
 		varTypes: make(map[string]string),
 		funcLits: make(map[string]*ast.FuncLit),
 	}
-	if fn.Recv != nil {
-		for _, field := range fn.Recv.List {
-			isMap := isMapASTType(field.Type, idx.namedMapTypes)
-			st := baseTypeName(field.Type)
-			for _, nm := range field.Names {
-				if isMap {
-					s.mapVars[nm.Name] = true
-				} else if st != "" {
-					s.varTypes[nm.Name] = st
-				}
-			}
-		}
-	}
-	if fn.Type != nil && fn.Type.Params != nil {
-		for _, field := range fn.Type.Params.List {
-			isMap := isMapASTType(field.Type, idx.namedMapTypes)
-			st := baseTypeName(field.Type)
-			for _, nm := range field.Names {
-				if isMap {
-					s.mapVars[nm.Name] = true
-				} else if st != "" {
-					s.varTypes[nm.Name] = st
-				}
-			}
-		}
+	recordFieldListTypes(fn.Recv, idx.namedMapTypes, s.mapVars, s.varTypes)
+	if fn.Type != nil {
+		recordFieldListTypes(fn.Type.Params, idx.namedMapTypes, s.mapVars, s.varTypes)
 	}
 	return s
+}
+
+func (s *funcScopeTypes) bindExpr(name string, expr ast.Expr, trackFuncLit bool) {
+	if name == "_" {
+		return
+	}
+	if s.isMapExpr(expr) {
+		s.mapVars[name] = true
+	} else if st := s.exprStructType(expr); st != "" {
+		s.varTypes[name] = st
+	}
+	if trackFuncLit {
+		if fl, ok := expr.(*ast.FuncLit); ok {
+			s.funcLits[name] = fl
+		}
+	}
 }
 
 func collectLocalTypes(node ast.Node, s *funcScopeTypes) {
@@ -378,54 +335,24 @@ func collectLocalTypes(node ast.Node, s *funcScopeTypes) {
 					}
 				}
 				if i < len(x.Values) {
-					if s.isMapExpr(x.Values[i]) {
-						s.mapVars[nm.Name] = true
-					} else if st := s.exprStructType(x.Values[i]); st != "" {
-						s.varTypes[nm.Name] = st
-					}
-					if fl, ok := x.Values[i].(*ast.FuncLit); ok {
-						s.funcLits[nm.Name] = fl
-					}
+					s.bindExpr(nm.Name, x.Values[i], true)
 				}
 			}
 		case *ast.AssignStmt:
 			if len(x.Lhs) == len(x.Rhs) {
 				for i := range x.Lhs {
-					id, ok := x.Lhs[i].(*ast.Ident)
-					if !ok || id.Name == "_" {
-						continue
-					}
-					if s.isMapExpr(x.Rhs[i]) {
-						s.mapVars[id.Name] = true
-					} else if st := s.exprStructType(x.Rhs[i]); st != "" {
-						s.varTypes[id.Name] = st
-					}
-					if fl, ok := x.Rhs[i].(*ast.FuncLit); ok {
-						s.funcLits[id.Name] = fl
+					if id, ok := x.Lhs[i].(*ast.Ident); ok {
+						s.bindExpr(id.Name, x.Rhs[i], true)
 					}
 				}
 			} else if len(x.Rhs) == 1 && len(x.Lhs) >= 1 {
-				if id, ok := x.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
-					if s.isMapExpr(x.Rhs[0]) {
-						s.mapVars[id.Name] = true
-					} else if st := s.exprStructType(x.Rhs[0]); st != "" {
-						s.varTypes[id.Name] = st
-					}
+				if id, ok := x.Lhs[0].(*ast.Ident); ok {
+					s.bindExpr(id.Name, x.Rhs[0], false)
 				}
 			}
 		case *ast.FuncLit:
-			if x.Type != nil && x.Type.Params != nil {
-				for _, field := range x.Type.Params.List {
-					isMap := isMapASTType(field.Type, s.pkg.namedMapTypes)
-					st := baseTypeName(field.Type)
-					for _, nm := range field.Names {
-						if isMap {
-							s.mapVars[nm.Name] = true
-						} else if st != "" {
-							s.varTypes[nm.Name] = st
-						}
-					}
-				}
+			if x.Type != nil {
+				recordFieldListTypes(x.Type.Params, s.pkg.namedMapTypes, s.mapVars, s.varTypes)
 			}
 		}
 		return true
@@ -461,9 +388,7 @@ func (s *funcScopeTypes) isMapExpr(e ast.Expr) bool {
 		}
 	case *ast.SelectorExpr:
 		if st := s.exprStructType(x.X); st != "" {
-			if mf := s.pkg.structMapFields[st]; mf != nil && mf[x.Sel.Name] {
-				return true
-			}
+			return s.pkg.structMapFields[st][x.Sel.Name]
 		}
 	}
 	return false
@@ -490,15 +415,11 @@ func (s *funcScopeTypes) exprStructType(e ast.Expr) string {
 		}
 		return s.pkg.pkgVarTypes[x.Name]
 	case *ast.SelectorExpr:
-		if id, ok := x.X.(*ast.Ident); ok {
-			if pkgPath := s.imports[id.Name]; pkgPath != "" {
-				return id.Name + "." + x.Sel.Name
-			}
+		if id, ok := x.X.(*ast.Ident); ok && s.imports[id.Name] != "" {
+			return id.Name + "." + x.Sel.Name
 		}
 		if base := s.exprStructType(x.X); base != "" {
-			if ft := s.pkg.structFieldTypes[base]; ft != nil {
-				return ft[x.Sel.Name]
-			}
+			return s.pkg.structFieldTypes[base][x.Sel.Name]
 		}
 	case *ast.CallExpr:
 		if id, ok := x.Fun.(*ast.Ident); ok {
@@ -568,20 +489,13 @@ func matchErrgroupGoCall(call *ast.CallExpr, imports map[string]string, scope *f
 	if !ok || sel.Sel.Name != "Go" || len(call.Args) != 1 {
 		return "", nil, false
 	}
-	hasErrgroupImp := false
-	for _, p := range imports {
-		if strings.Contains(p, "errgroup") {
-			hasErrgroupImp = true
-			break
-		}
-	}
 	recv := goExprSnippet(sel.X)
 	recvLower := strings.ToLower(recv)
 	recvType := strings.ToLower(scope.exprStructType(sel.X))
-	looksLikeErrgroup := hasErrgroupImp ||
+	looksLikeErrgroup := hasImportMatching(imports, "errgroup") ||
 		strings.Contains(recvType, "errgroup") ||
 		recvLower == "eg" || recvLower == "g" || recvLower == "grp" ||
-		strings.Contains(recvLower, "errgroup") || strings.Contains(recvLower, "group")
+		scanutil.ContainsAny(recvLower, "errgroup", "group")
 	if !looksLikeErrgroup {
 		return "", nil, false
 	}
@@ -589,7 +503,7 @@ func matchErrgroupGoCall(call *ast.CallExpr, imports map[string]string, scope *f
 	case *ast.FuncLit:
 		return recv, fnArg.Body, true
 	case *ast.Ident:
-		if fl, ok := scope.funcLits[fnArg.Name]; ok && fl != nil {
+		if fl := scope.funcLits[fnArg.Name]; fl != nil {
 			return recv, fl.Body, true
 		}
 	}
@@ -643,12 +557,8 @@ var (
 		"SendMessage": true, "SendMessages": true, "CommitRecords": true,
 		"CommitOffsets": true, "CommitUncommittedOffsets": true, "Publish": true, "Emit": true,
 	}
-	goHTTPPkgMethods = map[string]bool{
-		"Get": true, "Post": true, "PostForm": true, "Head": true,
-	}
-	goHTTPClientMethods = map[string]bool{
-		"Do": true, "Get": true, "Post": true, "PostForm": true, "Head": true,
-	}
+	goHTTPPkgMethods    = map[string]bool{"Get": true, "Post": true, "PostForm": true, "Head": true}
+	goHTTPClientMethods = map[string]bool{"Do": true, "Get": true, "Post": true, "PostForm": true, "Head": true}
 )
 
 func collectGoIOSites(root ast.Node, imports map[string]string, scope *funcScopeTypes) []string {
@@ -693,63 +603,36 @@ func collectGoIOSites(root ast.Node, imports map[string]string, scope *funcScope
 			}
 		}
 
-		if strings.Contains(recvLower, "log") || strings.Contains(recvLower, "slog") ||
-			strings.Contains(recvLower, "zap") || strings.Contains(recvLower, "metric") ||
-			strings.Contains(recvLower, "tracer") || strings.Contains(recvLower, "span") {
+		if scanutil.ContainsAny(recvLower, "log", "slog", "zap", "metric", "tracer", "span") {
 			return true
 		}
 
-		// Kavach gateway/sink hooks.
 		if goKavachIOMethods[method] && (recvLower == "env" || recvLower == "kv" || recvLower == "sc" ||
-			strings.Contains(recvLower, "kavach") || strings.Contains(recvType, "kavach") ||
-			strings.Contains(recvType, "step")) {
+			strings.Contains(recvLower, "kavach") || scanutil.ContainsAny(recvType, "kavach", "step")) {
 			addUniqueSite(&calls, seen, recv+"."+method)
 			return true
 		}
 
-		isNonIOReceiver := strings.Contains(recvLower, "header") || recvLower == "hdr" ||
-			strings.Contains(recvLower, "url") || strings.Contains(recvLower, "query") ||
-			strings.Contains(recvLower, "param") || strings.Contains(recvLower, "form") ||
-			strings.Contains(recvLower, "cookie") || recvLower == "ctx" || recvLower == "req" ||
-			recvLower == "resp" || recvLower == "w"
+		isNonIOReceiver := scanutil.ContainsAny(recvLower, "header", "url", "query", "param", "form", "cookie") ||
+			recvLower == "hdr" || recvLower == "ctx" || recvLower == "req" || recvLower == "resp" || recvLower == "w"
 
-		looksDB := strings.Contains(recvLower, "db") || strings.Contains(recvLower, "pool") ||
-			strings.Contains(recvLower, "pg") || strings.Contains(recvLower, "sql") ||
-			strings.Contains(recvLower, "tx") || strings.Contains(recvLower, "conn") ||
-			strings.Contains(recvLower, "gorm") || strings.Contains(recvLower, "store") ||
-			strings.Contains(recvLower, "repo") ||
-			strings.Contains(recvType, "pool") || strings.Contains(recvType, "db") ||
-			strings.Contains(recvType, "tx") || strings.Contains(recvType, "conn")
-
-		looksRedis := strings.Contains(recvLower, "redis") || strings.Contains(recvLower, "rdb") ||
-			strings.Contains(recvLower, "cache") || strings.Contains(recvLower, "pipe") ||
-			strings.Contains(recvType, "redis") || strings.Contains(recvType, "clusterclient")
-
-		looksHTTP := strings.Contains(recvLower, "http") || strings.Contains(recvLower, "client") ||
-			strings.Contains(recvLower, "hc") || strings.Contains(recvLower, "resty") ||
-			strings.Contains(recvType, "http.client") || strings.Contains(recvType, "client")
-
-		looksKafka := strings.Contains(recvLower, "kafka") || strings.Contains(recvLower, "kgo") ||
-			strings.Contains(recvLower, "producer") || strings.Contains(recvLower, "writer") ||
-			strings.Contains(recvLower, "broker") || strings.Contains(recvLower, "nats") ||
-			strings.Contains(recvLower, "sqs") || strings.Contains(recvLower, "sns") ||
-			strings.Contains(recvLower, "pubsub") || strings.Contains(recvLower, "emitter") ||
+		looksDB := scanutil.ContainsAny(recvLower, "db", "pool", "pg", "sql", "tx", "conn", "gorm", "store", "repo") ||
+			scanutil.ContainsAny(recvType, "pool", "db", "tx", "conn")
+		looksRedis := scanutil.ContainsAny(recvLower, "redis", "rdb", "cache", "pipe") ||
+			scanutil.ContainsAny(recvType, "redis", "clusterclient")
+		looksHTTP := scanutil.ContainsAny(recvLower, "http", "client", "hc", "resty") ||
+			scanutil.ContainsAny(recvType, "http.client", "client")
+		looksKafka := scanutil.ContainsAny(recvLower, "kafka", "kgo", "producer", "writer", "broker", "nats", "sqs", "sns", "pubsub", "emitter") ||
 			recvLower == "env" || recvLower == "kv" ||
-			strings.Contains(recvType, "kgo") || strings.Contains(recvType, "producer") ||
-			strings.Contains(recvType, "writer")
+			scanutil.ContainsAny(recvType, "kgo", "producer", "writer")
 
 		switch {
-		case goDBStrongMethods[method] && !isNonIOReceiver:
-			addUniqueSite(&calls, seen, recv+"."+method)
-		case goDBMethods[method] && (looksDB || hasDBImp) && !isNonIOReceiver:
-			addUniqueSite(&calls, seen, recv+"."+method)
-		case goRedisStrongMethods[method] && !isNonIOReceiver:
-			addUniqueSite(&calls, seen, recv+"."+method)
-		case goRedisCommonMethods[method] && (looksRedis || (hasRedisImp && !isNonIOReceiver && !looksHTTP)):
-			addUniqueSite(&calls, seen, recv+"."+method)
-		case goHTTPClientMethods[method] && (looksHTTP || (hasHTTPImp && !isNonIOReceiver && !looksRedis)):
-			addUniqueSite(&calls, seen, recv+"."+method)
-		case goKafkaSinkMethods[method] && (looksKafka || hasKafkaImp):
+		case goDBStrongMethods[method] && !isNonIOReceiver,
+			goDBMethods[method] && (looksDB || hasDBImp) && !isNonIOReceiver,
+			goRedisStrongMethods[method] && !isNonIOReceiver,
+			goRedisCommonMethods[method] && (looksRedis || (hasRedisImp && !isNonIOReceiver && !looksHTTP)),
+			goHTTPClientMethods[method] && (looksHTTP || (hasHTTPImp && !isNonIOReceiver && !looksRedis)),
+			goKafkaSinkMethods[method] && (looksKafka || hasKafkaImp):
 			addUniqueSite(&calls, seen, recv+"."+method)
 		}
 		return true
@@ -760,11 +643,8 @@ func collectGoIOSites(root ast.Node, imports map[string]string, scope *funcScope
 
 func hasImportMatching(imports map[string]string, needles ...string) bool {
 	for _, pkg := range imports {
-		lower := strings.ToLower(pkg)
-		for _, n := range needles {
-			if strings.Contains(lower, n) {
-				return true
-			}
+		if scanutil.ContainsAny(strings.ToLower(pkg), needles...) {
+			return true
 		}
 	}
 	return false
@@ -798,8 +678,7 @@ func goExprSnippet(e ast.Expr) string {
 	case *ast.Ident:
 		return x.Name
 	case *ast.SelectorExpr:
-		left := goExprSnippet(x.X)
-		if left != "" {
+		if left := goExprSnippet(x.X); left != "" {
 			return left + "." + x.Sel.Name
 		}
 		return x.Sel.Name
@@ -810,14 +689,14 @@ func goExprSnippet(e ast.Expr) string {
 	case *ast.CallExpr:
 		return goExprSnippet(x.Fun) + "()"
 	case *ast.CompositeLit:
-		if t := exprTypeString(x.Type); t != "" {
+		if t := scanutil.ExprTypeString(x.Type); t != "" {
 			return t + "{...}"
 		}
 		return "map{...}"
 	case *ast.TypeAssertExpr:
 		return goExprSnippet(x.X) + ".(...)"
 	default:
-		return exprTypeString(e)
+		return scanutil.ExprTypeString(e)
 	}
 }
 
@@ -836,39 +715,37 @@ var (
 )
 
 func lintTSConcurrency(cleaned, relPath string, imported map[string]bool, rep *DoctorReport) {
-	lineStarts := computeLineStarts(cleaned)
+	lineStarts := scanutil.ComputeLineStarts(cleaned)
 	funcAtLine := computeTSFuncByLine(cleaned)
 	seen := make(map[string]bool)
+
+	recordTSHazard := func(offset int, symbol, category, detail string) {
+		line := scanutil.OffsetToLine(lineStarts, offset)
+		addConcurrencyHazard(rep, seen, CallSite{
+			File: relPath, Line: line, Func: funcAtLine[line],
+			Symbol: symbol, Category: category, Detail: detail,
+		})
+	}
 
 	// 1. Promise.all(...) / Promise.allSettled(...)
 	for _, m := range reTSPromiseAll.FindAllStringSubmatchIndex(cleaned, -1) {
 		method := cleaned[m[2]:m[3]]
 		openParen := strings.LastIndexByte(cleaned[m[0]:m[1]], '(') + m[0]
-		endParen, ok := scanBalancedTS(cleaned, openParen, '(', ')')
+		endParen, ok := scanutil.ScanBalanced(cleaned, openParen, '(', ')')
 		if !ok {
 			continue
 		}
-		body := cleaned[openParen : endParen+1]
-		ios := findTSIOCalls(body, imported)
-		if len(ios) == 0 {
-			continue
+		if ios := findTSIOCalls(cleaned[openParen:endParen+1], imported); len(ios) > 0 {
+			recordTSHazard(m[0], "Promise."+method+" ("+summarizeIOSites(ios)+")", "promise_all",
+				"Concurrent Promise."+method+" executes gateway/sink calls; read-only calls commute within a read span, writes/emits may reorder")
 		}
-		line := offsetToLine(lineStarts, m[0])
-		addConcurrencyHazard(rep, seen, CallSite{
-			File:     relPath,
-			Line:     line,
-			Func:     funcAtLine[line],
-			Symbol:   "Promise." + method + " (" + summarizeIOSites(ios) + ")",
-			Category: "promise_all",
-			Detail:   "Concurrent Promise." + method + " executes gateway/sink calls; read-only calls commute within a read span, writes/emits may reorder",
-		})
 	}
 
 	// 2. for (... of Object.keys(...)) / for (... of Object.entries(...))
 	for _, m := range reTSForObjectLoop.FindAllStringSubmatchIndex(cleaned, -1) {
 		method := cleaned[m[2]:m[3]]
 		openParen := strings.IndexByte(cleaned[m[0]:m[1]], '(') + m[0]
-		endParen, ok := scanBalancedTS(cleaned, openParen, '(', ')')
+		endParen, ok := scanutil.ScanBalanced(cleaned, openParen, '(', ')')
 		if !ok {
 			continue
 		}
@@ -876,26 +753,17 @@ func lintTSConcurrency(cleaned, relPath string, imported map[string]bool, rep *D
 		if bodyEnd <= bodyStart {
 			continue
 		}
-		ios := findTSIOCalls(cleaned[bodyStart:bodyEnd], imported)
-		if len(ios) == 0 {
-			continue
+		if ios := findTSIOCalls(cleaned[bodyStart:bodyEnd], imported); len(ios) > 0 {
+			recordTSHazard(m[0], "for Object."+method+" ("+summarizeIOSites(ios)+")", "object_loop",
+				"Object."+method+" iteration encloses gateway/sink calls; read-only calls commute within a read span")
 		}
-		line := offsetToLine(lineStarts, m[0])
-		addConcurrencyHazard(rep, seen, CallSite{
-			File:     relPath,
-			Line:     line,
-			Func:     funcAtLine[line],
-			Symbol:   "for Object." + method + " (" + summarizeIOSites(ios) + ")",
-			Category: "object_loop",
-			Detail:   "Object." + method + " iteration encloses gateway/sink calls; read-only calls commute within a read span",
-		})
 	}
 
 	// 3. Object.keys(...).forEach(...) / Object.entries(...).map(...)
 	for _, m := range reTSObjectIterMethod.FindAllStringSubmatchIndex(cleaned, -1) {
 		method := cleaned[m[2]:m[3]]
 		openParen := strings.LastIndexByte(cleaned[m[0]:m[1]], '(') + m[0]
-		endParen, ok := scanBalancedTS(cleaned, openParen, '(', ')')
+		endParen, ok := scanutil.ScanBalanced(cleaned, openParen, '(', ')')
 		if !ok {
 			continue
 		}
@@ -906,23 +774,14 @@ func lintTSConcurrency(cleaned, relPath string, imported map[string]bool, rep *D
 		}
 		iterMethod := rest[chain[2]:chain[3]]
 		cbOpen := endParen + 1 + chain[1] - 1
-		cbEnd, ok := scanBalancedTS(cleaned, cbOpen, '(', ')')
+		cbEnd, ok := scanutil.ScanBalanced(cleaned, cbOpen, '(', ')')
 		if !ok {
 			continue
 		}
-		ios := findTSIOCalls(cleaned[cbOpen:cbEnd+1], imported)
-		if len(ios) == 0 {
-			continue
+		if ios := findTSIOCalls(cleaned[cbOpen:cbEnd+1], imported); len(ios) > 0 {
+			recordTSHazard(m[0], "Object."+method+"."+iterMethod+" ("+summarizeIOSites(ios)+")", "object_loop",
+				"Object."+method+"."+iterMethod+" encloses gateway/sink calls; read-only calls commute within a read span")
 		}
-		line := offsetToLine(lineStarts, m[0])
-		addConcurrencyHazard(rep, seen, CallSite{
-			File:     relPath,
-			Line:     line,
-			Func:     funcAtLine[line],
-			Symbol:   "Object." + method + "." + iterMethod + " (" + summarizeIOSites(ios) + ")",
-			Category: "object_loop",
-			Detail:   "Object." + method + "." + iterMethod + " encloses gateway/sink calls; read-only calls commute within a read span",
-		})
 	}
 }
 
@@ -953,17 +812,9 @@ func findTSIOCalls(span string, imported map[string]bool) []string {
 		if isJSKeyword(recv) {
 			continue
 		}
-		recvLower := strings.ToLower(recv)
-		methodLower := strings.ToLower(method)
+		recvLower, methodLower := strings.ToLower(recv), strings.ToLower(method)
 
-		if recvLower == "promise" || recvLower == "object" || recvLower == "array" ||
-			recvLower == "console" || recvLower == "logger" || recvLower == "log" ||
-			recvLower == "math" || recvLower == "json" || recvLower == "date" ||
-			strings.HasSuffix(recvLower, "headers") || strings.Contains(recvLower, "searchparams") ||
-			strings.HasSuffix(recvLower, "params") || strings.HasSuffix(recvLower, "cookies") ||
-			recvLower == "url" || recvLower == "map" || strings.HasSuffix(recvLower, "map") ||
-			recvLower == "set" || recvLower == "weakset" ||
-			recvLower == "weakmap" || recvLower == "reflect" || recvLower == "buffer" {
+		if isTSNonIOReceiver(recvLower) {
 			continue
 		}
 
@@ -975,18 +826,13 @@ func findTSIOCalls(span string, imported map[string]bool) []string {
 		}
 
 		// KafkaJS.
-		if (hasKafka || strings.Contains(recvLower, "producer") || strings.Contains(recvLower, "kafka")) &&
-			(method == "send" || method == "sendBatch") {
+		if (hasKafka || scanutil.ContainsAny(recvLower, "producer", "kafka")) && (method == "send" || method == "sendBatch") {
 			addUniqueSite(&calls, seen, recv+"."+method)
 			continue
 		}
 
 		// SQL / PG / Prisma / Drizzle.
-		looksDB := strings.Contains(recvLower, "pool") || strings.Contains(recvLower, "pg") ||
-			strings.Contains(recvLower, "db") || strings.Contains(recvLower, "prisma") ||
-			strings.Contains(recvLower, "sql") || strings.Contains(recvLower, "tx") ||
-			strings.Contains(recvLower, "client") || strings.Contains(recvLower, "repo") ||
-			strings.Contains(recvLower, "store")
+		looksDB := scanutil.ContainsAny(recvLower, "pool", "pg", "db", "prisma", "sql", "tx", "client", "repo", "store")
 		switch method {
 		case "query", "execute", "findFirst", "findMany", "findUnique", "findUniqueOrThrow", "findFirstOrThrow":
 			if looksDB || hasPG || method == "query" || method == "execute" {
@@ -1001,8 +847,7 @@ func findTSIOCalls(span string, imported map[string]bool) []string {
 		}
 
 		// Redis.
-		looksRedis := strings.Contains(recvLower, "redis") || strings.Contains(recvLower, "rdb") ||
-			strings.Contains(recvLower, "cache") || strings.Contains(recvLower, "ioredis")
+		looksRedis := scanutil.ContainsAny(recvLower, "redis", "rdb", "cache", "ioredis")
 		switch methodLower {
 		case "mget", "setnx", "setex", "hget", "hgetall", "hmget", "hset", "hdel",
 			"lpush", "rpush", "lrange", "sadd", "srem", "smembers", "sismember",
@@ -1016,11 +861,10 @@ func findTSIOCalls(span string, imported map[string]bool) []string {
 			}
 		}
 
-		// HTTP clients (axios/got/ky/superagent/http).
-		looksHTTP := strings.Contains(recvLower, "http") || strings.Contains(recvLower, "client") ||
-			strings.Contains(recvLower, "api") || strings.Contains(recvLower, "axios")
-		if looksHTTP && (methodLower == "get" || methodLower == "post" || methodLower == "put" ||
-			methodLower == "patch" || methodLower == "delete" || methodLower == "head" || methodLower == "request") {
+		// HTTP clients.
+		if scanutil.ContainsAny(recvLower, "http", "client", "api", "axios") &&
+			(methodLower == "get" || methodLower == "post" || methodLower == "put" ||
+				methodLower == "patch" || methodLower == "delete" || methodLower == "head" || methodLower == "request") {
 			addUniqueSite(&calls, seen, recv+"."+method)
 		}
 	}
@@ -1028,38 +872,14 @@ func findTSIOCalls(span string, imported map[string]bool) []string {
 	return calls
 }
 
-func scanBalancedTS(s string, openIdx int, openCh, closeCh byte) (int, bool) {
-	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != openCh {
-		return -1, false
+func isTSNonIOReceiver(recvLower string) bool {
+	switch recvLower {
+	case "promise", "object", "array", "console", "logger", "log", "math", "json", "date",
+		"url", "map", "set", "weakset", "weakmap", "reflect", "buffer":
+		return true
 	}
-	depth := 0
-	var quote byte
-	for i := openIdx; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if c == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '\'' || c == '"' || c == '`' {
-			quote = c
-			continue
-		}
-		if c == openCh {
-			depth++
-		} else if c == closeCh {
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		}
-	}
-	return -1, false
+	return scanutil.HasAnySuffix(recvLower, "headers", "params", "cookies", "map") ||
+		strings.Contains(recvLower, "searchparams")
 }
 
 func scanTSLoopBody(s string, start int) (int, int) {
@@ -1071,7 +891,7 @@ func scanTSLoopBody(s string, start int) (int, int) {
 		return 0, 0
 	}
 	if s[i] == '{' {
-		if end, ok := scanBalancedTS(s, i, '{', '}'); ok {
+		if end, ok := scanutil.ScanBalanced(s, i, '{', '}'); ok {
 			return i, end + 1
 		}
 		return i, len(s)
@@ -1083,37 +903,13 @@ func scanTSLoopBody(s string, start int) (int, int) {
 	return i, j
 }
 
-func computeLineStarts(s string) []int {
-	starts := []int{0}
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return starts
-}
-
-func offsetToLine(lineStarts []int, offset int) int {
-	idx := sort.Search(len(lineStarts), func(i int) bool {
-		return lineStarts[i] > offset
-	})
-	if idx <= 0 {
-		return 1
-	}
-	return idx
-}
-
 func computeTSFuncByLine(cleaned string) map[int]string {
 	lines := strings.Split(cleaned, "\n")
 	out := make(map[int]string, len(lines))
 	curFunc := ""
 	for i, line := range lines {
-		if m := reTSFuncDecl.FindStringSubmatch(line); m != nil {
-			curFunc = m[1]
-		} else if m := reTSArrowDecl.FindStringSubmatch(line); m != nil {
-			curFunc = m[1]
-		} else if m := reTSMethodDec.FindStringSubmatch(line); m != nil && !isJSKeyword(m[1]) {
-			curFunc = m[1]
+		if fn := matchTSFuncName(line); fn != "" {
+			curFunc = fn
 		}
 		out[i+1] = curFunc
 	}

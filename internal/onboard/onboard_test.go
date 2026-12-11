@@ -550,3 +550,49 @@ await consumer.run({
 		}
 	}
 }
+
+func TestInitEdgeModesAndForceOverwrite(t *testing.T) {
+	// Invalid mode returns error.
+	dir := t.TempDir()
+	if _, err := Init(InitOptions{Dir: dir, Mode: "bogus"}); err == nil {
+		t.Fatal("expected error for invalid mode")
+	}
+
+	// Rust + DB-only repo exercises Rust workflow & DB-only starter invariants.
+	rustDir := t.TempDir()
+	writeFixtureFile(t, rustDir, "Cargo.toml", "[package]\nname = \"ledger-rs\"\n[dependencies]\nsqlx = \"0.8\"\n")
+	writeFixtureFile(t, rustDir, "src/main.rs", "fn main() {}\n")
+	res, err := Init(InitOptions{Dir: rustDir, Version: "0.2.0"})
+	if err != nil {
+		t.Fatalf("Init(rust): %v", err)
+	}
+	if res.Language != LangRust {
+		t.Fatalf("language = %q, want rust", res.Language)
+	}
+	wfRaw, err := os.ReadFile(filepath.Join(rustDir, ".github", "workflows", "kavach.yml"))
+	if err != nil || !strings.Contains(string(wfRaw), "cargo build --release") {
+		t.Fatalf("expected cargo build in Rust workflow, got err=%v", err)
+	}
+	// Second run without Force skips map.json; third run with Force overwrites it.
+	res2, err := Init(InitOptions{Dir: rustDir, Version: "0.2.0"})
+	if err != nil {
+		t.Fatalf("Init(skip): %v", err)
+	}
+	res3, err := Init(InitOptions{Dir: rustDir, Force: true, Version: "0.2.0"})
+	if err != nil {
+		t.Fatalf("Init(force): %v", err)
+	}
+	statusByPath := func(actions []FileAction) map[string]string {
+		m := map[string]string{}
+		for _, a := range actions {
+			m[a.Path] = a.Status
+		}
+		return m
+	}
+	if statusByPath(res2.Files)[".kavach/map.json"] != "skipped" {
+		t.Fatalf("expected skipped map.json on second Init, got %v", res2.Files)
+	}
+	if statusByPath(res3.Files)[".kavach/map.json"] != "overwritten" {
+		t.Fatalf("expected overwritten map.json on forced Init, got %v", res3.Files)
+	}
+}

@@ -133,31 +133,19 @@ func Init(opts InitOptions) (*InitResult, error) {
 
 	mapJSONPath := filepath.Join(absDir, ".kavach", "map.json")
 	mapJSONExisted := fileExists(mapJSONPath)
+	mapStatus := "skipped"
 	if !mapJSONExisted || opts.Force {
 		if err := kmap.WriteSpecFile(mapJSONPath, spec); err != nil {
 			return nil, fmt.Errorf("write .kavach/map.json: %w", err)
 		}
-		st, _ := os.Stat(mapJSONPath)
-		sz := 0
-		if st != nil {
-			sz = int(st.Size())
-		}
-		status := "created"
+		mapStatus = "created"
 		if mapJSONExisted {
-			status = "overwritten"
+			mapStatus = "overwritten"
 		}
-		actions = append(actions, FileAction{Path: ".kavach/map.json", Status: status, Bytes: sz})
-	} else {
-		st, _ := os.Stat(mapJSONPath)
-		sz := 0
-		if st != nil {
-			sz = int(st.Size())
-		}
-		actions = append(actions, FileAction{Path: ".kavach/map.json", Status: "skipped", Bytes: sz})
-		if loaded, err := kmap.LoadSpec(mapJSONPath); err == nil {
-			spec = loaded
-		}
+	} else if loaded, err := kmap.LoadSpec(mapJSONPath); err == nil {
+		spec = loaded
 	}
+	actions = append(actions, FileAction{Path: ".kavach/map.json", Status: mapStatus, Bytes: fileSize(mapJSONPath)})
 
 	// 4. .kavach/map.html (Day-0 interactive Flow Canvas using kmap renderer)
 	capsules := findCapsules(capsulesDir)
@@ -442,4 +430,11 @@ func findCapsules(dir string) []string {
 func fileExists(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && !st.IsDir()
+}
+
+func fileSize(path string) int {
+	if st, err := os.Stat(path); err == nil {
+		return int(st.Size())
+	}
+	return 0
 }

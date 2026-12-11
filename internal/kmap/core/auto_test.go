@@ -889,3 +889,94 @@ func ProcessEvent(ctx context.Context, client *kgo.Client, rec *kgo.Record) {
 		t.Fatalf("expected sink_kafka_produce for real franz-go producer")
 	}
 }
+
+func TestAutoSpecFromDirExplicitInvariantsAndPkgCalls(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module github.com/acme/pay\n\ngo 1.23\n\nrequire (\n\tgithub.com/redis/go-redis/v9 v9.5.0\n\tgithub.com/twmb/franz-go v1.18.0\n)\n")
+	write("main.go", `package main
+
+import (
+	"database/sql"
+	"net/http"
+	"github.com/redis/go-redis/v9"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func main() {
+	_, _ = sql.Open("pgx", "dsn")
+	_ = redis.NewClient(nil)
+	_ = kgo.ConsumeTopics("orders_in")
+	_ = kgo.DefaultProduceTopic("orders_out")
+	_, _ = http.Get("https://example.com")
+}
+`)
+	write("web/api.ts", `
+export async function load(pool: any) {
+  await pool.query("SELECT * FROM orders");
+  await fetch("https://example.com/hook");
+}
+`)
+	invPath := filepath.Join(dir, ".kavach", "invariants.yaml")
+	write(".kavach/invariants.yaml", `service: pay
+invariants:
+  - name: single_emit
+    kind: at_most_once_emit
+    sink: kafka:orders_out
+    key: $.order_id
+    on_error_emit_count: 0
+  - name: no_drop
+    kind: anti_lobotomy
+    sinks: [kafka:orders_out, pg:exec]
+    min_ratio_vs_baseline: 1.0
+  - name: balance_non_neg
+    kind: non_negative
+    sink: pg:exec
+    field: $.balance
+`)
+
+	spec, err := AutoSpecFromDir(dir, AutoOptions{InvariantsPath: invPath})
+	if err != nil {
+		t.Fatalf("AutoSpecFromDir: %v", err)
+	}
+	if err := spec.NormalizeAndValidate(); err != nil {
+		t.Fatalf("NormalizeAndValidate: %v", err)
+	}
+	byID := map[string]Node{}
+	for _, n := range spec.Nodes {
+		byID[n.ID] = n
+	}
+	for _, id := range []string{"gw_postgres", "gw_redis", "gw_kafka", "gw_http", "inv_single_emit", "inv_no_drop", "inv_balance_non_neg"} {
+		if _, ok := byID[id]; !ok {
+			t.Errorf("missing expected node %q", id)
+		}
+	}
+
+	// Also exercise fs.FS invariants.yaml loading and additional AutoInvariant kinds.
+	specFS, err := AutoSpecFromFS(os.DirFS(dir), AutoOptions{
+		InvariantsPath: ".kavach/invariants.yaml",
+	})
+	if err != nil {
+		t.Fatalf("AutoSpecFromFS: %v", err)
+	}
+	if len(specFS.Nodes) == 0 {
+		t.Fatal("expected nodes from AutoSpecFromFS")
+	}
+	specExtra, err := AutoSpecFromFS(os.DirFS(dir), AutoOptions{
+		Invariants: []AutoInvariant{
+			{Name: "keep_status", Kind: "value_keep", Field: "$.status"},
+			{Name: "eventual_emit", Kind: "eventually", Sink: "kafka:orders_out", ProofState: "implied"},
+		},
+	})
+	if err != nil || len(specExtra.Nodes) == 0 {
+		t.Fatalf("AutoSpecFromFS(extra): %v", err)
+	}
+}

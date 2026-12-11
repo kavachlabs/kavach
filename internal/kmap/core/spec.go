@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/kavachlabs/kavach/internal/scanutil"
 )
 
 // Spec is a decoded map.json specification.
@@ -459,17 +461,7 @@ func SplitCodeRef(ref string) (path, lineA, lineB string) {
 }
 
 // IsDigits reports whether s is a non-empty ASCII decimal digit string.
-func IsDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
+func IsDigits(s string) bool { return scanutil.IsAllDigits(s) }
 
 // MatchInput evaluates an input-matching rule.
 func (r *Rule) MatchInput(source, position string, data []byte) bool {

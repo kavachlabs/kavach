@@ -16,12 +16,6 @@ import (
 	"github.com/kavachlabs/kavach/replay"
 )
 
-// StaticInput configures BuildStatic for building a replay-free Model.
-type StaticInput = core.StaticInput
-
-// BuildStatic constructs a static Model without invoking replay.
-var BuildStatic = core.BuildStatic
-
 // Input configures building a Model.
 type Input struct {
 	Spec     *Spec
@@ -40,34 +34,6 @@ type Input struct {
 	Patches []string
 	Replay  func(j *journal.Journal, bin string) (*replay.Result, error)
 }
-
-// Model is the unified data/call/invariant/overlay JSON structure embedded in
-// the generated HTML or printed by `kavach map --json`.
-type Model = core.Model
-
-// Fixture is one recorded .kavach incident or baseline journal plus its runs and diff.
-type Fixture = core.Fixture
-
-// Failure summarizes the failure marker recorded in a fixture.
-type Failure = core.Failure
-
-// Run is one execution trace (recorded or replayed) over a fixture.
-type Run = core.Run
-
-// Step is one input step in a run.
-type Step = core.Step
-
-// Out is one emitted output in a step.
-type Out = core.Out
-
-// Hit links a step (or specific output) to a map node.
-type Hit = core.Hit
-
-// NodeStats aggregates hits and invariant violations per node.
-type NodeStats = core.NodeStats
-
-// StatRef identifies a step inside a fixture run.
-type StatRef = core.StatRef
 
 type rawOut struct {
 	Sink string

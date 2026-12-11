@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/kavachlabs/kavach/internal/scanutil"
 )
 
 // ExtractedFinding mirrors a static finding (e.g. from onboard.ScanRulesFS)
@@ -138,7 +140,7 @@ func extractVisualInvariants(sd *autoScanData, opts AutoOptions) ([]synthesizedI
 
 	// 2. Five-source static invariant extraction (hard-excluding docs, tests, api, and test-helper paths).
 	for _, f := range opts.Findings {
-		if isTestHelperPath(f.File) {
+		if scanutil.IsTestHelperPath(f.File) {
 			continue
 		}
 		switch f.Kind {
@@ -175,27 +177,16 @@ func extractVisualInvariants(sd *autoScanData, opts AutoOptions) ([]synthesizedI
 	all := make([]synthesizedInvariant, 0, len(order))
 	for _, key := range order {
 		inv := *byKey[key]
-		inv.codeRefs = limitStrings(dedupStrings(inv.codeRefs), 5)
-		inv.files = dedupStrings(inv.files)
-		inv.sinkTargets = dedupStrings(inv.sinkTargets)
-		inv.handlerHints = dedupStrings(inv.handlerHints)
+		inv.codeRefs = scanutil.LimitStrings(scanutil.DedupStrings(inv.codeRefs), 5)
+		inv.files = scanutil.DedupStrings(inv.files)
+		inv.sinkTargets = scanutil.DedupStrings(inv.sinkTargets)
+		inv.handlerHints = scanutil.DedupStrings(inv.handlerHints)
 		all = append(all, inv)
 	}
 
 	// Rank invariants: explicit > verified > implied transport/clock > enforced schema/state > enforced conservation > implied state.
 	sort.SliceStable(all, func(i, j int) bool {
-		ri, rj := invariantRankScore(all[i]), invariantRankScore(all[j])
-		if ri != rj {
-			return ri > rj
-		}
-		ci, cj := confidenceWeight(all[i].confidence), confidenceWeight(all[j].confidence)
-		if ci != cj {
-			return ci > cj
-		}
-		if len(all[i].codeRefs) != len(all[j].codeRefs) {
-			return len(all[i].codeRefs) > len(all[j].codeRefs)
-		}
-		return all[i].title < all[j].title
+		return compareSynthesizedInvariants(all[i], all[j], true)
 	})
 
 	// Ensure unique IDs across synthesized invariants.
@@ -315,17 +306,22 @@ func selectDiverseTopInvariants(ranked []synthesizedInvariant, maxInv int) []syn
 
 	// Preserve overall rank ordering among the chosen cards.
 	sort.SliceStable(selected, func(i, j int) bool {
-		ri, rj := invariantRankScore(selected[i]), invariantRankScore(selected[j])
-		if ri != rj {
-			return ri > rj
-		}
-		ci, cj := confidenceWeight(selected[i].confidence), confidenceWeight(selected[j].confidence)
-		if ci != cj {
-			return ci > cj
-		}
-		return selected[i].title < selected[j].title
+		return compareSynthesizedInvariants(selected[i], selected[j], false)
 	})
 	return selected
+}
+
+func compareSynthesizedInvariants(a, b synthesizedInvariant, tieByCodeRefs bool) bool {
+	if ra, rb := invariantRankScore(a), invariantRankScore(b); ra != rb {
+		return ra > rb
+	}
+	if ca, cb := confidenceWeight(a.confidence), confidenceWeight(b.confidence); ca != cb {
+		return ca > cb
+	}
+	if tieByCodeRefs && len(a.codeRefs) != len(b.codeRefs) {
+		return len(a.codeRefs) > len(b.codeRefs)
+	}
+	return a.title < b.title
 }
 
 func mergeSynthesizedInvariant(dst *synthesizedInvariant, src synthesizedInvariant) {
@@ -795,7 +791,7 @@ func matchSinkNameForTarget(sd *autoScanData, target string) string {
 		}
 	}
 	if strings.Contains(lower, "produce") || strings.Contains(lower, "kafka") || strings.Contains(lower, "record") {
-		for _, name := range autoSortedSinkKeys(sd.sinks) {
+		for _, name := range scanutil.SortedMapKeys(sd.sinks) {
 			if strings.HasPrefix(name, "kafka:") {
 				return name
 			}
@@ -931,20 +927,4 @@ func nonEmptySlice(s string) []string {
 		return nil
 	}
 	return []string{s}
-}
-
-func dedupStrings(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if s == "" || seen[s] {
-			continue
-		}
-		seen[s] = true
-		out = append(out, s)
-	}
-	return out
 }
