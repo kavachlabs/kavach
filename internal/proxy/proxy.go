@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -59,6 +62,11 @@ type Stats struct {
 	DroppedFrames  uint64 `json:"dropped_frames"`
 }
 
+type faultSlot struct {
+	seq   atomic.Int64
+	fires atomic.Int64
+}
+
 // FaultController schedules deterministic fault injections for PG, Redis, and HTTP.
 type FaultController struct {
 	pgCodes    []string
@@ -67,12 +75,9 @@ type FaultController struct {
 	after      int
 	count      int
 
-	pgSeq      atomic.Int64
-	pgFires    atomic.Int64
-	redisSeq   atomic.Int64
-	redisFires atomic.Int64
-	httpSeq    atomic.Int64
-	httpFires  atomic.Int64
+	pg         faultSlot
+	redis      faultSlot
+	http       faultSlot
 	totalFired atomic.Int64
 }
 
@@ -113,59 +118,44 @@ func (f *FaultController) withinBudget(seq, fires int64) bool {
 	return true
 }
 
-// NextPG evaluates whether to inject a SQLSTATE or connection drop for a PG query.
-func (f *FaultController) NextPG() (sqlstate string, drop bool) {
-	if f == nil || (!f.drop && len(f.pgCodes) == 0) {
+func (f *FaultController) take(s *faultSlot, codes []string, upper bool) (string, bool) {
+	if f == nil || (!f.drop && len(codes) == 0) {
 		return "", false
 	}
-	seq := f.pgSeq.Add(1)
-	fires := f.pgFires.Load()
-	if !f.withinBudget(seq, fires) {
+	seq := s.seq.Add(1)
+	if !f.withinBudget(seq, s.fires.Load()) {
 		return "", false
 	}
-	idx := f.pgFires.Add(1) - 1
+	idx := s.fires.Add(1) - 1
 	f.totalFired.Add(1)
 	if f.drop {
 		return "", true
 	}
-	return f.pgCodes[int(idx)%len(f.pgCodes)], false
+	code := codes[int(idx)%len(codes)]
+	if upper {
+		code = strings.ToUpper(code)
+	}
+	return code, false
+}
+
+// NextPG evaluates whether to inject a SQLSTATE or connection drop for a PG query.
+func (f *FaultController) NextPG() (sqlstate string, drop bool) {
+	return f.take(&f.pg, f.pgCodes, false)
 }
 
 // NextRedis evaluates whether to inject a Redis error or connection drop.
 func (f *FaultController) NextRedis(cmd string) (errCode string, drop bool) {
-	if f == nil || (!f.drop && len(f.redisCodes) == 0) {
-		return "", false
-	}
 	switch strings.ToUpper(cmd) {
 	case "HELLO", "AUTH", "CLIENT", "QUIT":
 		return "", false
 	}
-	seq := f.redisSeq.Add(1)
-	fires := f.redisFires.Load()
-	if !f.withinBudget(seq, fires) {
-		return "", false
-	}
-	idx := f.redisFires.Add(1) - 1
-	f.totalFired.Add(1)
-	if f.drop {
-		return "", true
-	}
-	return strings.ToUpper(f.redisCodes[int(idx)%len(f.redisCodes)]), false
+	return f.take(&f.redis, f.redisCodes, true)
 }
 
 // NextHTTP evaluates whether to inject a connection drop on an HTTP request.
 func (f *FaultController) NextHTTP() bool {
-	if f == nil || !f.drop {
-		return false
-	}
-	seq := f.httpSeq.Add(1)
-	fires := f.httpFires.Load()
-	if !f.withinBudget(seq, fires) {
-		return false
-	}
-	f.httpFires.Add(1)
-	f.totalFired.Add(1)
-	return true
+	_, drop := f.take(&f.http, nil, false)
+	return drop
 }
 
 // Proxy orchestrates PG v3, Redis RESP2/3, and HTTP/1.1 wire-protocol listeners.
@@ -261,14 +251,18 @@ func Start(cfg Config) (*Proxy, error) {
 		p.httpTargetURL = u
 	}
 
+	startAccept := func(ln net.Listener, handler func(net.Conn)) {
+		p.wg.Add(1)
+		go p.acceptLoop(ln, handler)
+	}
+
 	if cfg.PGListen != "" {
 		ln, lerr := net.Listen("tcp", cfg.PGListen)
 		if lerr != nil {
 			return cleanup(fmt.Errorf("proxy: pg listen %s: %w", cfg.PGListen, lerr))
 		}
 		p.pgTCPListener = ln
-		p.wg.Add(1)
-		go p.acceptLoop(ln, p.handlePGConn)
+		startAccept(ln, p.handlePGConn)
 	}
 
 	if cfg.PGUDS != "" {
@@ -280,11 +274,9 @@ func Start(cfg Config) (*Proxy, error) {
 		if lerr != nil {
 			return cleanup(fmt.Errorf("proxy: pg uds %s: %w", sockPath, lerr))
 		}
-		p.pgUDSListener = ln
-		p.pgUDSPath = sockPath
+		p.pgUDSListener, p.pgUDSPath = ln, sockPath
 		p.udsFiles = append(p.udsFiles, sockPath)
-		p.wg.Add(1)
-		go p.acceptLoop(ln, p.handlePGConn)
+		startAccept(ln, p.handlePGConn)
 	}
 
 	if cfg.RedisListen != "" {
@@ -293,8 +285,7 @@ func Start(cfg Config) (*Proxy, error) {
 			return cleanup(fmt.Errorf("proxy: redis listen %s: %w", cfg.RedisListen, lerr))
 		}
 		p.redisTCPListener = ln
-		p.wg.Add(1)
-		go p.acceptLoop(ln, p.handleRedisConn)
+		startAccept(ln, p.handleRedisConn)
 	}
 
 	if cfg.RedisUDS != "" {
@@ -302,11 +293,9 @@ func Start(cfg Config) (*Proxy, error) {
 		if lerr != nil {
 			return cleanup(fmt.Errorf("proxy: redis uds %s: %w", cfg.RedisUDS, lerr))
 		}
-		p.redisUDSListener = ln
-		p.redisUDSPath = cfg.RedisUDS
+		p.redisUDSListener, p.redisUDSPath = ln, cfg.RedisUDS
 		p.udsFiles = append(p.udsFiles, cfg.RedisUDS)
-		p.wg.Add(1)
-		go p.acceptLoop(ln, p.handleRedisConn)
+		startAccept(ln, p.handleRedisConn)
 	}
 
 	if cfg.HTTPListen != "" {
@@ -363,30 +352,18 @@ func (p *Proxy) untrackConn(c net.Conn) {
 	p.mu.Unlock()
 }
 
-func (p *Proxy) PGAddr() string {
-	if p.pgTCPListener == nil {
+func listenerAddr(ln net.Listener) string {
+	if ln == nil {
 		return ""
 	}
-	return p.pgTCPListener.Addr().String()
+	return ln.Addr().String()
 }
 
-func (p *Proxy) PGUDSPath() string { return p.pgUDSPath }
-
-func (p *Proxy) RedisAddr() string {
-	if p.redisTCPListener == nil {
-		return ""
-	}
-	return p.redisTCPListener.Addr().String()
-}
-
+func (p *Proxy) PGAddr() string       { return listenerAddr(p.pgTCPListener) }
+func (p *Proxy) PGUDSPath() string    { return p.pgUDSPath }
+func (p *Proxy) RedisAddr() string    { return listenerAddr(p.redisTCPListener) }
 func (p *Proxy) RedisUDSPath() string { return p.redisUDSPath }
-
-func (p *Proxy) HTTPAddr() string {
-	if p.httpListener == nil {
-		return ""
-	}
-	return p.httpListener.Addr().String()
-}
+func (p *Proxy) HTTPAddr() string     { return listenerAddr(p.httpListener) }
 
 func (p *Proxy) Stats() Stats {
 	return Stats{
@@ -536,15 +513,34 @@ func listenUnix(sockPath string) (net.Listener, error) {
 	return net.Listen("unix", sockPath)
 }
 
+type gatewayRequest struct {
+	Driver        string   `json:"driver"`
+	Op            string   `json:"op"`
+	NormalizedOp  string   `json:"normalized_op"`
+	KeyArgs       []string `json:"key_args,omitempty"`
+	OpFingerprint string   `json:"op_fingerprint"`
+	Args          []string `json:"args,omitempty"`
+	Request       any      `json:"request,omitempty"`
+}
+
+func marshalGatewayRequest(driver, op, normOp string, keyArgs, args []string, req any) []byte {
+	b, _ := json.Marshal(gatewayRequest{
+		Driver:        driver,
+		Op:            op,
+		NormalizedOp:  normOp,
+		KeyArgs:       keyArgs,
+		OpFingerprint: computeFingerprint(driver, normOp, keyArgs),
+		Args:          args,
+		Request:       req,
+	})
+	return b
+}
+
 func computeFingerprint(driver, normalizedOp string, keyArgs []string) string {
 	h := sha256.New()
 	writePart := func(s string) {
 		var lenBuf [4]byte
-		n := len(s)
-		lenBuf[0] = byte(n >> 24)
-		lenBuf[1] = byte(n >> 16)
-		lenBuf[2] = byte(n >> 8)
-		lenBuf[3] = byte(n)
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
 		h.Write(lenBuf[:])
 		h.Write([]byte(s))
 	}
@@ -554,4 +550,23 @@ func computeFingerprint(driver, normalizedOp string, keyArgs []string) string {
 		writePart(k)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:12])
+}
+
+func rawBidirectionalCopy(clientBR *bufio.Reader, client net.Conn, upBR *bufio.Reader, upstream net.Conn) {
+	copyOne := func(dst net.Conn, br *bufio.Reader, src net.Conn, wg *sync.WaitGroup) {
+		defer wg.Done()
+		var r io.Reader = src
+		if br != nil {
+			r = br
+		}
+		_, _ = io.Copy(dst, r)
+		if tc, ok := dst.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go copyOne(upstream, clientBR, client, &wg)
+	go copyOne(client, upBR, upstream, &wg)
+	wg.Wait()
 }

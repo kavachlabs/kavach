@@ -337,13 +337,7 @@ func cmdInstallMCP(u ui, args []string, stdout, stderr io.Writer) int {
 	formatted = append(formatted, '\n')
 
 	if !*dryRun {
-		if dir := filepath.Dir(destPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fmt.Fprintf(stderr, "kavach install-mcp: %v\n", err)
-				return exitError
-			}
-		}
-		if err := os.WriteFile(destPath, formatted, 0o644); err != nil {
+		if err := writeFileEnsuringDir(destPath, formatted, 0o644); err != nil {
 			fmt.Fprintf(stderr, "kavach install-mcp: %v\n", err)
 			return exitError
 		}

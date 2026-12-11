@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -22,24 +21,11 @@ Usage:
 `
 
 func cmdCompose(u ui, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprint(stderr, composeUsage)
-		return exitUsage
-	}
-	sub, args := args[0], args[1:]
-	switch sub {
-	case "init":
-		return cmdComposeInit(u, args, stdout, stderr)
-	case "run":
-		return cmdComposeRun(u, args, stdout, stderr, nil)
-	case "explore":
-		return cmdComposeExplore(u, args, stdout, stderr, nil)
-	case "help", "-h", "--help":
-		fmt.Fprint(stdout, composeUsage)
-		return exitPass
-	}
-	fmt.Fprintf(stderr, "kavach compose: unknown subcommand %q\n\n%s", sub, composeUsage)
-	return exitUsage
+	return dispatchSubcommand("compose", composeUsage, args, stdout, stderr, map[string]func([]string) int{
+		"init":    func(a []string) int { return cmdComposeInit(u, a, stdout, stderr) },
+		"run":     func(a []string) int { return cmdComposeRun(u, a, stdout, stderr, nil) },
+		"explore": func(a []string) int { return cmdComposeExplore(u, a, stdout, stderr, nil) },
+	})
 }
 
 func cmdComposeInit(u ui, args []string, stdout, stderr io.Writer) int {
@@ -54,8 +40,8 @@ func cmdComposeInit(u ui, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return exitUsage
 	}
-	if len(pos) > 1 {
-		fmt.Fprintf(stderr, "kavach compose init: expected at most one directory argument, got %d\n", len(pos))
+	targetDir, ok := optionalDirArg("compose init", pos, *dir, stderr)
+	if !ok {
 		return exitUsage
 	}
 	composeFile := *file
@@ -65,10 +51,6 @@ func cmdComposeInit(u ui, args []string, stdout, stderr io.Writer) int {
 			return exitUsage
 		}
 		composeFile = *composeAlias
-	}
-	targetDir := *dir
-	if len(pos) == 1 {
-		targetDir = pos[0]
 	}
 
 	res, err := compose.Init(targetDir, composeFile, *auto)
@@ -107,6 +89,26 @@ func resolveEffectiveComposeConfig(dir, cfgPath string) (effectiveCfgPath string
 	return effectiveCfgPath, baseDir
 }
 
+func loadComposeConfigAndDriver(dir, cfgPath string, driverOverride compose.ContainerDriver) (*compose.ComposeConfig, string, compose.ContainerDriver, error) {
+	effectiveCfgPath, baseDir := resolveEffectiveComposeConfig(dir, cfgPath)
+	cfg, err := compose.LoadComposeConfig(effectiveCfgPath)
+	if err != nil {
+		return nil, effectiveCfgPath, nil, err
+	}
+	if baseDir != "" {
+		cfg.BaseDir = baseDir
+	}
+	driver := driverOverride
+	if driver == nil {
+		workDir := cfg.BaseDir
+		if workDir == "" {
+			workDir = filepath.Dir(filepath.Dir(effectiveCfgPath))
+		}
+		driver = compose.NewDockerDriver(cfg.ComposeFile, cfg.ProjectName, workDir)
+	}
+	return cfg, effectiveCfgPath, driver, nil
+}
+
 func cmdComposeRun(u ui, args []string, stdout, stderr io.Writer, driverOverride compose.ContainerDriver) int {
 	fs := newFlags("compose run", stderr)
 	dir := fs.String("dir", "", "project directory containing .kavach/compose.yaml")
@@ -125,14 +127,10 @@ func cmdComposeRun(u ui, args []string, stdout, stderr io.Writer, driverOverride
 		return exitUsage
 	}
 
-	effectiveCfgPath, baseDir := resolveEffectiveComposeConfig(*dir, *cfgPath)
-	cfg, err := compose.LoadComposeConfig(effectiveCfgPath)
+	cfg, effectiveCfgPath, driver, err := loadComposeConfigAndDriver(*dir, *cfgPath, driverOverride)
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach compose run: %v\n", err)
 		return exitError
-	}
-	if baseDir != "" {
-		cfg.BaseDir = baseDir
 	}
 
 	var sched compose.Schedule
@@ -142,15 +140,6 @@ func cmdComposeRun(u ui, args []string, stdout, stderr io.Writer, driverOverride
 			fmt.Fprintf(stderr, "kavach compose run: invalid schedule: %v\n", err)
 			return exitUsage
 		}
-	}
-
-	driver := driverOverride
-	if driver == nil {
-		workDir := cfg.BaseDir
-		if workDir == "" {
-			workDir = filepath.Dir(filepath.Dir(effectiveCfgPath))
-		}
-		driver = compose.NewDockerDriver(cfg.ComposeFile, cfg.ProjectName, workDir)
 	}
 
 	start := time.Now()
@@ -193,10 +182,7 @@ func cmdComposeRun(u ui, args []string, stdout, stderr io.Writer, driverOverride
 		fmt.Fprintf(stdout, "%s%.1f ms\n", u.label("wall", 12), ms(wall))
 	}
 
-	if res.Passed {
-		return exitPass
-	}
-	return exitFail
+	return exitPassOrFail(res.Passed)
 }
 
 func cmdComposeExplore(u ui, args []string, stdout, stderr io.Writer, driverOverride compose.ContainerDriver) int {
@@ -225,29 +211,16 @@ func cmdComposeExplore(u ui, args []string, stdout, stderr io.Writer, driverOver
 		return exitUsage
 	}
 
-	effectiveCfgPath, baseDir := resolveEffectiveComposeConfig(*dir, *cfgPath)
-	cfg, err := compose.LoadComposeConfig(effectiveCfgPath)
+	cfg, effectiveCfgPath, driver, err := loadComposeConfigAndDriver(*dir, *cfgPath, driverOverride)
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach compose explore: %v\n", err)
 		return exitError
-	}
-	if baseDir != "" {
-		cfg.BaseDir = baseDir
 	}
 	if *noBaseline {
 		cfg.Explore.VerifyBaseline = false
 	}
 	if *noShrink {
 		cfg.Explore.Shrink = false
-	}
-
-	driver := driverOverride
-	if driver == nil {
-		workDir := cfg.BaseDir
-		if workDir == "" {
-			workDir = filepath.Dir(filepath.Dir(effectiveCfgPath))
-		}
-		driver = compose.NewDockerDriver(cfg.ComposeFile, cfg.ProjectName, workDir)
 	}
 
 	opts := compose.ExploreOptions{
@@ -315,11 +288,5 @@ func cmdComposeExplore(u ui, args []string, stdout, stderr io.Writer, driverOver
 		fmt.Fprintf(stdout, "%s%.1f ms\n", u.label("wall", 12), ms(wall))
 	}
 
-	if passed {
-		return exitPass
-	}
-	return exitFail
+	return exitPassOrFail(passed)
 }
-
-// Keep unused os import check clean if needed
-var _ = os.ErrNotExist

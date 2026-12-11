@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -54,34 +53,14 @@ replay-old.json and replay-new.json in the directory it names.
 `
 
 func cmdContract(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprint(stderr, contractUsage)
-		return exitUsage
-	}
-	sub, args := args[0], args[1:]
-	switch sub {
-	case "init":
-		return contractInit(u, args, stdout, stderr)
-	case "show":
-		return contractShow(u, args, stdout, stderr)
-	case "approve":
-		return contractApprove(u, args, stdin, stdout, stderr)
-	case "check":
-		return contractCheck(u, args, stdout, stderr)
-	case "link":
-		return contractLink(u, args, stdout, stderr)
-	case "help", "-h", "--help":
-		fmt.Fprint(stdout, contractUsage)
-		return exitPass
-	}
-	fmt.Fprintf(stderr, "kavach contract: unknown command %q\n\n%s", sub, contractUsage)
-	return exitUsage
+	return dispatchSubcommand("contract", contractUsage, args, stdout, stderr, map[string]func([]string) int{
+		"init":    func(a []string) int { return contractInit(u, a, stdout, stderr) },
+		"show":    func(a []string) int { return contractShow(u, a, stdout, stderr) },
+		"approve": func(a []string) int { return contractApprove(u, a, stdin, stdout, stderr) },
+		"check":   func(a []string) int { return contractCheck(u, a, stdout, stderr) },
+		"link":    func(a []string) int { return contractLink(u, a, stdout, stderr) },
+	})
 }
-
-type stringList []string
-
-func (s *stringList) String() string     { return strings.Join(*s, ",") }
-func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
 
 func contractInit(u ui, args []string, stdout, stderr io.Writer) int {
 	fs := newFlags("contract init", stderr)
@@ -262,24 +241,13 @@ func contractCheck(u ui, args []string, stdout, stderr io.Writer) int {
 	} else {
 		printCheck(u, stdout, *dir, r, wall)
 	}
-	if r.Passed {
-		return exitPass
-	}
-	return exitFail
+	return exitPassOrFail(r.Passed)
 }
 
 type contractCheckExtra struct {
 	StrictEffectOrder bool
 	RebaseTimestamps  bool
 	InvariantsPath    string
-}
-
-// checkContract checks the build newBin against the contract in dir. With
-// save set, each build's replay of the traffic (not of its variants) is
-// written there too, as kavach replay --json prints it: replay-old.json, and
-// replay-new.json unless the base build's replay already failed the check.
-func checkContract(dir, oldBin, newBin string, noVariants bool, save string) (*contract.Report, time.Duration, error) {
-	return checkContractWithOptions(dir, oldBin, newBin, noVariants, save, contractCheckExtra{})
 }
 
 func checkContractWithOptions(dir, oldBin, newBin string, noVariants bool, save string, extra contractCheckExtra) (*contract.Report, time.Duration, error) {
@@ -303,13 +271,9 @@ func checkContractWithOptions(dir, oldBin, newBin string, noVariants bool, save 
 			if err != nil || j != d.Traffic {
 				return res, err
 			}
-			b, err := json.MarshalIndent(map[string]any{
+			return res, writeJSONFile(filepath.Join(save, name), map[string]any{
 				"fixture": traffic, "verdict": res.String(), "wall_ms": ms(time.Since(start)), "result": res,
-			}, "", "  ")
-			if err == nil {
-				err = os.WriteFile(filepath.Join(save, name), append(b, '\n'), 0o644)
-			}
-			return res, err
+			})
 		}
 	}
 	newRun, closeNew, err := hostContractReplayer(newBin)
@@ -488,10 +452,7 @@ func contractLink(u ui, args []string, stdout, stderr io.Writer) int {
 	} else {
 		printLink(u, stdout, rep, wall)
 	}
-	if rep.Passed {
-		return exitPass
-	}
-	return exitFail
+	return exitPassOrFail(rep.Passed)
 }
 
 func printLink(u ui, w io.Writer, r *contract.LinkReport, wall time.Duration) {

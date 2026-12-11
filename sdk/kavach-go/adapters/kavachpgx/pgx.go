@@ -65,6 +65,29 @@ type Pool struct {
 
 var _ DB = (*Pool)(nil)
 
+var (
+	errNilPool          = errors.New("kavachpgx: nil underlying pgxpool.Pool")
+	errNilSavepointConn = errors.New("kavachpgx: nil connection in SavepointWorker")
+	errNilSQLConn       = errors.New("kavachpgx: nil underlying sql conn")
+)
+
+func applyPoolOptions(opts []PoolOption) poolOptions {
+	var cfg poolOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+func rowFromQuery(rows pgx.Rows, err error) pgx.Row {
+	if err != nil {
+		return &errorRow{err: err}
+	}
+	return &singleRow{rows: rows}
+}
+
 // Wrap wraps an existing *pgxpool.Pool with Kavach record/replay interception.
 // In ModeReplay, pool may be nil and is never dialed or queried.
 func Wrap(kv *kavach.Kavach, pool *pgxpool.Pool) *Pool {
@@ -73,12 +96,7 @@ func Wrap(kv *kavach.Kavach, pool *pgxpool.Pool) *Pool {
 
 // WrapWithOptions wraps pool with opt-in savepoint replay or seed capture options.
 func WrapWithOptions(kv *kavach.Kavach, pool *pgxpool.Pool, opts ...PoolOption) *Pool {
-	var cfg poolOptions
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := applyPoolOptions(opts)
 	if cfg.savepoint != nil && kv != nil {
 		cfg.savepoint.SetKavach(kv)
 	}
@@ -103,12 +121,7 @@ func NewPool(ctx context.Context, kv *kavach.Kavach, dsn string) (*Pool, error) 
 // seed capture hooks. In ModeReplay with WithSavepointWorker, it binds the
 // SavepointWorker without dialing dsn; otherwise it preserves offline stub mode.
 func NewPoolWithOptions(ctx context.Context, kv *kavach.Kavach, dsn string, opts ...PoolOption) (*Pool, error) {
-	var cfg poolOptions
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := applyPoolOptions(opts)
 	if kv != nil && kv.IsReplay() {
 		if cfg.savepoint != nil {
 			cfg.savepoint.SetKavach(kv)
@@ -179,7 +192,7 @@ func (p *Pool) Ping(ctx context.Context) error {
 		return nil
 	}
 	if p.pool == nil {
-		return errors.New("kavachpgx: nil underlying pgxpool.Pool")
+		return errNilPool
 	}
 	return p.pool.Ping(ctx)
 }
@@ -192,36 +205,17 @@ func (p *Pool) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows,
 	if p.savepoint != nil && p.kv != nil && p.kv.IsReplay() {
 		return p.savepoint.Query(ctx, sqlStr, args...)
 	}
-	if p.seedCollector != nil && p.kv != nil && p.kv.IsRecord() {
-		_, _, isWrite, _ := sqlClassify(sqlStr)
-		if isWrite {
-			p.seedCollector.CaptureBeforeWrite(ctx, p.pool, sqlStr, args)
-		}
-	}
-	rows, err := queryPGX(ctx, p.kv, sqlStr, args, func() (pgx.Rows, error) {
+	return queryWithSeed(ctx, p.kv, p.seedCollector, p.pool, sqlStr, args, func() (pgx.Rows, error) {
 		if p.pool == nil {
-			return nil, errors.New("kavachpgx: nil underlying pgxpool.Pool")
+			return nil, errNilPool
 		}
 		return p.pool.Query(ctx, sqlStr, args...)
 	})
-	if err == nil && p.seedCollector != nil && p.kv != nil && p.kv.IsRecord() {
-		_, _, isWrite, _ := sqlClassify(sqlStr)
-		if !isWrite {
-			if rr, ok := rows.(*replayRows); ok && rr.rs != nil {
-				p.seedCollector.CaptureFromSelect(ctx, p.pool, sqlStr, args, rr.rs.Columns, rr.rs.Rows)
-			}
-		}
-	}
-	return rows, err
 }
 
 // QueryRow executes a SQL query expected to return at most one row.
 func (p *Pool) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Row {
-	rows, err := p.Query(ctx, sqlStr, args...)
-	if err != nil {
-		return &errorRow{err: err}
-	}
-	return &singleRow{rows: rows}
+	return rowFromQuery(p.Query(ctx, sqlStr, args...))
 }
 
 // Exec executes a SQL write statement (INSERT/UPDATE/DELETE).
@@ -236,7 +230,7 @@ func (p *Pool) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Com
 	}
 	return execPGX(ctx, p.kv, sqlStr, args, func() (pgconn.CommandTag, error) {
 		if p.pool == nil {
-			return pgconn.CommandTag{}, errors.New("kavachpgx: nil underlying pgxpool.Pool")
+			return pgconn.CommandTag{}, errNilPool
 		}
 		return p.pool.Exec(ctx, sqlStr, args...)
 	})
@@ -250,7 +244,7 @@ func (p *Pool) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNam
 	}
 	return copyFromPGX(ctx, p.kv, tableName, columnNames, rowSrc, func() (int64, error) {
 		if p.pool == nil {
-			return 0, errors.New("kavachpgx: nil underlying pgxpool.Pool")
+			return 0, errNilPool
 		}
 		return p.pool.CopyFrom(ctx, tableName, columnNames, rowSrc)
 	})
@@ -286,13 +280,39 @@ func (p *Pool) BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, er
 		return &wrappedTx{kv: p.kv}, nil
 	}
 	if p.pool == nil {
-		return nil, errors.New("kavachpgx: nil underlying pgxpool.Pool")
+		return nil, errNilPool
 	}
 	tx, err := p.pool.BeginTx(ctx, txOptions)
 	if err != nil {
 		return nil, err
 	}
 	return &wrappedTx{kv: p.kv, raw: tx, seedCollector: p.seedCollector, seedSrc: p.pool}, nil
+}
+
+func queryWithSeed(
+	ctx context.Context,
+	kv *kavach.Kavach,
+	sc *SeedCollector,
+	src QueryExecer,
+	sqlStr string,
+	args []any,
+	liveFn func() (pgx.Rows, error),
+) (pgx.Rows, error) {
+	recording := sc != nil && kv != nil && kv.IsRecord()
+	var isWrite bool
+	if recording {
+		_, _, isWrite, _ = sqlClassify(sqlStr)
+		if isWrite {
+			sc.CaptureBeforeWrite(ctx, src, sqlStr, args)
+		}
+	}
+	rows, err := queryPGX(ctx, kv, sqlStr, args, liveFn)
+	if err == nil && recording && !isWrite {
+		if rr, ok := rows.(*replayRows); ok && rr.rs != nil {
+			sc.CaptureFromSelect(ctx, src, sqlStr, args, rr.rs.Columns, rr.rs.Rows)
+		}
+	}
+	return rows, err
 }
 
 func queryPGX(
@@ -313,16 +333,9 @@ func queryPGX(
 			// Startup probe outside a step: return empty rows offline.
 			return newReplayRows(&RecordedResultSet{CommandTag: defaultCommandTag(sqlStr)}), nil
 		}
-		respBytes, err := kv.ReplayGateway(ctx, call)
+		rs, err := replayResultSet(ctx, kv, call)
 		if err != nil {
-			return nil, reconstructPGError(err)
-		}
-		rs, decErr := unmarshalResultSet(respBytes)
-		if decErr != nil {
-			return nil, decErr
-		}
-		if rs.Error != "" {
-			return nil, reconstructPGError(errors.New(rs.Error))
+			return nil, err
 		}
 		if isWrite && hasReturning {
 			tag := rs.CommandTag
@@ -347,15 +360,7 @@ func queryPGX(
 		kv.RecordGateway(ctx, call)
 		return nil, matErr
 	}
-	if rs.CommandTag == "" {
-		rs.CommandTag = defaultCommandTag(sqlStr)
-	}
-	encoded, _ := marshalResultSet(rs)
-	call.Response = encoded
-	kv.RecordGateway(ctx, call)
-	if isWrite && hasReturning {
-		emitExecOutput(ctx, kv, sqlStr, normSQL, argStrs, rs.CommandTag, int64(len(rs.Rows)), nil)
-	}
+	recordQueryResultSet(ctx, kv, call, rs, sqlStr, normSQL, argStrs, isWrite, hasReturning)
 	return newReplayRows(rs), nil
 }
 
@@ -455,6 +460,10 @@ func copyFromPGX(
 }
 
 func materializePGXRows(rows pgx.Rows) (*RecordedResultSet, error) {
+	return materializeRows(rows, false)
+}
+
+func materializeRows(rows pgx.Rows, preserveJSON bool) (*RecordedResultSet, error) {
 	defer rows.Close()
 	fds := rows.FieldDescriptions()
 	cols := make([]string, len(fds))
@@ -469,6 +478,21 @@ func materializePGXRows(rows pgx.Rows) (*RecordedResultSet, error) {
 		}
 		cells := make([]TypedCell, len(vals))
 		for i, v := range vals {
+			if preserveJSON && v != nil && i < len(fds) && (fds[i].DataTypeOID == pgtype.JSONOID || fds[i].DataTypeOID == pgtype.JSONBOID) {
+				switch x := v.(type) {
+				case string:
+					cells[i] = TypedCell{Type: "json", Val: x}
+				case []byte:
+					cells[i] = TypedCell{Type: "json", Val: string(x)}
+				default:
+					if b, mErr := json.Marshal(x); mErr == nil {
+						cells[i] = TypedCell{Type: "json", Val: string(b)}
+					} else {
+						cells[i] = encodeCell(v)
+					}
+				}
+				continue
+			}
 			cells[i] = encodeCell(v)
 		}
 		outRows = append(outRows, cells)
@@ -476,13 +500,16 @@ func materializePGXRows(rows pgx.Rows) (*RecordedResultSet, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	tag := rows.CommandTag()
-	return &RecordedResultSet{
-		Columns:      cols,
-		Rows:         outRows,
-		CommandTag:   tag.String(),
-		RowsAffected: tag.RowsAffected(),
-	}, nil
+	rs := &RecordedResultSet{
+		Columns: cols,
+		Rows:    outRows,
+	}
+	if !preserveJSON {
+		tag := rows.CommandTag()
+		rs.CommandTag = tag.String()
+		rs.RowsAffected = tag.RowsAffected()
+	}
+	return rs, nil
 }
 
 // NewTracer returns a pgx.QueryTracer suitable for attaching to pgx.ConnConfig.Tracer
@@ -721,32 +748,13 @@ func (t *wrappedTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.
 	if t.closed {
 		return nil, pgx.ErrTxClosed
 	}
-	if t.seedCollector != nil && t.kv != nil && t.kv.IsRecord() {
-		_, _, isWrite, _ := sqlClassify(sqlStr)
-		if isWrite {
-			t.seedCollector.CaptureBeforeWrite(ctx, t.seedSrc, sqlStr, args)
-		}
-	}
-	rows, err := queryPGX(ctx, t.kv, sqlStr, args, func() (pgx.Rows, error) {
+	return queryWithSeed(ctx, t.kv, t.seedCollector, t.seedSrc, sqlStr, args, func() (pgx.Rows, error) {
 		return t.raw.Query(ctx, sqlStr, args...)
 	})
-	if err == nil && t.seedCollector != nil && t.kv != nil && t.kv.IsRecord() {
-		_, _, isWrite, _ := sqlClassify(sqlStr)
-		if !isWrite {
-			if rr, ok := rows.(*replayRows); ok && rr.rs != nil {
-				t.seedCollector.CaptureFromSelect(ctx, t.seedSrc, sqlStr, args, rr.rs.Columns, rr.rs.Rows)
-			}
-		}
-	}
-	return rows, err
 }
 
 func (t *wrappedTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Row {
-	rows, err := t.Query(ctx, sqlStr, args...)
-	if err != nil {
-		return &errorRow{err: err}
-	}
-	return &singleRow{rows: rows}
+	return rowFromQuery(t.Query(ctx, sqlStr, args...))
 }
 
 func (t *wrappedTx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {
@@ -827,11 +835,7 @@ func (br *wrappedBatchResults) Query() (pgx.Rows, error) {
 }
 
 func (br *wrappedBatchResults) QueryRow() pgx.Row {
-	rows, err := br.Query()
-	if err != nil {
-		return &errorRow{err: err}
-	}
-	return &singleRow{rows: rows}
+	return rowFromQuery(br.Query())
 }
 
 func (br *wrappedBatchResults) Close() error {

@@ -431,11 +431,8 @@ func (d *devStreamCollector) handleFrame(kind byte, body []byte) error {
 		} else if !d.envSent && rec.Type != journal.TypeSnapshot {
 			d.ensureGenesisEnv(nil)
 		}
-		if rec.Type == journal.TypeMarker {
-			switch rec.Kind {
-			case journal.MarkerPanic, journal.MarkerError, journal.MarkerInvariant, journal.MarkerCrash:
-				d.stepFailed = true
-			}
+		if rec.Type == journal.TypeMarker && isFailureMarker(rec.Kind) {
+			d.stepFailed = true
 		}
 		d.appendRecord(rec)
 		return nil
@@ -493,11 +490,8 @@ func (d *devStreamCollector) FinishEOF() error {
 
 func (d *devStreamCollector) hasAnyFailureMarker() bool {
 	for _, r := range d.records {
-		if r.Type == journal.TypeMarker {
-			switch r.Kind {
-			case journal.MarkerPanic, journal.MarkerError, journal.MarkerInvariant, journal.MarkerCrash:
-				return true
-			}
+		if r.Type == journal.TypeMarker && isFailureMarker(r.Kind) {
+			return true
 		}
 	}
 	return false

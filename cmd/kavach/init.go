@@ -20,13 +20,9 @@ func cmdInit(u ui, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return exitUsage
 	}
-	if len(pos) > 1 {
-		fmt.Fprintf(stderr, "kavach init: expected at most one directory argument, got %d\n", len(pos))
+	targetDir, ok := optionalDirArg("init", pos, *dir, stderr)
+	if !ok {
 		return exitUsage
-	}
-	targetDir := *dir
-	if len(pos) == 1 {
-		targetDir = pos[0]
 	}
 
 	res, err := onboard.Init(onboard.InitOptions{

@@ -121,24 +121,20 @@ func cmdProxyWithContext(ctx context.Context, u ui, args []string, stdout, stder
 		u.printBanner(stdout)
 		u.header(stdout, "KAVACH WIRE PROXY")
 		fmt.Fprintf(stdout, "%s%s\n", u.label("service", 12), *service)
-		if info.PGAddr != "" {
-			fmt.Fprintf(stdout, "%s%s -> %s\n", u.label("pg-tcp", 12), info.PGAddr, *pgTarget)
+		httpTargetLabel := *httpTarget
+		if httpTargetLabel == "" {
+			httpTargetLabel = "(forward HTTP_PROXY)"
 		}
-		if info.PGUDS != "" {
-			fmt.Fprintf(stdout, "%s%s -> %s\n", u.label("pg-uds", 12), info.PGUDS, *pgTarget)
-		}
-		if info.RedisAddr != "" {
-			fmt.Fprintf(stdout, "%s%s -> %s\n", u.label("redis-tcp", 12), info.RedisAddr, *redisTarget)
-		}
-		if info.RedisUDS != "" {
-			fmt.Fprintf(stdout, "%s%s -> %s\n", u.label("redis-uds", 12), info.RedisUDS, *redisTarget)
-		}
-		if info.HTTPAddr != "" {
-			target := *httpTarget
-			if target == "" {
-				target = "(forward HTTP_PROXY)"
+		for _, row := range [][3]string{
+			{"pg-tcp", info.PGAddr, *pgTarget},
+			{"pg-uds", info.PGUDS, *pgTarget},
+			{"redis-tcp", info.RedisAddr, *redisTarget},
+			{"redis-uds", info.RedisUDS, *redisTarget},
+			{"http", info.HTTPAddr, httpTargetLabel},
+		} {
+			if row[1] != "" {
+				fmt.Fprintf(stdout, "%s%s -> %s\n", u.label(row[0], 12), row[1], row[2])
 			}
-			fmt.Fprintf(stdout, "%s%s -> %s\n", u.label("http", 12), info.HTTPAddr, target)
 		}
 		if *ringPath != "" {
 			fmt.Fprintf(stdout, "%s%s\n", u.label("ring", 12), *ringPath)

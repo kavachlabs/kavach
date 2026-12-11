@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 
 	"github.com/kavachlabs/kavach/internal/kreport"
 )
@@ -15,8 +14,7 @@ func cmdReport(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	kind := fs.String("kind", kreport.KindAuto, "input JSON kind: auto|explore|diff|compose|rules_check")
 	bin := fs.String("bin", "", "override host command in generated replay commands")
 	var outPath string
-	fs.StringVar(&outPath, "o", "", "write rendered report to FILE instead of stdout")
-	fs.StringVar(&outPath, "out", "", "write rendered report to FILE instead of stdout")
+	outFlag(fs, &outPath, "write rendered report to FILE instead of stdout")
 
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -49,13 +47,7 @@ func cmdReport(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	}
 
 	if outPath != "" {
-		if dir := filepath.Dir(outPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fmt.Fprintf(stderr, "kavach report: %v\n", err)
-				return exitError
-			}
-		}
-		if err := os.WriteFile(outPath, []byte(rendered), 0o644); err != nil {
+		if err := writeFileEnsuringDir(outPath, []byte(rendered), 0o644); err != nil {
 			fmt.Fprintf(stderr, "kavach report: %v\n", err)
 			return exitError
 		}

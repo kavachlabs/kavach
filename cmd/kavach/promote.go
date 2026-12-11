@@ -15,8 +15,7 @@ import (
 func cmdPromote(u ui, args []string, stdout, stderr io.Writer) int {
 	fs := newFlags("promote", stderr)
 	var outPath string
-	fs.StringVar(&outPath, "o", "", "output .kavach file (single capsule) or directory (multiple capsules)")
-	fs.StringVar(&outPath, "out", "", "output .kavach file (single capsule) or directory (multiple capsules)")
+	outFlag(fs, &outPath, "output .kavach file (single capsule) or directory (multiple capsules)")
 	invariantsPath := fs.String("invariants", "", "path to .kavach/invariants.yaml (auto-detected if present; \"none\" disables)")
 	asJSON := fs.Bool("json", false, "print promotion summary as JSON")
 
@@ -84,11 +83,9 @@ func cmdPromote(u ui, args []string, stdout, stderr io.Writer) int {
 				}
 				usedPaths[filepath.Join(dir, name)]++
 			}
-			if parent := filepath.Dir(target); parent != "" && parent != "." {
-				if err := os.MkdirAll(parent, 0o755); err != nil {
-					fmt.Fprintf(stderr, "kavach promote: %v\n", err)
-					return exitError
-				}
+			if err := ensureParentDir(target); err != nil {
+				fmt.Fprintf(stderr, "kavach promote: %v\n", err)
+				return exitError
 			}
 			if err := journal.WriteFile(target, pr.Antibody.Header.Meta, pr.Antibody.Records); err != nil {
 				fmt.Fprintf(stderr, "kavach promote: writing %s: %v\n", target, err)

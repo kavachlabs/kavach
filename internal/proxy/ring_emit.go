@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/kavachlabs/kavach/internal/recstream"
 	"github.com/kavachlabs/kavach/journal"
 )
 
@@ -262,21 +264,9 @@ func (g *ShmRing) Close() error {
 
 // --- Frame Encoding ---
 
-func appendBytes(dst, b []byte) []byte {
-	dst = binary.AppendUvarint(dst, uint64(len(b)))
-	return append(dst, b...)
-}
-
-func appendString(dst []byte, s string) []byte {
-	dst = binary.AppendUvarint(dst, uint64(len(s)))
-	return append(dst, s...)
-}
-
 // AppendFrame appends a uvarint-length-prefixed frame (kind + payload) to dst.
 func AppendFrame(dst []byte, kind FrameKind, payload []byte) []byte {
-	dst = binary.AppendUvarint(dst, uint64(1+len(payload)))
-	dst = append(dst, byte(kind))
-	return append(dst, payload...)
+	return recstream.AppendFrame(dst, byte(kind), payload)
 }
 
 // AppendOpenFrame appends a FrameOpen frame with JSON-encoded OpenMeta.
@@ -296,13 +286,7 @@ func AppendOpenFrame(dst []byte, meta OpenMeta) ([]byte, error) {
 
 // AppendFactsFrame appends a FrameFacts frame holding environment facts.
 func AppendFactsFrame(dst []byte, facts []journal.Fact) []byte {
-	var body []byte
-	body = binary.AppendUvarint(body, uint64(len(facts)))
-	for _, f := range facts {
-		body = appendString(body, f.Key)
-		body = append(body, f.Form)
-		body = appendBytes(body, f.Value)
-	}
+	body, _ := journal.AppendPayload(nil, journal.Record{Type: journal.TypeEnvironment, Facts: facts})
 	return AppendFrame(dst, FrameFacts, body)
 }
 
@@ -331,35 +315,14 @@ func AppendRecordFrame(dst []byte, r journal.Record) ([]byte, error) {
 	if r.Type == 0 || r.Type == journal.TypeEnvironment {
 		return dst, fmt.Errorf("proxy ring: record type 0x%02x cannot be sent in FrameRecord", uint8(r.Type))
 	}
-	flags := r.Flags
 	switch r.Type {
 	case journal.TypeGateway, journal.TypeConfig:
-		flags |= FlagCritical
+		r.Flags |= FlagCritical
 	}
-	if flags&^FlagCritical != 0 {
-		return dst, fmt.Errorf("proxy ring: invalid record flags 0x%02x", flags)
+	if r.Flags&^FlagCritical != 0 {
+		return dst, fmt.Errorf("proxy ring: invalid record flags 0x%02x", r.Flags)
 	}
-	start := len(dst)
-	dst = append(dst, 0, byte(FrameRecord), byte(r.Type), flags)
-	var err error
-	dst, err = journal.AppendPayload(dst, r)
-	if err != nil {
-		return dst[:start], err
-	}
-	flen := len(dst) - start - 1
-	if flen > MaxFrameLen {
-		return dst[:start], fmt.Errorf("proxy ring: frame length %d exceeds max %d", flen, MaxFrameLen)
-	}
-	if flen < 0x80 {
-		dst[start] = byte(flen)
-		return dst, nil
-	}
-	var hdr [binary.MaxVarintLen64]byte
-	k := binary.PutUvarint(hdr[:], uint64(flen))
-	dst = append(dst, hdr[:k-1]...)
-	copy(dst[start+k:], dst[start+1:len(dst)-(k-1)])
-	copy(dst[start:], hdr[:k])
-	return dst, nil
+	return recstream.AppendRecordFrame(dst, r)
 }
 
 // Frame is one decoded frame from a KVRING02 ring or stream.
@@ -509,25 +472,16 @@ func NewRingEmitter(service, ringPath string, ringSize uint64, outPath string, s
 	}
 
 	// Emit FrameOpen if ring is fresh or stream is active.
-	if e.shm != nil && e.shm.WriteCursor() == 0 {
+	if (e.shm != nil && e.shm.WriteCursor() == 0) || (e.shm == nil && e.stream != nil) {
 		meta := OpenMeta{
 			Protocol: ProtocolVersion,
 			Service:  service,
 			Start:    journal.StartGenesis,
 			Producer: "kavach-proxy",
-			Ring:     int(e.shm.Capacity()),
-			RingPath: ringPath,
 		}
-		if err := e.writeOpen(meta); err != nil {
-			_ = e.Close()
-			return nil, err
-		}
-	} else if e.shm == nil && e.stream != nil {
-		meta := OpenMeta{
-			Protocol: ProtocolVersion,
-			Service:  service,
-			Start:    journal.StartGenesis,
-			Producer: "kavach-proxy",
+		if e.shm != nil {
+			meta.Ring = int(e.shm.Capacity())
+			meta.RingPath = ringPath
 		}
 		if err := e.writeOpen(meta); err != nil {
 			_ = e.Close()
@@ -560,6 +514,38 @@ func (e *RingEmitter) ensureGenesisEnvLocked() {
 	e.envAdded = true
 }
 
+func (e *RingEmitter) emitRecordsLocked(recs []journal.Record, endStep bool) error {
+	if e.closed {
+		return nil
+	}
+	if e.shm != nil || e.stream != nil {
+		buf := e.buf[:0]
+		for _, r := range recs {
+			var err error
+			buf, err = AppendRecordFrame(buf, r)
+			if err != nil {
+				return err
+			}
+		}
+		if endStep {
+			buf = AppendStepEndFrame(buf)
+		}
+		e.buf = buf
+		if err := e.publishLocked(buf); err != nil {
+			return err
+		}
+	}
+	if e.collectCapsule {
+		e.ensureGenesisEnvLocked()
+		for _, r := range recs {
+			r.Seq = uint64(len(e.records))
+			e.records = append(e.records, r)
+		}
+	}
+	e.recordCount.Add(int64(len(recs)))
+	return nil
+}
+
 // EmitStep atomically emits a complete step: [Clock, Input, interior..., StepEnd].
 // This guarantees concurrent connections never interleave nested FrameRecord(Input) frames.
 func (e *RingEmitter) EmitStep(clockNanos int64, input journal.Record, interior ...journal.Record) error {
@@ -571,15 +557,8 @@ func (e *RingEmitter) EmitStep(clockNanos int64, input journal.Record, interior 
 	}
 	input.Type = journal.TypeInput
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		return nil
-	}
-
-	clockRec := journal.Record{Type: journal.TypeClock, UnixNanos: clockNanos}
 	stepRecs := make([]journal.Record, 0, 2+len(interior))
-	stepRecs = append(stepRecs, clockRec, input)
+	stepRecs = append(stepRecs, journal.Record{Type: journal.TypeClock, UnixNanos: clockNanos}, input)
 	for _, r := range interior {
 		switch r.Type {
 		case journal.TypeGateway, journal.TypeConfig, journal.TypeEnvironment:
@@ -588,32 +567,14 @@ func (e *RingEmitter) EmitStep(clockNanos int64, input journal.Record, interior 
 		stepRecs = append(stepRecs, r)
 	}
 
-	if e.shm != nil || e.stream != nil {
-		buf := e.buf[:0]
-		for _, r := range stepRecs {
-			var err error
-			buf, err = AppendRecordFrame(buf, r)
-			if err != nil {
-				return err
-			}
-		}
-		buf = AppendStepEndFrame(buf)
-		e.buf = buf
-		if err := e.publishLocked(buf); err != nil {
-			return err
-		}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.emitRecordsLocked(stepRecs, true); err != nil {
+		return err
 	}
-
-	if e.collectCapsule {
-		e.ensureGenesisEnvLocked()
-		for _, r := range stepRecs {
-			r.Seq = uint64(len(e.records))
-			e.records = append(e.records, r)
-		}
+	if !e.closed {
+		e.steps.Add(1)
 	}
-
-	e.steps.Add(1)
-	e.recordCount.Add(int64(len(stepRecs)))
 	return nil
 }
 
@@ -631,26 +592,7 @@ func (e *RingEmitter) EmitMarker(kind, message string, data []byte) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed {
-		return nil
-	}
-	if e.shm != nil || e.stream != nil {
-		buf, err := AppendRecordFrame(e.buf[:0], rec)
-		if err != nil {
-			return err
-		}
-		e.buf = buf
-		if err := e.publishLocked(buf); err != nil {
-			return err
-		}
-	}
-	if e.collectCapsule {
-		e.ensureGenesisEnvLocked()
-		rec.Seq = uint64(len(e.records))
-		e.records = append(e.records, rec)
-	}
-	e.recordCount.Add(1)
-	return nil
+	return e.emitRecordsLocked([]journal.Record{rec}, false)
 }
 
 // FlushCapsule writes accumulated records to outPath as a valid .kavach v0.2 capsule.
@@ -671,17 +613,13 @@ func (e *RingEmitter) flushCapsuleLocked() (string, error) {
 	}
 	dest := e.outPath
 	if filepath.Ext(dest) != ".kavach" {
-		if err := os.MkdirAll(dest, 0o755); err != nil {
-			return "", fmt.Errorf("proxy capsule: mkdir %s: %w", dest, err)
-		}
 		e.flushCount++
 		ts := time.Now().UTC().Format("20060102-150405")
 		dest = filepath.Join(dest, fmt.Sprintf("%s-%s-%02d.kavach", sanitizeToken(e.service), ts, e.flushCount))
-	} else {
-		if dir := filepath.Dir(dest); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return "", fmt.Errorf("proxy capsule: mkdir %s: %w", dir, err)
-			}
+	}
+	if dir := filepath.Dir(dest); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("proxy capsule: mkdir %s: %w", dir, err)
 		}
 	}
 	meta := journal.Meta{
@@ -773,26 +711,20 @@ func (e *RingEmitter) Capsules() []string {
 }
 
 func sanitizeToken(s string) string {
-	var out []byte
+	out := make([]byte, len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
 		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
-			out = append(out, c)
+			out[i] = c
 		} else {
-			out = append(out, '-')
+			out[i] = '-'
 		}
 	}
-	for len(out) > 0 && (out[0] == '-' || out[0] == '_') {
-		out = out[1:]
+	if res := strings.Trim(string(out), "-_"); res != "" {
+		return res
 	}
-	for len(out) > 0 && (out[len(out)-1] == '-' || out[len(out)-1] == '_') {
-		out = out[:len(out)-1]
-	}
-	if len(out) == 0 {
-		return "proxy"
-	}
-	return string(out)
+	return "proxy"
 }

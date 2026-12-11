@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,8 +34,7 @@ func cmdShrink(u ui, args []string, stdout, stderr io.Writer) int {
 	bin := fs.String("bin", os.Getenv("KAVACH_BIN"), "host command (kavach-host is appended)")
 	invariantsPath := fs.String("invariants", "", "path to .kavach/invariants.yaml (auto-detected if present; \"none\" disables)")
 	var outPath string
-	fs.StringVar(&outPath, "o", "", "output path for shrunk .kavach fixture")
-	fs.StringVar(&outPath, "out", "", "output path for shrunk .kavach fixture")
+	outFlag(fs, &outPath, "output path for shrunk .kavach fixture")
 	shrinkFields := fs.Bool("shrink-fields", false, "also minimize JSON payload fields using ddmin")
 	causality := fs.Bool("causality", false, "run prefix causality analysis on the shrunk fixture")
 	causalityPoints := fs.Int("causality-points", 8, "initial prefix points spread over 0..N for --causality")
@@ -88,33 +86,7 @@ func cmdShrink(u ui, args []string, stdout, stderr io.Writer) int {
 	wall := time.Since(start)
 
 	if *asJSON {
-		payload := map[string]any{
-			"fixture":                 fixture,
-			"out_file":                outPath,
-			"failure":                 sr.Failure,
-			"verdict":                 sr.Result.String(),
-			"original_steps":          sr.OriginalSteps,
-			"shrunk_steps":            sr.ShrunkSteps,
-			"original_records":        sr.OriginalRecords,
-			"shrunk_records":          sr.ShrunkRecords,
-			"evaluations":             sr.Evaluations,
-			"minimized_steps":         sr.MinimizedSteps,
-			"minimized_batch_records": sr.MinimizedBatchRecords,
-			"minimized_faults":        sr.MinimizedFaults,
-			"minimized_clocks":        sr.MinimizedClocks,
-			"minimized_fields":        sr.MinimizedFields,
-			"wall_ms":                 ms(wall),
-		}
-		if sr.Causality != nil {
-			payload["causality"] = sr.Causality
-		}
-		if *overlayOut != "" {
-			payload["overlay_file"] = *overlayOut
-		}
-		if writeJSON(stdout, stderr, payload) != exitPass {
-			return exitError
-		}
-		return exitPass
+		return writeJSON(stdout, stderr, shrinkJSONPayload(fixture, outPath, *overlayOut, sr, wall))
 	}
 
 	u.printBanner(stdout)
@@ -150,14 +122,31 @@ func cmdShrink(u ui, args []string, stdout, stderr io.Writer) int {
 	return exitPass
 }
 
-func runShrinkCommand(fixture, bin, invPath, outPath string, shrinkFields bool) (*replay.ShrinkResult, error) {
-	return runShrinkCommandWithOptions(shrinkCommandOptions{
-		Fixture:        fixture,
-		Bin:            bin,
-		InvariantsPath: invPath,
-		OutPath:        outPath,
-		ShrinkFields:   shrinkFields,
-	})
+func shrinkJSONPayload(fixture, outPath, overlayOut string, sr *replay.ShrinkResult, wall time.Duration) map[string]any {
+	payload := map[string]any{
+		"fixture":                 fixture,
+		"out_file":                outPath,
+		"failure":                 sr.Failure,
+		"verdict":                 sr.Result.String(),
+		"original_steps":          sr.OriginalSteps,
+		"shrunk_steps":            sr.ShrunkSteps,
+		"original_records":        sr.OriginalRecords,
+		"shrunk_records":          sr.ShrunkRecords,
+		"evaluations":             sr.Evaluations,
+		"minimized_steps":         sr.MinimizedSteps,
+		"minimized_batch_records": sr.MinimizedBatchRecords,
+		"minimized_faults":        sr.MinimizedFaults,
+		"minimized_clocks":        sr.MinimizedClocks,
+		"minimized_fields":        sr.MinimizedFields,
+		"wall_ms":                 ms(wall),
+	}
+	if sr.Causality != nil {
+		payload["causality"] = sr.Causality
+	}
+	if overlayOut != "" {
+		payload["overlay_file"] = overlayOut
+	}
+	return payload
 }
 
 func runShrinkCommandWithOptions(opts shrinkCommandOptions) (*replay.ShrinkResult, error) {
@@ -193,10 +182,8 @@ func runShrinkCommandWithOptions(opts shrinkCommandOptions) (*replay.ShrinkResul
 		return nil, err
 	}
 	if opts.OutPath != "" && sr.Shrunk != nil {
-		if dir := filepath.Dir(opts.OutPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return nil, err
-			}
+		if err := ensureParentDir(opts.OutPath); err != nil {
+			return nil, err
 		}
 		if err := journal.WriteFile(opts.OutPath, sr.Shrunk.Header.Meta, sr.Shrunk.Records); err != nil {
 			return nil, err
@@ -451,14 +438,5 @@ func writeCausalityOverlay(overlayPath, origFixturePath, outPath string, origJ *
 		}},
 	}
 
-	if dir := filepath.Dir(absOv); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	raw, err := json.MarshalIndent(ov, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(absOv, append(raw, '\n'), 0o644)
+	return writeJSONFile(absOv, ov)
 }

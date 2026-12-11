@@ -82,8 +82,7 @@ func describeIncident(path string) incident {
 			input = r.Seq
 		case r.Type == journal.TypeMarker && r.Kind == journal.MarkerTrigger && inc.Trigger == "":
 			inc.Trigger = r.Message
-		case r.Type == journal.TypeMarker && inc.Failure == nil &&
-			(r.Kind == journal.MarkerPanic || r.Kind == journal.MarkerError || r.Kind == journal.MarkerInvariant || r.Kind == journal.MarkerCrash):
+		case r.Type == journal.TypeMarker && inc.Failure == nil && isFailureMarker(r.Kind):
 			inc.Failure = &incidentFailure{Kind: r.Kind, Seq: input, Message: r.Message}
 		}
 	}
@@ -111,13 +110,9 @@ func cmdList(u ui, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return exitUsage
 	}
-	if len(pos) > 1 {
-		fmt.Fprintf(stderr, "kavach list: expected at most one directory, got %d arguments\n", len(pos))
+	root, ok := optionalDirArg("list", pos, ".", stderr)
+	if !ok {
 		return exitUsage
-	}
-	root := "."
-	if len(pos) == 1 {
-		root = pos[0]
 	}
 	list, truncated, err := listIncidents(root)
 	if err != nil {
@@ -125,7 +120,7 @@ func cmdList(u ui, args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	if *asJSON {
-		return writeJSON(stdout, stderr, map[string]any{"root": root, "incidents": orEmpty(list), "truncated": truncated})
+		return writeJSON(stdout, stderr, map[string]any{"root": root, "incidents": nonNilSlice(list), "truncated": truncated})
 	}
 	u.printBanner(stdout)
 	u.header(stdout, "KAVACH INCIDENTS")
@@ -150,11 +145,4 @@ func cmdList(u ui, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s\n", u.paint(fmt.Sprintf("stopped after %d fixtures", maxIncidents), ansiYellow))
 	}
 	return exitPass
-}
-
-func orEmpty(l []incident) []incident {
-	if l == nil {
-		return []incident{}
-	}
-	return l
 }

@@ -7,9 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/internal/onboard"
@@ -26,22 +26,10 @@ Usage:
 `
 
 func cmdRules(u ui, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprint(stderr, rulesUsage)
-		return exitUsage
-	}
-	sub, args := args[0], args[1:]
-	switch sub {
-	case "scan":
-		return cmdRulesScan(u, args, stdout, stderr)
-	case "check":
-		return cmdRulesCheck(u, args, stdout, stderr)
-	case "help", "-h", "--help":
-		fmt.Fprint(stdout, rulesUsage)
-		return exitPass
-	}
-	fmt.Fprintf(stderr, "kavach rules: unknown subcommand %q\n\n%s", sub, rulesUsage)
-	return exitUsage
+	return dispatchSubcommand("rules", rulesUsage, args, stdout, stderr, map[string]func([]string) int{
+		"scan":  func(a []string) int { return cmdRulesScan(u, a, stdout, stderr) },
+		"check": func(a []string) int { return cmdRulesCheck(u, a, stdout, stderr) },
+	})
 }
 
 func cmdRulesScan(u ui, args []string, stdout, stderr io.Writer) int {
@@ -55,13 +43,9 @@ func cmdRulesScan(u ui, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return exitUsage
 	}
-	if len(pos) > 1 {
-		fmt.Fprintf(stderr, "kavach rules scan: expected at most one directory argument, got %d\n", len(pos))
+	targetDir, ok := optionalDirArg("rules scan", pos, *dir, stderr)
+	if !ok {
 		return exitUsage
-	}
-	targetDir := *dir
-	if len(pos) == 1 {
-		targetDir = pos[0]
 	}
 
 	kinds := splitCommaFlags(kindsFlags)
@@ -147,20 +131,7 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *asJSON {
-		out := map[string]any{
-			"invariants_path": invPath,
-			"capsules":        capsules,
-			"passed":          rep.Passed,
-			"summary":         rep.Summary,
-			"rules":           rep.Rules,
-		}
-		if len(inconclusive) > 0 {
-			out["inconclusive"] = inconclusive
-		}
-		if len(rep.LintWarnings) > 0 {
-			out["lint_warnings"] = rep.LintWarnings
-		}
-		if writeJSON(stdout, stderr, out) != exitPass {
+		if writeJSON(stdout, stderr, rulesCheckJSONPayload(invPath, capsules, rep, inconclusive, nil)) != exitPass {
 			return exitError
 		}
 	} else {
@@ -231,10 +202,27 @@ func cmdRulesCheck(u ui, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if rep.Passed {
-		return exitPass
+	return exitPassOrFail(rep.Passed)
+}
+
+func rulesCheckJSONPayload(invPath string, capsules []string, rep *replay.RuleCheckReport, inconclusive []replay.InformationalFinding, wall *time.Duration) map[string]any {
+	out := map[string]any{
+		"invariants_path": invPath,
+		"capsules":        capsules,
+		"passed":          rep.Passed,
+		"summary":         rep.Summary,
+		"rules":           rep.Rules,
 	}
-	return exitFail
+	if len(inconclusive) > 0 {
+		out["inconclusive"] = inconclusive
+	}
+	if len(rep.LintWarnings) > 0 {
+		out["lint_warnings"] = rep.LintWarnings
+	}
+	if wall != nil {
+		out["wall_ms"] = ms(*wall)
+	}
+	return out
 }
 
 func runRulesCheck(capsules []string, bin, invPath string, mutate, strictVacuous bool) (*replay.RuleCheckReport, error) {
@@ -247,13 +235,9 @@ func runRulesCheckWithMeta(capsules []string, bin, invPath string, mutate, stric
 	if err != nil {
 		return nil, nil, err
 	}
-	journals := make([]*journal.Journal, len(capsules))
-	for i, c := range capsules {
-		j, err := journal.ReadFile(c)
-		if err != nil {
-			return nil, nil, err
-		}
-		journals[i] = j
+	journals, err := readJournals(capsules)
+	if err != nil {
+		return nil, nil, err
 	}
 	pool, err := replay.NewHostPool(bin)
 	if err != nil {
@@ -415,22 +399,6 @@ func formatMetamorphicInconclusiveDetail(items []replay.InformationalFinding) st
 	return fmt.Sprintf("inconclusive (%d case(s)): %s on %s%s", total, first.Code, first.Sink, suffix)
 }
 
-func splitCommaFlags(vals []string) []string {
-	var out []string
-	seen := map[string]bool{}
-	for _, v := range vals {
-		for _, part := range strings.Split(v, ",") {
-			p := strings.TrimSpace(part)
-			if p == "" || seen[p] {
-				continue
-			}
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 func expandCapsulePaths(inputs []string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
@@ -506,6 +474,3 @@ func printInvariantStatsBlock(u ui, w io.Writer, heading string, stats []replay.
 		}
 	}
 }
-
-// unused runtime reference avoided if parallel is used elsewhere
-var _ = runtime.NumCPU

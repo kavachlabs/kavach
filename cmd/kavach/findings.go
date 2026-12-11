@@ -18,22 +18,10 @@ Usage:
 `
 
 func cmdFindings(u ui, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprint(stderr, findingsUsage)
-		return exitUsage
-	}
-	sub, args := args[0], args[1:]
-	switch sub {
-	case "list":
-		return cmdFindingsList(u, args, stdout, stderr)
-	case "accept":
-		return cmdFindingsAccept(u, args, stdout, stderr)
-	case "help", "-h", "--help":
-		fmt.Fprint(stdout, findingsUsage)
-		return exitPass
-	}
-	fmt.Fprintf(stderr, "kavach findings: unknown subcommand %q\n\n%s", sub, findingsUsage)
-	return exitUsage
+	return dispatchSubcommand("findings", findingsUsage, args, stdout, stderr, map[string]func([]string) int{
+		"list":   func(a []string) int { return cmdFindingsList(u, a, stdout, stderr) },
+		"accept": func(a []string) int { return cmdFindingsAccept(u, a, stdout, stderr) },
+	})
 }
 
 func cmdFindingsList(u ui, args []string, stdout, stderr io.Writer) int {
@@ -58,7 +46,7 @@ func cmdFindingsList(u ui, args []string, stdout, stderr io.Writer) int {
 		return writeJSON(stdout, stderr, map[string]any{
 			"file":     *file,
 			"service":  kf.Service,
-			"findings": orEmptyFindings(kf.Findings),
+			"findings": nonNilSlice(kf.Findings),
 		})
 	}
 
@@ -174,11 +162,4 @@ func loadOrEmptyKnownFindings(path string) (*kconfig.KnownFindingsFile, error) {
 		return nil, err
 	}
 	return kf, nil
-}
-
-func orEmptyFindings(in []kconfig.KnownFinding) []kconfig.KnownFinding {
-	if in == nil {
-		return []kconfig.KnownFinding{}
-	}
-	return in
 }

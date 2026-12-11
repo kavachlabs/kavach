@@ -1,17 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 
 	"github.com/kavachlabs/kavach/internal/atlas"
-	"github.com/kavachlabs/kavach/internal/kmap"
 	kmapcore "github.com/kavachlabs/kavach/internal/kmap/core"
 )
 
@@ -48,19 +44,8 @@ func cmdAtlas(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) in
 			fmt.Fprintln(stderr, "kavach atlas: missing map model for HTML output")
 			return exitError
 		}
-		var buf bytes.Buffer
-		if err := kmap.RenderHTML(&buf, coreModel); err != nil {
-			fmt.Fprintf(stderr, "kavach atlas: render html: %v\n", err)
-			return exitError
-		}
-		if dir := filepath.Dir(cfg.HTMLOut); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fmt.Fprintf(stderr, "kavach atlas: %v\n", err)
-				return exitError
-			}
-		}
-		if err := os.WriteFile(cfg.HTMLOut, buf.Bytes(), 0o644); err != nil {
-			fmt.Fprintf(stderr, "kavach atlas: write %s: %v\n", cfg.HTMLOut, err)
+		if _, err := renderAndWriteMapHTML(cfg.HTMLOut, coreModel); err != nil {
+			fmt.Fprintf(stderr, "kavach atlas: %v\n", err)
 			return exitError
 		}
 	}

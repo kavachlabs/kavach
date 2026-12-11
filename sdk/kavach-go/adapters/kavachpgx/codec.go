@@ -6,6 +6,7 @@ package kavachpgx
 
 import (
 	"bytes"
+	"context"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
@@ -269,6 +270,41 @@ func buildQueryGatewayCall(query string, args []string) (kavach.GatewayCall, str
 		KeyArgs:      args,
 	}
 	return call, normSQL, isWrite, hasReturning
+}
+
+func replayResultSet(ctx context.Context, kv *kavach.Kavach, call kavach.GatewayCall) (*RecordedResultSet, error) {
+	respBytes, err := kv.ReplayGateway(ctx, call)
+	if err != nil {
+		return nil, reconstructPGError(err)
+	}
+	rs, decErr := unmarshalResultSet(respBytes)
+	if decErr != nil {
+		return nil, decErr
+	}
+	if rs.Error != "" {
+		return nil, reconstructPGError(errors.New(rs.Error))
+	}
+	return rs, nil
+}
+
+func recordQueryResultSet(
+	ctx context.Context,
+	kv *kavach.Kavach,
+	call kavach.GatewayCall,
+	rs *RecordedResultSet,
+	query, normSQL string,
+	argStrs []string,
+	isWrite, hasReturning bool,
+) {
+	if rs.CommandTag == "" {
+		rs.CommandTag = defaultCommandTag(query)
+	}
+	encoded, _ := marshalResultSet(rs)
+	call.Response = encoded
+	kv.RecordGateway(ctx, call)
+	if isWrite && hasReturning {
+		emitExecOutput(ctx, kv, query, normSQL, argStrs, rs.CommandTag, int64(len(rs.Rows)), nil)
+	}
 }
 
 func defaultCommandTag(query string) string {

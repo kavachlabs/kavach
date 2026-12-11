@@ -61,15 +61,7 @@ func (p *Proxy) httpHandler() http.Handler {
 			return
 		}
 
-		if p.faults.NextHTTP() {
-			p.recordHTTPDrop(seq, arrival, r, reqBody)
-			if hj, ok := w.(http.Hijacker); ok {
-				if conn, _, herr := hj.Hijack(); herr == nil {
-					_ = conn.Close()
-					return
-				}
-			}
-			http.Error(w, "connection dropped by kavach proxy", http.StatusBadGateway)
+		if p.maybeDropHTTP(w, seq, arrival, r, reqBody) {
 			return
 		}
 
@@ -78,11 +70,14 @@ func (p *Proxy) httpHandler() http.Handler {
 			http.Error(w, "kavach proxy: no --http-target and request URL is relative", http.StatusBadGateway)
 			return
 		}
+		failBadGateway := func(cause error) {
+			p.recordHTTPStep(seq, arrival, r, targetURL, reqBody, http.StatusBadGateway, "", nil, nil, cause.Error())
+			http.Error(w, cause.Error(), http.StatusBadGateway)
+		}
 
 		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
 		if err != nil {
-			p.recordHTTPStep(seq, arrival, r, targetURL, reqBody, http.StatusBadGateway, "", nil, nil, err.Error())
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			failBadGateway(err)
 			return
 		}
 		copyHTTPHeaders(outReq.Header, r.Header)
@@ -95,16 +90,14 @@ func (p *Proxy) httpHandler() http.Handler {
 
 		resp, doErr := client.Do(outReq)
 		if doErr != nil {
-			p.recordHTTPStep(seq, arrival, r, targetURL, reqBody, http.StatusBadGateway, "", nil, nil, doErr.Error())
-			http.Error(w, doErr.Error(), http.StatusBadGateway)
+			failBadGateway(doErr)
 			return
 		}
 		defer resp.Body.Close()
 
 		respBody, rerr := readLimitedBody(resp.Body, httpMaxBodyBytes)
 		if rerr != nil {
-			p.recordHTTPStep(seq, arrival, r, targetURL, reqBody, http.StatusBadGateway, "", nil, nil, rerr.Error())
-			http.Error(w, rerr.Error(), http.StatusBadGateway)
+			failBadGateway(rerr)
 			return
 		}
 
@@ -117,16 +110,23 @@ func (p *Proxy) httpHandler() http.Handler {
 	})
 }
 
-func (p *Proxy) handleHTTPConnect(w http.ResponseWriter, r *http.Request, seq, arrival int64) {
-	if p.faults.NextHTTP() {
-		p.recordHTTPDrop(seq, arrival, r, nil)
-		if hj, ok := w.(http.Hijacker); ok {
-			if conn, _, herr := hj.Hijack(); herr == nil {
-				_ = conn.Close()
-				return
-			}
+func (p *Proxy) maybeDropHTTP(w http.ResponseWriter, seq, arrival int64, r *http.Request, reqBody []byte) bool {
+	if !p.faults.NextHTTP() {
+		return false
+	}
+	p.recordHTTPStep(seq, arrival, r, p.resolveHTTPTargetURL(r), reqBody, 0, "", nil, nil, "connection dropped by fault injection")
+	if hj, ok := w.(http.Hijacker); ok {
+		if conn, _, herr := hj.Hijack(); herr == nil {
+			_ = conn.Close()
+			return true
 		}
-		http.Error(w, "connection dropped by kavach proxy", http.StatusBadGateway)
+	}
+	http.Error(w, "connection dropped by kavach proxy", http.StatusBadGateway)
+	return true
+}
+
+func (p *Proxy) handleHTTPConnect(w http.ResponseWriter, r *http.Request, seq, arrival int64) {
+	if p.maybeDropHTTP(w, seq, arrival, r, nil) {
 		return
 	}
 
@@ -177,11 +177,6 @@ func (p *Proxy) resolveHTTPTargetURL(r *http.Request) *url.URL {
 		}
 	}
 	return nil
-}
-
-func (p *Proxy) recordHTTPDrop(seq, arrival int64, r *http.Request, reqBody []byte) {
-	u := p.resolveHTTPTargetURL(r)
-	p.recordHTTPStep(seq, arrival, r, u, reqBody, 0, "", nil, nil, "connection dropped by fault injection")
 }
 
 func (p *Proxy) recordHTTPStep(
@@ -236,21 +231,7 @@ func (p *Proxy) recordHTTPStep(
 	assignRecordedBody(&reqEnv.BodyJSON, &reqEnv.Body, reqBody)
 	inputData, _ := json.Marshal(reqEnv)
 
-	gwReqData, _ := json.Marshal(struct {
-		Driver        string   `json:"driver"`
-		Op            string   `json:"op"`
-		NormalizedOp  string   `json:"normalized_op"`
-		KeyArgs       []string `json:"key_args,omitempty"`
-		OpFingerprint string   `json:"op_fingerprint"`
-		Request       any      `json:"request,omitempty"`
-	}{
-		Driver:        "http",
-		Op:            op,
-		NormalizedOp:  op,
-		KeyArgs:       keyArgs,
-		OpFingerprint: computeFingerprint("http", op, keyArgs),
-		Request:       reqEnv,
-	})
+	gwReqData := marshalGatewayRequest("http", op, op, keyArgs, nil, reqEnv)
 
 	respEnv := httpRecordedResp{
 		StatusCode: statusCode,

@@ -179,7 +179,7 @@ func (c *kavachConn) PrepareContext(ctx context.Context, query string) (driver.S
 		return &kavachStmt{conn: c, query: query}, nil
 	}
 	if c.inner == nil {
-		return nil, errors.New("kavachpgx: nil underlying sql conn")
+		return nil, errNilSQLConn
 	}
 	var innerStmt driver.Stmt
 	var err error
@@ -210,7 +210,7 @@ func (c *kavachConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver
 		return &noopSQLTx{}, nil
 	}
 	if c.inner == nil {
-		return nil, errors.New("kavachpgx: nil underlying sql conn")
+		return nil, errNilSQLConn
 	}
 	if bt, ok := c.inner.(driver.ConnBeginTx); ok {
 		return bt.BeginTx(ctx, opts)
@@ -251,46 +251,18 @@ func (c *kavachConn) IsValid() bool {
 func (c *kavachConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	return queryDriver(ctx, c.kv, query, args, func() (driver.Rows, error) {
 		if c.inner == nil {
-			return nil, errors.New("kavachpgx: nil underlying sql conn")
+			return nil, errNilSQLConn
 		}
-		if qc, ok := c.inner.(driver.QueryerContext); ok {
-			rows, err := qc.QueryContext(ctx, query, args)
-			if !errors.Is(err, driver.ErrSkip) {
-				return rows, err
-			}
-		}
-		stmt, err := c.inner.Prepare(query)
-		if err != nil {
-			return nil, err
-		}
-		defer stmt.Close()
-		if sqc, ok := stmt.(driver.StmtQueryContext); ok {
-			return sqc.QueryContext(ctx, args)
-		}
-		return stmt.Query(namedToValues(args))
+		return execInnerQuery(ctx, c.inner, query, args)
 	})
 }
 
 func (c *kavachConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	return execDriver(ctx, c.kv, query, args, func() (driver.Result, error) {
 		if c.inner == nil {
-			return nil, errors.New("kavachpgx: nil underlying sql conn")
+			return nil, errNilSQLConn
 		}
-		if ec, ok := c.inner.(driver.ExecerContext); ok {
-			res, err := ec.ExecContext(ctx, query, args)
-			if !errors.Is(err, driver.ErrSkip) {
-				return res, err
-			}
-		}
-		stmt, err := c.inner.Prepare(query)
-		if err != nil {
-			return nil, err
-		}
-		defer stmt.Close()
-		if sec, ok := stmt.(driver.StmtExecContext); ok {
-			return sec.ExecContext(ctx, args)
-		}
-		return stmt.Exec(namedToValues(args))
+		return execInnerExec(ctx, c.inner, query, args)
 	})
 }
 
@@ -343,19 +315,13 @@ func (s *kavachStmt) Query(args []driver.Value) (driver.Rows, error) {
 
 func (s *kavachStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	return execDriver(ctx, s.conn.kv, s.query, args, func() (driver.Result, error) {
-		if sec, ok := s.inner.(driver.StmtExecContext); ok {
-			return sec.ExecContext(ctx, args)
-		}
-		return s.inner.Exec(namedToValues(args))
+		return execStmtExec(ctx, s.inner, args)
 	})
 }
 
 func (s *kavachStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	return queryDriver(ctx, s.conn.kv, s.query, args, func() (driver.Rows, error) {
-		if sqc, ok := s.inner.(driver.StmtQueryContext); ok {
-			return sqc.QueryContext(ctx, args)
-		}
-		return s.inner.Query(namedToValues(args))
+		return execStmtQuery(ctx, s.inner, args)
 	})
 }
 
@@ -389,8 +355,7 @@ func (c *sqlDBWrapperConn) ResetSession(context.Context) error { return nil }
 
 func (c *sqlDBWrapperConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	return queryDriver(ctx, c.kv, query, args, func() (driver.Rows, error) {
-		anyArgs := namedToAny(args)
-		rows, err := c.inner.QueryContext(ctx, query, anyArgs...)
+		rows, err := c.inner.QueryContext(ctx, query, namedToAny(args)...)
 		if err != nil {
 			return nil, err
 		}
@@ -451,16 +416,9 @@ func queryDriver(
 		if _, ok := kv.ActiveStep(ctx); !ok {
 			return newMemDriverRows(&RecordedResultSet{}), nil
 		}
-		respBytes, err := kv.ReplayGateway(ctx, call)
+		rs, err := replayResultSet(ctx, kv, call)
 		if err != nil {
-			return nil, reconstructPGError(err)
-		}
-		rs, decErr := unmarshalResultSet(respBytes)
-		if decErr != nil {
-			return nil, decErr
-		}
-		if rs.Error != "" {
-			return nil, reconstructPGError(errors.New(rs.Error))
+			return nil, err
 		}
 		if isWrite && hasReturning {
 			tag := rs.CommandTag
@@ -491,15 +449,7 @@ func queryDriver(
 			return nil, matErr
 		}
 	}
-	if rs.CommandTag == "" {
-		rs.CommandTag = defaultCommandTag(query)
-	}
-	encoded, _ := marshalResultSet(rs)
-	call.Response = encoded
-	kv.RecordGateway(ctx, call)
-	if isWrite && hasReturning {
-		emitExecOutput(ctx, kv, query, normSQL, argStrs, rs.CommandTag, int64(len(rs.Rows)), nil)
-	}
+	recordQueryResultSet(ctx, kv, call, rs, query, normSQL, argStrs, isWrite, hasReturning)
 	return newMemDriverRows(rs), nil
 }
 
@@ -637,18 +587,18 @@ func namedToValues(args []driver.NamedValue) []driver.Value {
 	return out
 }
 
-func valuesToNamed(args []driver.Value) []driver.NamedValue {
-	out := make([]driver.NamedValue, len(args))
-	for i, v := range args {
-		out[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
-	}
-	return out
-}
-
 func namedToAny(args []driver.NamedValue) []any {
 	out := make([]any, len(args))
 	for i, a := range args {
 		out[i] = a.Value
+	}
+	return out
+}
+
+func valuesToNamed(args []driver.Value) []driver.NamedValue {
+	out := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		out[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
 	}
 	return out
 }

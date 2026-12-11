@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -47,8 +46,7 @@ func cmdMapWithContext(ctx context.Context, u ui, args []string, stdout, stderr 
 	listenAddr := fs.String("listen", "127.0.0.1:8090", "HTTP listen address for live map server")
 	interval := fs.Duration("interval", 500*time.Millisecond, "poll interval for --watch")
 	var outPath string
-	fs.StringVar(&outPath, "o", "", "output HTML file (default kavach-map.html)")
-	fs.StringVar(&outPath, "out", "", "output HTML file (default kavach-map.html)")
+	outFlag(fs, &outPath, "output HTML file (default kavach-map.html)")
 	asJSON := fs.Bool("json", false, "print the built map model as JSON")
 	maxData := fs.Int("max-data", 512, "max bytes of input/output payload previews (0 omits payloads)")
 	title := fs.String("title", "", "override the map title")
@@ -289,19 +287,8 @@ func cmdMapWithContext(ctx context.Context, u ui, args []string, stdout, stderr 
 
 	var htmlBytes int
 	if writeHTML {
-		var buf bytes.Buffer
-		if err := kmap.RenderHTML(&buf, m); err != nil {
-			fmt.Fprintf(stderr, "kavach map: %v\n", err)
-			return exitError
-		}
-		htmlBytes = buf.Len()
-		if dir := filepath.Dir(htmlDest); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fmt.Fprintf(stderr, "kavach map: %v\n", err)
-				return exitError
-			}
-		}
-		if err := os.WriteFile(htmlDest, buf.Bytes(), 0o644); err != nil {
+		htmlBytes, err = renderAndWriteMapHTML(htmlDest, m)
+		if err != nil {
 			fmt.Fprintf(stderr, "kavach map: %v\n", err)
 			return exitError
 		}

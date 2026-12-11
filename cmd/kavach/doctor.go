@@ -17,13 +17,9 @@ func cmdDoctor(u ui, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return exitUsage
 	}
-	if len(pos) > 1 {
-		fmt.Fprintf(stderr, "kavach doctor: expected at most one directory argument, got %d\n", len(pos))
+	targetDir, ok := optionalDirArg("doctor", pos, *dir, stderr)
+	if !ok {
 		return exitUsage
-	}
-	targetDir := *dir
-	if len(pos) == 1 {
-		targetDir = pos[0]
 	}
 
 	rep, err := onboard.ScanRepo(targetDir)

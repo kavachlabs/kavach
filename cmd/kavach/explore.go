@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/internal/kreport"
 	"github.com/kavachlabs/kavach/journal"
 	"github.com/kavachlabs/kavach/replay"
@@ -110,17 +109,8 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 	payload := exploreJSONPayload(rep, *bin, capsules, wall)
 
 	if *outDir != "" {
-		if err := os.MkdirAll(*outDir, 0o755); err != nil {
-			fmt.Fprintf(stderr, "kavach explore: create %s: %v\n", *outDir, err)
-			return exitError
-		}
-		raw, err := json.MarshalIndent(payload, "", "  ")
-		if err != nil {
-			fmt.Fprintf(stderr, "kavach explore: marshal exploration.json: %v\n", err)
-			return exitError
-		}
 		expPath := filepath.Join(*outDir, "exploration.json")
-		if err := os.WriteFile(expPath, append(raw, '\n'), 0o644); err != nil {
+		if err := writeJSONFile(expPath, payload); err != nil {
 			fmt.Fprintf(stderr, "kavach explore: write %s: %v\n", expPath, err)
 			return exitError
 		}
@@ -141,13 +131,7 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "kavach explore: render markdown: %v\n", err)
 			return exitError
 		}
-		if dir := filepath.Dir(*mdOut); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fmt.Fprintf(stderr, "kavach explore: %v\n", err)
-				return exitError
-			}
-		}
-		if err := os.WriteFile(*mdOut, []byte(md), 0o644); err != nil {
+		if err := writeFileEnsuringDir(*mdOut, []byte(md), 0o644); err != nil {
 			fmt.Fprintf(stderr, "kavach explore: write %s: %v\n", *mdOut, err)
 			return exitError
 		}
@@ -277,10 +261,7 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s%s\n", u.label("wall", 12), u.paint(fmt.Sprintf("%.1f ms", ms(wall)), ansiYellow))
 	}
 
-	if rep.Passed {
-		return exitPass
-	}
-	return exitFail
+	return exitPassOrFail(rep.Passed)
 }
 
 func normalizeExploreModes(target, poolKind, cover string) (string, string, string, error) {
@@ -333,13 +314,9 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 	if strings.TrimSpace(p.Bin) == "" {
 		return nil, errors.New("host command (--bin or KAVACH_BIN) is required")
 	}
-	journals := make([]*journal.Journal, len(p.Capsules))
-	for i, c := range p.Capsules {
-		j, err := journal.ReadFile(c)
-		if err != nil {
-			return nil, err
-		}
-		journals[i] = j
+	journals, err := readJournals(p.Capsules)
+	if err != nil {
+		return nil, err
 	}
 	var replayFn replay.ReplayFunc
 	var covCol *replay.CoverageCollector
@@ -452,39 +429,4 @@ func exploreJSONPayload(rep *replay.ExploreReport, bin string, capsules []string
 		out["uncovered_handlers"] = rep.UncoveredHandlers
 	}
 	return out
-}
-
-func resolveKnownFindingsPath(flagVal, fixturePath string) string {
-	v := strings.TrimSpace(flagVal)
-	if v != "" {
-		if strings.EqualFold(v, "none") || strings.EqualFold(v, "off") {
-			return ""
-		}
-		return v
-	}
-	if p := kconfig.FindKnownFindingsFile("."); p != "" {
-		return p
-	}
-	if fixturePath != "" {
-		if abs, err := filepath.Abs(fixturePath); err == nil {
-			dir := filepath.Dir(abs)
-			for i := 0; i < 3; i++ {
-				if p := kconfig.FindKnownFindingsFile(dir); p != "" {
-					return p
-				}
-				if filepath.Base(dir) == kconfig.DefaultDir {
-					cand := filepath.Join(dir, "known-findings.yaml")
-					if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-						return cand
-					}
-				}
-				parent := filepath.Dir(dir)
-				if parent == dir {
-					break
-				}
-				dir = parent
-			}
-		}
-	}
-	return ""
 }

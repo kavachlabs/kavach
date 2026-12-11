@@ -49,12 +49,37 @@ func ReadRESPValue(r *bufio.Reader) (RESPValue, error) {
 	return readRESPValueDepth(r, 0, false)
 }
 
+func readRESPPairs(r *bufio.Reader, depth, count int, rawBuf *bytes.Buffer) ([]RESPPair, error) {
+	pairs := make([]RESPPair, 0, count)
+	for i := 0; i < count; i++ {
+		k, err := readRESPValueDepth(r, depth+1, false)
+		if err != nil {
+			return nil, err
+		}
+		rawBuf.Write(k.Raw)
+		v, err := readRESPValueDepth(r, depth+1, false)
+		if err != nil {
+			return nil, err
+		}
+		rawBuf.Write(v.Raw)
+		pairs = append(pairs, RESPPair{Key: k, Value: v})
+	}
+	return pairs, nil
+}
+
 func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue, error) {
 	if depth > 64 {
 		return RESPValue{}, errors.New("resp: nesting depth exceeded")
 	}
 	var attrs []RESPPair
 	var rawBuf bytes.Buffer
+	finish := func(v RESPValue) (RESPValue, error) {
+		v.Raw = append([]byte(nil), rawBuf.Bytes()...)
+		if len(attrs) > 0 {
+			v.Attrs = attrs
+		}
+		return v, nil
+	}
 
 	for {
 		line, err := r.ReadBytes('\n')
@@ -77,49 +102,23 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 		body := string(trimmed[1:])
 
 		switch prefix {
-		case '+', '-', ':', ',', '(':
-			val := RESPValue{Type: prefix, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-			switch prefix {
-			case '+', '-':
-				val.Str = body
-			case ':':
-				n, perr := strconv.ParseInt(body, 10, 64)
-				if perr != nil {
-					return RESPValue{}, fmt.Errorf("resp: invalid integer %q: %w", body, perr)
-				}
-				val.Int = n
-			case ',':
-				val.Float = body
-			case '(':
-				val.Str = body
+		case '+', '-', '(':
+			return finish(RESPValue{Type: prefix, Str: body})
+		case ':':
+			n, perr := strconv.ParseInt(body, 10, 64)
+			if perr != nil {
+				return RESPValue{}, fmt.Errorf("resp: invalid integer %q: %w", body, perr)
 			}
-			if len(attrs) > 0 {
-				val.Attrs = attrs
-			}
-			return val, nil
-
+			return finish(RESPValue{Type: prefix, Int: n})
+		case ',':
+			return finish(RESPValue{Type: prefix, Float: body})
 		case '_':
-			val := RESPValue{Type: '_', Null: true, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-			if len(attrs) > 0 {
-				val.Attrs = attrs
-			}
-			return val, nil
-
+			return finish(RESPValue{Type: '_', Null: true})
 		case '#':
-			var b bool
-			switch body {
-			case "t":
-				b = true
-			case "f":
-				b = false
-			default:
+			if body != "t" && body != "f" {
 				return RESPValue{}, fmt.Errorf("resp: invalid bool %q", body)
 			}
-			val := RESPValue{Type: '#', Bool: b, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-			if len(attrs) > 0 {
-				val.Attrs = attrs
-			}
-			return val, nil
+			return finish(RESPValue{Type: '#', Bool: body == "t"})
 
 		case '$', '!', '=':
 			if prefix == '$' && body == "?" {
@@ -149,11 +148,7 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 					rawBuf.Write(chunk)
 					assembled.Write(chunk[:clen])
 				}
-				val := RESPValue{Type: '$', Str: assembled.String(), Raw: append([]byte(nil), rawBuf.Bytes()...)}
-				if len(attrs) > 0 {
-					val.Attrs = attrs
-				}
-				return val, nil
+				return finish(RESPValue{Type: '$', Str: assembled.String()})
 			}
 
 			n, perr := strconv.Atoi(body)
@@ -161,11 +156,7 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 				return RESPValue{}, fmt.Errorf("resp: invalid bulk length %q: %w", body, perr)
 			}
 			if n < 0 {
-				val := RESPValue{Type: prefix, Null: true, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-				if len(attrs) > 0 {
-					val.Attrs = attrs
-				}
-				return val, nil
+				return finish(RESPValue{Type: prefix, Null: true})
 			}
 			buf := make([]byte, n+2)
 			if _, rerr := io.ReadFull(r, buf); rerr != nil {
@@ -173,17 +164,14 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 			}
 			rawBuf.Write(buf)
 			data := buf[:n]
-			val := RESPValue{Type: prefix, Raw: append([]byte(nil), rawBuf.Bytes()...)}
+			val := RESPValue{Type: prefix}
 			if prefix == '=' && len(data) >= 4 && data[3] == ':' {
 				val.Verbatim = string(data[:3])
 				val.Str = string(data[4:])
 			} else {
 				val.Str = string(data)
 			}
-			if len(attrs) > 0 {
-				val.Attrs = attrs
-			}
-			return val, nil
+			return finish(val)
 
 		case '*', '~', '>':
 			if body == "?" {
@@ -209,11 +197,7 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 					rawBuf.Write(elem.Raw)
 					elems = append(elems, elem)
 				}
-				val := RESPValue{Type: prefix, Elems: elems, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-				if len(attrs) > 0 {
-					val.Attrs = attrs
-				}
-				return val, nil
+				return finish(RESPValue{Type: prefix, Elems: elems})
 			}
 
 			count, perr := strconv.Atoi(body)
@@ -221,11 +205,7 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 				return RESPValue{}, fmt.Errorf("resp: invalid array count %q: %w", body, perr)
 			}
 			if count < 0 {
-				val := RESPValue{Type: prefix, Null: true, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-				if len(attrs) > 0 {
-					val.Attrs = attrs
-				}
-				return val, nil
+				return finish(RESPValue{Type: prefix, Null: true})
 			}
 			elems := make([]RESPValue, 0, count)
 			for i := 0; i < count; i++ {
@@ -236,11 +216,7 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 				rawBuf.Write(elem.Raw)
 				elems = append(elems, elem)
 			}
-			val := RESPValue{Type: prefix, Elems: elems, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-			if len(attrs) > 0 {
-				val.Attrs = attrs
-			}
-			return val, nil
+			return finish(RESPValue{Type: prefix, Elems: elems})
 
 		case '%':
 			count, perr := strconv.Atoi(body)
@@ -248,50 +224,24 @@ func readRESPValueDepth(r *bufio.Reader, depth int, allowInline bool) (RESPValue
 				return RESPValue{}, fmt.Errorf("resp: invalid map count %q: %w", body, perr)
 			}
 			if count < 0 {
-				val := RESPValue{Type: '%', Null: true, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-				if len(attrs) > 0 {
-					val.Attrs = attrs
-				}
-				return val, nil
+				return finish(RESPValue{Type: '%', Null: true})
 			}
-			pairs := make([]RESPPair, 0, count)
-			for i := 0; i < count; i++ {
-				k, kerr := readRESPValueDepth(r, depth+1, false)
-				if kerr != nil {
-					return RESPValue{}, kerr
-				}
-				rawBuf.Write(k.Raw)
-				v, verr := readRESPValueDepth(r, depth+1, false)
-				if verr != nil {
-					return RESPValue{}, verr
-				}
-				rawBuf.Write(v.Raw)
-				pairs = append(pairs, RESPPair{Key: k, Value: v})
+			pairs, perr := readRESPPairs(r, depth, count, &rawBuf)
+			if perr != nil {
+				return RESPValue{}, perr
 			}
-			val := RESPValue{Type: '%', Pairs: pairs, Raw: append([]byte(nil), rawBuf.Bytes()...)}
-			if len(attrs) > 0 {
-				val.Attrs = attrs
-			}
-			return val, nil
+			return finish(RESPValue{Type: '%', Pairs: pairs})
 
 		case '|':
 			count, perr := strconv.Atoi(body)
 			if perr != nil || count < 0 {
 				return RESPValue{}, fmt.Errorf("resp: invalid attribute count %q", body)
 			}
-			for i := 0; i < count; i++ {
-				k, kerr := readRESPValueDepth(r, depth+1, false)
-				if kerr != nil {
-					return RESPValue{}, kerr
-				}
-				rawBuf.Write(k.Raw)
-				v, verr := readRESPValueDepth(r, depth+1, false)
-				if verr != nil {
-					return RESPValue{}, verr
-				}
-				rawBuf.Write(v.Raw)
-				attrs = append(attrs, RESPPair{Key: k, Value: v})
+			pairs, perr := readRESPPairs(r, depth, count, &rawBuf)
+			if perr != nil {
+				return RESPValue{}, perr
 			}
+			attrs = append(attrs, pairs...)
 			// Attribute frame precedes the actual reply value; continue loop to read it.
 			continue
 
@@ -361,7 +311,8 @@ func (p *Proxy) handleRedisConn(client net.Conn) {
 				if _, werr := client.Write([]byte(wireErr)); werr != nil {
 					return
 				}
-				p.recordRedisStep(pending.args, RESPValue{Type: '-', Str: strings.TrimPrefix(strings.TrimSuffix(wireErr, "\r\n"), "-")}, strings.TrimPrefix(strings.TrimSuffix(wireErr, "\r\n"), "-"), true)
+				errMsg := strings.TrimPrefix(strings.TrimSuffix(wireErr, "\r\n"), "-")
+				p.recordRedisStep(pending.args, RESPValue{Type: '-', Str: errMsg}, errMsg, true)
 				continue
 			}
 
@@ -445,21 +396,7 @@ func (p *Proxy) recordRedisStep(args []string, reply RESPValue, errStr string, i
 	cmdLower := strings.ToLower(args[0])
 	keyArgs := extractRedisKeyArgs(cmdLower, args)
 
-	reqBytes, _ := json.Marshal(struct {
-		Driver        string   `json:"driver"`
-		Op            string   `json:"op"`
-		NormalizedOp  string   `json:"normalized_op"`
-		KeyArgs       []string `json:"key_args,omitempty"`
-		OpFingerprint string   `json:"op_fingerprint"`
-		Args          []string `json:"args,omitempty"`
-	}{
-		Driver:        "redis",
-		Op:            cmdUpper,
-		NormalizedOp:  cmdUpper,
-		KeyArgs:       keyArgs,
-		OpFingerprint: computeFingerprint("redis", cmdUpper, keyArgs),
-		Args:          args[1:],
-	})
+	reqBytes := marshalGatewayRequest("redis", cmdUpper, cmdUpper, keyArgs, args[1:], nil)
 
 	respBytes, _ := json.Marshal(reply)
 

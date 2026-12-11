@@ -4,20 +4,14 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/journal"
 	"github.com/kavachlabs/kavach/replay"
 	kavach "github.com/kavachlabs/kavach/sdk/go"
@@ -104,6 +98,33 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+var (
+	uiCommands = map[string]func(ui, []string, io.Writer, io.Writer) int{
+		"init":        cmdInit,
+		"doctor":      cmdDoctor,
+		"dev":         cmdDev,
+		"proxy":       cmdProxy,
+		"skills":      cmdSkills,
+		"install-mcp": cmdInstallMCP,
+		"inspect":     cmdInspect,
+		"diff":        cmdDiff,
+		"explore":     cmdExplore,
+		"shrink":      cmdShrink,
+		"promote":     cmdPromote,
+		"rules":       cmdRules,
+		"findings":    cmdFindings,
+		"compose":     cmdCompose,
+		"list":        cmdList,
+		"map":         cmdMap,
+	}
+	stdinCommands = map[string]func(ui, []string, io.Reader, io.Writer, io.Writer) int{
+		"replay":   cmdReplay,
+		"report":   cmdReport,
+		"contract": cmdContract,
+		"atlas":    cmdAtlas,
+	}
+)
+
 func run(args []string, stdout, stderr io.Writer) int {
 	noBanner := false
 	rest := args[:0:0]
@@ -121,47 +142,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	cmd, args := args[0], args[1:]
+	if fn, ok := uiCommands[cmd]; ok {
+		return fn(u, args, stdout, stderr)
+	}
+	if fn, ok := stdinCommands[cmd]; ok {
+		return fn(u, args, os.Stdin, stdout, stderr)
+	}
 	switch cmd {
-	case "init":
-		return cmdInit(u, args, stdout, stderr)
-	case "doctor":
-		return cmdDoctor(u, args, stdout, stderr)
-	case "dev":
-		return cmdDev(u, args, stdout, stderr)
-	case "proxy":
-		return cmdProxy(u, args, stdout, stderr)
-	case "skills":
-		return cmdSkills(u, args, stdout, stderr)
-	case "install-mcp":
-		return cmdInstallMCP(u, args, stdout, stderr)
-	case "inspect":
-		return cmdInspect(u, args, stdout, stderr)
-	case "replay":
-		return cmdReplay(u, args, os.Stdin, stdout, stderr)
-	case "diff":
-		return cmdDiff(u, args, stdout, stderr)
-	case "explore":
-		return cmdExplore(u, args, stdout, stderr)
-	case "shrink":
-		return cmdShrink(u, args, stdout, stderr)
-	case "promote":
-		return cmdPromote(u, args, stdout, stderr)
-	case "rules":
-		return cmdRules(u, args, stdout, stderr)
-	case "findings":
-		return cmdFindings(u, args, stdout, stderr)
-	case "report":
-		return cmdReport(u, args, os.Stdin, stdout, stderr)
-	case "compose":
-		return cmdCompose(u, args, stdout, stderr)
-	case "list":
-		return cmdList(u, args, stdout, stderr)
-	case "contract":
-		return cmdContract(u, args, os.Stdin, stdout, stderr)
-	case "map":
-		return cmdMap(u, args, stdout, stderr)
-	case "atlas":
-		return cmdAtlas(u, args, os.Stdin, stdout, stderr)
 	case "mcp":
 		return cmdMCP(args, os.Stdin, stdout, stderr)
 	case "version", "--version", "-version", "-v":
@@ -175,34 +162,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stderr, "kavach: unknown command %q\n\n%s", cmd, usage)
 	return exitUsage
-}
-
-func parse(fs *flag.FlagSet, args []string) ([]string, error) {
-	var pos []string
-	for {
-		if err := fs.Parse(args); err != nil {
-			return nil, err
-		}
-		if fs.NArg() == 0 {
-			return pos, nil
-		}
-		pos = append(pos, fs.Arg(0))
-		args = fs.Args()[1:]
-	}
-}
-
-func newFlags(name string, stderr io.Writer) *flag.FlagSet {
-	fs := flag.NewFlagSet("kavach "+name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	return fs
-}
-
-func oneFixture(name string, pos []string, stderr io.Writer) (string, bool) {
-	if len(pos) != 1 {
-		fmt.Fprintf(stderr, "kavach %s: expected exactly one fixture, got %d arguments\n", name, len(pos))
-		return "", false
-	}
-	return pos[0], true
 }
 
 func cmdInspect(u ui, args []string, stdout, stderr io.Writer) int {
@@ -353,48 +312,6 @@ func indent(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
-}
-
-func writeJSON(stdout, stderr io.Writer, v any) int {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return exitError
-	}
-	stdout.Write(append(b, '\n'))
-	return exitPass
-}
-
-type optionalUint64 struct {
-	set bool
-	val uint64
-}
-
-func (o *optionalUint64) String() string {
-	if !o.set {
-		return ""
-	}
-	return strconv.FormatUint(o.val, 10)
-}
-
-func (o *optionalUint64) Set(s string) error {
-	v, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return err
-	}
-	o.set, o.val = true, v
-	return nil
-}
-
-func replayWith(bin, fixture string) (*replay.Result, time.Duration, error) {
-	return replayWithOpts(bin, fixture, replay.Options{})
-}
-
 func replayWithOpts(bin, fixture string, opts replay.Options) (*replay.Result, time.Duration, error) {
 	if bin == "" {
 		return nil, 0, errors.New("no host command: pass --bin or set KAVACH_BIN")
@@ -406,43 +323,6 @@ func replayWithOpts(bin, fixture string, opts replay.Options) (*replay.Result, t
 	start := time.Now()
 	res, err := replay.RunHostWith(j, bin, opts)
 	return res, time.Since(start), err
-}
-
-func resolveInvariantsPath(flagVal, fixturePath string) string {
-	v := strings.TrimSpace(flagVal)
-	if v != "" {
-		if strings.EqualFold(v, "none") || strings.EqualFold(v, "off") {
-			return ""
-		}
-		return v
-	}
-	if p := kconfig.FindInvariantsFile("."); p != "" {
-		return p
-	}
-	if fixturePath != "" {
-		abs, err := filepath.Abs(fixturePath)
-		if err == nil {
-			// Check parent dirs up to 2 levels (e.g. <repo>/.kavach/capsules/foo.kavach -> <repo>/.kavach/invariants.yaml).
-			dir := filepath.Dir(abs)
-			for i := 0; i < 3; i++ {
-				if p := kconfig.FindInvariantsFile(dir); p != "" {
-					return p
-				}
-				if filepath.Base(dir) == kconfig.DefaultDir {
-					cand := filepath.Join(dir, "invariants.yaml")
-					if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-						return cand
-					}
-				}
-				parent := filepath.Dir(dir)
-				if parent == dir {
-					break
-				}
-				dir = parent
-			}
-		}
-	}
-	return ""
 }
 
 func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -469,10 +349,11 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "kavach replay: --repeat must be >= 1")
 		return exitUsage
 	}
-	var opts replay.Options
-	opts.InvariantsPath = resolveInvariantsPath(*invariantsPath, path)
-	opts.RebaseTimestamps = *rebaseTimestamps
-	opts.Repeat = *repeat
+	opts := replay.Options{
+		InvariantsPath:   resolveInvariantsPath(*invariantsPath, path),
+		RebaseTimestamps: *rebaseTimestamps,
+		Repeat:           *repeat,
+	}
 	if until.set {
 		uval := until.val
 		opts.Until = &uval
@@ -525,8 +406,7 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintf(stdout, "%s%s · start %s · %d records · %d steps replayed\n", u.label("service", 10), res.Service, res.Start, res.Records, len(res.Steps))
 		if res.Until != nil {
 			if len(res.Steps) > 0 {
-				last := res.Steps[len(res.Steps)-1].Seq
-				fmt.Fprintf(stdout, "%sseq %d (stopped at step seq %d)\n", u.label("until", 10), *res.Until, last)
+				fmt.Fprintf(stdout, "%sseq %d (stopped at step seq %d)\n", u.label("until", 10), *res.Until, res.Steps[len(res.Steps)-1].Seq)
 			} else {
 				fmt.Fprintf(stdout, "%sseq %d (no steps <= %d)\n", u.label("until", 10), *res.Until, *res.Until)
 			}
@@ -561,10 +441,7 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 			fmt.Fprintf(stdout, "\n%s\n", u.paint(fmt.Sprintf("next: fix the handler, build it, then run kavach diff %s --old %s --new <new-binary>", path, *bin), ansiDim))
 		}
 	}
-	if res.Passed() {
-		return exitPass
-	}
-	return exitFail
+	return exitPassOrFail(res.Passed())
 }
 
 func printProbes(u ui, stdout io.Writer, res *replay.Result) {
@@ -608,460 +485,6 @@ func synthesized(res *replay.Result) int {
 		n += s.Synthesized
 	}
 	return n
-}
-
-func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
-
-func cmdDiff(u ui, args []string, stdout, stderr io.Writer) int {
-	fs := newFlags("diff", stderr)
-	oldBin := fs.String("old", "", "host command for the code that failed")
-	newBin := fs.String("new", "", "host command for the candidate fix")
-	invariantsPath := fs.String("invariants", "", "path to declarative .kavach/invariants.yaml (auto-detected if present; \"none\" disables)")
-	minVariants := fs.Int("variants", replay.DefaultMinVariants, "variants of the incident the fix must also pass; 0 checks only the recorded journal")
-	regressions := fs.Int("regressions", replay.DefaultRegressions, "regression variants of earlier, similar inputs the fix must leave unchanged; 0 skips them")
-	var withoutFlags stringList
-	fs.Var(&withoutFlags, "without", "comma-separated mutation kinds to omit (gateway_fault,batch_commit_advance,clock,field,pair,move,drop,duplicate)")
-	strictEffectOrder := fs.Bool("strict-effect-order", false, "fail with reordered_effects@N whenever --new swaps two mutating effects relative to --old")
-	rebaseTimestamps := fs.Bool("rebase-timestamps", false, "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying the fixture")
-	repeat := fs.Int("repeat", 1, "replay the recorded fixture N times per build to detect non-deterministic intra-step effect ordering")
-	keep := fs.String("keep", "", "directory to save failing variants in (default: a new temporary directory)")
-	asJSON := fs.Bool("json", false, "print the verification as JSON")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return exitUsage
-	}
-	if len(pos) == 0 {
-		fmt.Fprintln(stderr, "kavach diff: expected at least one fixture, got 0 arguments")
-		return exitUsage
-	}
-	if *oldBin == "" || *newBin == "" {
-		fmt.Fprintln(stderr, "kavach diff: both --old and --new are required")
-		return exitUsage
-	}
-	if *minVariants < 0 {
-		fmt.Fprintln(stderr, "kavach diff: --variants must not be negative")
-		return exitUsage
-	}
-	if *regressions < 0 {
-		fmt.Fprintln(stderr, "kavach diff: --regressions must not be negative")
-		return exitUsage
-	}
-	if *repeat < 1 {
-		fmt.Fprintln(stderr, "kavach diff: --repeat must be >= 1")
-		return exitUsage
-	}
-
-	excludeKinds := splitCommaFlags(withoutFlags)
-	extra := diffRunOptions{
-		StrictEffectOrder: *strictEffectOrder,
-		RebaseTimestamps:  *rebaseTimestamps,
-		Repeat:            *repeat,
-	}
-
-	if len(pos) > 1 {
-		return cmdDiffMulti(u, pos, *oldBin, *newBin, *invariantsPath, *minVariants, *regressions, excludeKinds, extra, *keep, *asJSON, stdout, stderr)
-	}
-
-	path := pos[0]
-	invPath := resolveInvariantsPath(*invariantsPath, path)
-	o, err := verifyFixWithFullOptions(path, *oldBin, *newBin, invPath, *minVariants, *regressions, excludeKinds, extra, *keep)
-	if err != nil {
-		fmt.Fprintf(stderr, "kavach diff: %v\n", err)
-		return exitError
-	}
-	v, saved, d, wall := o.v, o.saved, o.divergence, o.wall
-
-	if *asJSON {
-		if writeJSON(stdout, stderr, o.report()) != exitPass {
-			return exitError
-		}
-	} else {
-		printDiffOutcome(u, stdout, path, *oldBin, *newBin, *regressions, o, v, saved, d, wall)
-	}
-	if v.Passed() {
-		return exitPass
-	}
-	return exitFail
-}
-
-type diffRunOptions struct {
-	StrictEffectOrder bool
-	RebaseTimestamps  bool
-	Repeat            int
-}
-
-func cmdDiffMulti(u ui, paths []string, oldBin, newBin, invariantsFlag string, minVariants, regressions int, excludeKinds []string, extra diffRunOptions, keep string, asJSON bool, stdout, stderr io.Writer) int {
-	var reports []map[string]any
-	allPassed := true
-	overallCode := exitPass
-	for i, path := range paths {
-		invPath := resolveInvariantsPath(invariantsFlag, path)
-		o, err := verifyFixWithFullOptions(path, oldBin, newBin, invPath, minVariants, regressions, excludeKinds, extra, keep)
-		if err != nil {
-			fmt.Fprintf(stderr, "kavach diff (%s): %v\n", path, err)
-			return exitError
-		}
-		if !o.v.Passed() {
-			allPassed = false
-			if overallCode == exitPass {
-				overallCode = exitFail
-			}
-		}
-		if asJSON {
-			r := o.report()
-			r["passed"] = o.v.Passed()
-			reports = append(reports, r)
-		} else {
-			if i > 0 {
-				fmt.Fprintln(stdout)
-			}
-			printDiffOutcome(u, stdout, path, oldBin, newBin, regressions, o, o.v, o.saved, o.divergence, o.wall)
-		}
-	}
-	if asJSON {
-		if writeJSON(stdout, stderr, map[string]any{
-			"passed":   allPassed,
-			"fixtures": reports,
-		}) != exitPass {
-			return exitError
-		}
-	}
-	return overallCode
-}
-
-func printDiffOutcome(u ui, stdout io.Writer, path, oldBin, newBin string, regressions int, o *diffOutcome, v *replay.Verification, saved map[int]string, d *replay.Divergence, wall time.Duration) {
-	u.printBanner(stdout)
-	u.header(stdout, "KAVACH FIX VERIFICATION")
-	fmt.Fprintf(stdout, "%s%s\n", u.label("fixture", 10), path)
-	fmt.Fprintf(stdout, "%s%s\n", u.label("old", 10), u.verdict(v.Old.Status, v.Old.String()))
-	fmt.Fprintf(stdout, "%s%s\n", u.label("new", 10), u.verdict(v.New.Status, v.New.String()))
-	if v.New.Detail != "" && !v.New.Passed() {
-		fmt.Fprintf(stdout, "          %s\n", u.paint(v.New.Detail, verdictColor(v.New.Status)))
-	}
-	if d == nil {
-		fmt.Fprintf(stdout, "%sidentical at every step\n", u.label("outputs", 10))
-	} else {
-		fmt.Fprintf(stdout, "%s\n", u.paint(fmt.Sprintf("first divergence at step seq %d: %s", d.Seq, d.Detail), ansiBold, ansiYellow))
-		if d.Output >= 0 {
-			fmt.Fprintf(stdout, "  %s  %s\n", u.paint("old", ansiBold, ansiRed), u.paint(showOutput(d.Old), ansiRed))
-			fmt.Fprintf(stdout, "  %s  %s\n", u.paint("new", ansiBold, ansiGreen), u.paint(showOutput(d.New), ansiGreen))
-		}
-	}
-	if v.Candidates > 0 {
-		fmt.Fprintf(stdout, "%s%d of %d reproduce the incident on the old build · %d of those pass on the new build\n",
-			u.label("variants", 10), v.Reproducing, v.Candidates, v.Passing)
-		shown := 0
-		for _, c := range v.Variants {
-			if !c.Reproduces || c.Passed {
-				continue
-			}
-			if shown == 5 {
-				fmt.Fprintf(stdout, "          %s\n", u.paint(fmt.Sprintf("… and %d more (--json lists them all)", v.Reproducing-v.Passing-shown), ansiDim))
-				break
-			}
-			shown++
-			fmt.Fprintf(stdout, "  %s %s\n", u.paint(fmt.Sprintf("✗ %2d", c.ID), ansiBold, ansiRed), c.Mutation)
-			fmt.Fprintf(stdout, "       %s\n", u.paint(c.Detail, ansiRed))
-			if f := saved[c.ID]; f != "" {
-				fmt.Fprintf(stdout, "       %s\n", u.paint("saved "+f, ansiDim))
-			}
-		}
-	}
-	if v.Candidates > 0 && regressions > 0 {
-		if v.Neighbours == 0 {
-			fmt.Fprintf(stdout, "%snone: no earlier input resembles the failing one\n", u.label("regressions", 12))
-		} else {
-			fmt.Fprintf(stdout, "%s%d of %d match the old build · %d variants of %d earlier inputs resembling the failing one\n",
-				u.label("regressions", 12), v.RegressionPassing, v.RegressionCounted, v.RegressionCandidates, v.Neighbours)
-		}
-		shown := 0
-		for _, c := range v.Regressions {
-			if !c.Counted || c.Passed {
-				continue
-			}
-			if shown == 5 {
-				fmt.Fprintf(stdout, "            %s\n", u.paint(fmt.Sprintf("… and %d more (--json lists them all)", v.RegressionCounted-v.RegressionPassing-shown), ansiDim))
-				break
-			}
-			shown++
-			fmt.Fprintf(stdout, "  %s %s\n", u.paint(fmt.Sprintf("✗ %2d", c.ID), ansiBold, ansiRed), c.Mutation)
-			fmt.Fprintf(stdout, "       %s\n", u.paint(c.Detail, ansiRed))
-			if f := o.savedRegressions[c.ID]; f != "" {
-				fmt.Fprintf(stdout, "       %s\n", u.paint("saved "+f, ansiDim))
-			}
-		}
-	}
-	fmt.Fprintf(stdout, "%s%s\n", u.label("verdict", 10), u.verdict(v.Status, v.String()))
-	if v.Detail != "" && (v.Status == replay.StatusVariantFailed || v.Status == replay.StatusRegressed || v.Status == replay.StatusUnverified || v.Status == replay.StatusReorderedEffects || (v.Status == replay.StatusInvariantViolated && v.New != nil && v.New.Passed())) {
-		fmt.Fprintf(stdout, "          %s\n", u.paint(v.Detail, verdictColor(v.Status)))
-	}
-	if len(v.ReorderedEffects) > 0 {
-		printReorderedEffectsBlock(u, stdout, 10, v.ReorderedEffects)
-	}
-	if len(v.Warnings) > 0 {
-		printWarningsBlock(u, stdout, 10, v.Warnings, len(v.ReorderedEffects) > 0)
-	}
-	if v.New != nil && v.New.EffectOrderVolatile {
-		fmt.Fprintf(stdout, "%s%s\n", u.label("effects", 10), u.paint("non-deterministic intra-step effect ordering observed on --new across repeated runs (--repeat)", ansiBold, ansiYellow))
-	}
-	if v.New != nil && len(v.New.InvariantStats) > 0 {
-		printInvariantStatsBlock(u, stdout, "invariants", v.New.InvariantStats)
-	}
-	fmt.Fprintf(stdout, "%s%s\n", u.label("wall", 10), u.paint(fmt.Sprintf("%.1f ms for %d replays", ms(wall), replays(v)), ansiYellow))
-	if u.color && v.Status == replay.StatusVariantFailed {
-		if f := saved[v.Variant]; f != "" {
-			fmt.Fprintf(stdout, "\n%s\n", u.paint(fmt.Sprintf("next: kavach replay %s --bin %s", f, newBin), ansiDim))
-		}
-	}
-	if u.color && v.Status == replay.StatusRegressed {
-		if f := o.savedRegressions[v.Regression]; f != "" {
-			fmt.Fprintf(stdout, "\n%s\n", u.paint(fmt.Sprintf("next: kavach replay %s --json --bin %s (and --bin %s), and compare the outputs", f, oldBin, newBin), ansiDim))
-		}
-	}
-}
-
-type diffOutcome struct {
-	fixture          string
-	oldBin           string
-	newBin           string
-	v                *replay.Verification
-	saved            map[int]string
-	savedRegressions map[int]string
-	divergence       *replay.Divergence
-	wall             time.Duration
-}
-
-func verifyFix(fixture, oldBin, newBin string, minVariants, regressions int, keep string) (*diffOutcome, error) {
-	return verifyFixWithInvariants(fixture, oldBin, newBin, resolveInvariantsPath("", fixture), minVariants, regressions, keep)
-}
-
-func verifyFixWithInvariants(fixture, oldBin, newBin, invariantsPath string, minVariants, regressions int, keep string) (*diffOutcome, error) {
-	return verifyFixWithOptions(fixture, oldBin, newBin, invariantsPath, minVariants, regressions, nil, keep)
-}
-
-func verifyFixWithOptions(fixture, oldBin, newBin, invariantsPath string, minVariants, regressions int, excludeKinds []string, keep string) (*diffOutcome, error) {
-	return verifyFixWithFullOptions(fixture, oldBin, newBin, invariantsPath, minVariants, regressions, excludeKinds, diffRunOptions{}, keep)
-}
-
-func verifyFixWithFullOptions(fixture, oldBin, newBin, invariantsPath string, minVariants, regressions int, excludeKinds []string, extra diffRunOptions, keep string) (*diffOutcome, error) {
-	j, err := journal.ReadFile(fixture)
-	if err != nil {
-		return nil, err
-	}
-	opts := replay.VerifyOptions{
-		MinVariants:       minVariants,
-		Parallel:          runtime.NumCPU(),
-		InvariantsPath:    invariantsPath,
-		ExcludeKinds:      excludeKinds,
-		StrictEffectOrder: extra.StrictEffectOrder,
-		RebaseTimestamps:  extra.RebaseTimestamps,
-	}
-	if minVariants == 0 {
-		opts.MinVariants = -1
-	}
-	opts.Regressions = regressions
-	if regressions == 0 {
-		opts.Regressions = -1
-	}
-	oldPool, err := replay.NewHostPool(oldBin)
-	if err != nil {
-		return nil, fmt.Errorf("old build: %w", err)
-	}
-	defer oldPool.Close()
-	newPool, err := replay.NewHostPool(newBin)
-	if err != nil {
-		return nil, fmt.Errorf("new build: %w", err)
-	}
-	defer newPool.Close()
-	runOld := oldPool.Run
-	runNew := newPool.Run
-	if extra.Repeat > 1 {
-		rep := extra.Repeat
-		runOld = func(jj *journal.Journal) (*replay.Result, error) {
-			if jj.Header.Meta.Variant == nil {
-				return oldPool.RunWith(jj, replay.Options{Repeat: rep})
-			}
-			return oldPool.Run(jj)
-		}
-		runNew = func(jj *journal.Journal) (*replay.Result, error) {
-			if jj.Header.Meta.Variant == nil {
-				return newPool.RunWith(jj, replay.Options{Repeat: rep})
-			}
-			return newPool.Run(jj)
-		}
-	}
-	start := time.Now()
-	v, err := replay.VerifyWith(j, runOld, runNew, opts)
-	wall := time.Since(start)
-	if err != nil {
-		return nil, err
-	}
-	saved, savedRegressions, err := saveFailingVariants(v, fixture, keep)
-	if err != nil {
-		return nil, fmt.Errorf("saving failing variants: %w", err)
-	}
-	return &diffOutcome{fixture, oldBin, newBin, v, saved, savedRegressions, replay.Compare(v.Old, v.New), wall}, nil
-}
-
-func (o *diffOutcome) report() map[string]any {
-	v := o.v
-	checks := make([]map[string]any, len(v.Variants))
-	for i, c := range v.Variants {
-		m := map[string]any{"id": c.ID, "mutation": c.Mutation, "incident_seq": c.Incident,
-			"reproduces": c.Reproduces, "old": c.Old, "passed": c.Passed}
-		if c.Kind != "" {
-			m["kind"] = c.Kind
-		}
-		if c.Reproduces {
-			m["new"] = c.New
-		}
-		if c.Detail != "" {
-			m["detail"] = c.Detail
-		}
-		if f := o.saved[c.ID]; f != "" {
-			m["file"] = f
-		}
-		checks[i] = m
-	}
-	rchecks := make([]map[string]any, len(v.Regressions))
-	for i, c := range v.Regressions {
-		m := map[string]any{"id": c.ID, "mutation": c.Mutation, "input_seq": c.Input,
-			"counted": c.Counted, "old": c.Old, "passed": c.Passed}
-		if c.Counted {
-			m["new"] = c.New
-		}
-		if c.Detail != "" {
-			m["detail"] = c.Detail
-		}
-		if f := o.savedRegressions[c.ID]; f != "" {
-			m["file"] = f
-		}
-		rchecks[i] = m
-	}
-	variantsReport := map[string]any{
-		"required": v.MinVariants, "candidates": v.Candidates, "reproducing": v.Reproducing,
-		"passing": v.Passing, "checks": checks,
-	}
-	if len(v.ReproducingByKind) > 0 {
-		variantsReport["reproducing_by_kind"] = v.ReproducingByKind
-	}
-	rep := map[string]any{
-		"fixture": o.fixture, "verdict": v.String(), "status": v.Status, "detail": v.Detail,
-		"old": v.Old.String(), "new": v.New.String(), "new_detail": v.New.Detail, "divergence": o.divergence,
-		"old_bin": o.oldBin, "new_bin": o.newBin,
-		"variants": variantsReport,
-		"regressions": map[string]any{
-			"neighbours": v.Neighbours, "candidates": v.RegressionCandidates, "counted": v.RegressionCounted,
-			"passing": v.RegressionPassing, "checks": rchecks,
-		},
-		"wall_ms": ms(o.wall),
-	}
-	if v.New != nil && len(v.New.InvariantStats) > 0 {
-		rep["invariant_stats"] = v.New.InvariantStats
-	}
-	if v.Old != nil && len(v.Old.InvariantStats) > 0 {
-		rep["old_invariant_stats"] = v.Old.InvariantStats
-	}
-	if len(v.ReorderedEffects) > 0 {
-		rep["reordered_effects"] = v.ReorderedEffects
-	}
-	if len(v.Warnings) > 0 {
-		rep["warnings"] = v.Warnings
-	}
-	if v.New != nil && v.New.EffectOrderVolatile {
-		rep["effect_order_volatile"] = true
-	}
-	if v.Old != nil && v.Old.EffectOrderVolatile {
-		rep["old_effect_order_volatile"] = true
-	}
-	return rep
-}
-
-func printReorderedEffectsBlock(u ui, stdout io.Writer, labelWidth int, reordered []replay.ReorderedEffect) {
-	if len(reordered) == 0 {
-		return
-	}
-	fmt.Fprintf(stdout, "%s%s\n", u.label("reordered", labelWidth), u.paint(fmt.Sprintf("%d step(s) reordered mutating effects", len(reordered)), ansiBold, ansiYellow))
-	pad := strings.Repeat(" ", labelWidth)
-	for _, re := range reordered {
-		for _, sp := range re.SwappedPairs {
-			fmt.Fprintf(stdout, "  %s step %d: patch moved %s ahead of %s\n",
-				u.paint("!", ansiBold, ansiYellow), re.Step,
-				u.paint(sp.After, ansiBold), u.paint(sp.Before, ansiBold))
-		}
-		fmt.Fprintf(stdout, "%sold: %s\n", pad, strings.Join(re.OldOrder, " -> "))
-		fmt.Fprintf(stdout, "%snew: %s\n", pad, strings.Join(re.NewOrder, " -> "))
-	}
-}
-
-func printWarningsBlock(u ui, stdout io.Writer, labelWidth int, warnings []replay.Warning, skipReordered bool) {
-	var filtered []replay.Warning
-	for _, w := range warnings {
-		if skipReordered && w.Code == replay.WarningReorderedEffects {
-			continue
-		}
-		filtered = append(filtered, w)
-	}
-	if len(filtered) == 0 {
-		return
-	}
-	fmt.Fprintf(stdout, "%s%s\n", u.label("warnings", labelWidth), u.paint(fmt.Sprintf("%d advisory warning(s)", len(filtered)), ansiBold, ansiYellow))
-	pad := strings.Repeat(" ", labelWidth)
-	for _, w := range filtered {
-		loc := ""
-		if w.Step > 0 {
-			loc = fmt.Sprintf("step %d: ", w.Step)
-		}
-		fmt.Fprintf(stdout, "  %s %s%s\n", u.paint("["+w.Code+"]", ansiBold, ansiYellow), loc, w.Message)
-		if w.Detail != "" {
-			fmt.Fprintf(stdout, "%s%s\n", pad, u.paint(w.Detail, ansiDim))
-		}
-	}
-}
-
-func saveFailingVariants(v *replay.Verification, fixture, dir string) (variants, regressions map[int]string, err error) {
-	variants, regressions = map[int]string{}, map[int]string{}
-	base := strings.TrimSuffix(filepath.Base(fixture), ".kavach")
-	save := func(kind string, id int, j *journal.Journal) (string, error) {
-		if dir == "" {
-			var err error
-			if dir, err = os.MkdirTemp("", "kavach-variants-"); err != nil {
-				return "", err
-			}
-		} else if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", err
-		}
-		f := filepath.Join(dir, fmt.Sprintf("%s.%s-%02d.kavach", base, kind, id))
-		return f, journal.WriteFile(f, j.Header.Meta, j.Records)
-	}
-	for _, c := range v.Variants {
-		if !c.Reproduces || c.Passed {
-			continue
-		}
-		if variants[c.ID], err = save("variant", c.ID, c.Journal); err != nil {
-			return nil, nil, err
-		}
-	}
-	for _, c := range v.Regressions {
-		if !c.Counted || c.Passed {
-			continue
-		}
-		if regressions[c.ID], err = save("regression", c.ID, c.Journal); err != nil {
-			return nil, nil, err
-		}
-	}
-	return variants, regressions, nil
-}
-
-func replays(v *replay.Verification) int {
-	return 2 + v.Candidates + v.Reproducing + v.RegressionCandidates + v.RegressionCounted
-}
-
-func showOutput(o *kavach.Output) string {
-	if o == nil {
-		return "(none)"
-	}
-	return o.Sink + "  " + showData(o.Data, 160)
 }
 
 func markerColor(kind string) string {

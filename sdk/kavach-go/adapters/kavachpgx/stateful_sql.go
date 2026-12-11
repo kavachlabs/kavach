@@ -190,34 +190,44 @@ func (c *statefulConn) IsValid() bool {
 
 func (c *statefulConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	rows, err := execInnerQuery(ctx, c.inner, query, args)
-	if err == nil {
-		_, normSQL, isWrite, hasReturning := sqlClassify(query)
-		if isWrite && hasReturning && !isTxControlSQL(normSQL) {
-			c.recordWrite(ctx, query, normSQL, formatNamedArgs(args), defaultCommandTag(query), 0, nil)
-		}
-	}
+	c.afterQuery(ctx, query, args, err)
 	return rows, err
 }
 
 func (c *statefulConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	res, err := execInnerExec(ctx, c.inner, query, args)
-	_, normSQL, _, _ := sqlClassify(query)
-	if !isTxControlSQL(normSQL) {
-		var affected int64
-		if res != nil {
-			affected, _ = res.RowsAffected()
-		}
-		if err == nil {
-			c.recordWrite(ctx, query, normSQL, formatNamedArgs(args), defaultCommandTag(query), affected, nil)
-		} else if !c.inTx && c.opts.writeObserver != nil {
-			argStrs := formatNamedArgs(args)
-			if c.opts.argNormalizer != nil {
-				argStrs = c.opts.argNormalizer(query, argStrs)
-			}
-			_ = c.opts.writeObserver(ctx, query, argStrs, affected, err)
-		}
-	}
+	c.afterExec(ctx, query, args, res, err, true)
 	return res, err
+}
+
+func (c *statefulConn) afterQuery(ctx context.Context, query string, args []driver.NamedValue, err error) {
+	if err != nil {
+		return
+	}
+	_, normSQL, isWrite, hasReturning := sqlClassify(query)
+	if isWrite && hasReturning && !isTxControlSQL(normSQL) {
+		c.recordWrite(ctx, query, normSQL, formatNamedArgs(args), defaultCommandTag(query), 0, nil)
+	}
+}
+
+func (c *statefulConn) afterExec(ctx context.Context, query string, args []driver.NamedValue, res driver.Result, err error, observeErr bool) {
+	_, normSQL, _, _ := sqlClassify(query)
+	if isTxControlSQL(normSQL) {
+		return
+	}
+	var affected int64
+	if res != nil {
+		affected, _ = res.RowsAffected()
+	}
+	if err == nil {
+		c.recordWrite(ctx, query, normSQL, formatNamedArgs(args), defaultCommandTag(query), affected, nil)
+	} else if observeErr && !c.inTx && c.opts.writeObserver != nil {
+		argStrs := formatNamedArgs(args)
+		if c.opts.argNormalizer != nil {
+			argStrs = c.opts.argNormalizer(query, argStrs)
+		}
+		_ = c.opts.writeObserver(ctx, query, argStrs, affected, err)
+	}
 }
 
 func (c *statefulConn) recordWrite(ctx context.Context, query, normSQL string, args []string, tag string, affected int64, err error) {
@@ -305,41 +315,29 @@ func (s *statefulStmt) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s *statefulStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	var res driver.Result
-	var err error
-	if sec, ok := s.inner.(driver.StmtExecContext); ok {
-		res, err = sec.ExecContext(ctx, args)
-	} else {
-		res, err = s.inner.Exec(namedToValues(args))
-	}
-	_, normSQL, _, _ := sqlClassify(s.query)
-	if !isTxControlSQL(normSQL) {
-		var affected int64
-		if res != nil {
-			affected, _ = res.RowsAffected()
-		}
-		if err == nil {
-			s.conn.recordWrite(ctx, s.query, normSQL, formatNamedArgs(args), defaultCommandTag(s.query), affected, nil)
-		}
-	}
+	res, err := execStmtExec(ctx, s.inner, args)
+	s.conn.afterExec(ctx, s.query, args, res, err, false)
 	return res, err
 }
 
 func (s *statefulStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	var rows driver.Rows
-	var err error
-	if sqc, ok := s.inner.(driver.StmtQueryContext); ok {
-		rows, err = sqc.QueryContext(ctx, args)
-	} else {
-		rows, err = s.inner.Query(namedToValues(args))
-	}
-	if err == nil {
-		_, normSQL, isWrite, hasReturning := sqlClassify(s.query)
-		if isWrite && hasReturning && !isTxControlSQL(normSQL) {
-			s.conn.recordWrite(ctx, s.query, normSQL, formatNamedArgs(args), defaultCommandTag(s.query), 0, nil)
-		}
-	}
+	rows, err := execStmtQuery(ctx, s.inner, args)
+	s.conn.afterQuery(ctx, s.query, args, err)
 	return rows, err
+}
+
+func execStmtQuery(ctx context.Context, stmt driver.Stmt, args []driver.NamedValue) (driver.Rows, error) {
+	if sqc, ok := stmt.(driver.StmtQueryContext); ok {
+		return sqc.QueryContext(ctx, args)
+	}
+	return stmt.Query(namedToValues(args))
+}
+
+func execStmtExec(ctx context.Context, stmt driver.Stmt, args []driver.NamedValue) (driver.Result, error) {
+	if sec, ok := stmt.(driver.StmtExecContext); ok {
+		return sec.ExecContext(ctx, args)
+	}
+	return stmt.Exec(namedToValues(args))
 }
 
 func execInnerQuery(ctx context.Context, inner driver.Conn, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -354,10 +352,7 @@ func execInnerQuery(ctx context.Context, inner driver.Conn, query string, args [
 		return nil, err
 	}
 	defer stmt.Close()
-	if sqc, ok := stmt.(driver.StmtQueryContext); ok {
-		return sqc.QueryContext(ctx, args)
-	}
-	return stmt.Query(namedToValues(args))
+	return execStmtQuery(ctx, stmt, args)
 }
 
 func execInnerExec(ctx context.Context, inner driver.Conn, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -372,8 +367,5 @@ func execInnerExec(ctx context.Context, inner driver.Conn, query string, args []
 		return nil, err
 	}
 	defer stmt.Close()
-	if sec, ok := stmt.(driver.StmtExecContext); ok {
-		return sec.ExecContext(ctx, args)
-	}
-	return stmt.Exec(namedToValues(args))
+	return execStmtExec(ctx, stmt, args)
 }
