@@ -150,17 +150,9 @@ func ParseFaultAction(tok string) (FaultAction, error) {
 		if !ok || svc == "" || rest == "" {
 			return FaultAction{}, fmt.Errorf("compose: invalid %s token %q (expected svc@step[+recover])", kind, tok)
 		}
-		stepStr, recStr, hasPlus := strings.Cut(rest, "+")
-		step, err := parsePositiveStep(stepStr, tok)
+		step, rec, err := parseStepWithPlus(rest, tok, 0)
 		if err != nil {
 			return FaultAction{}, err
-		}
-		rec := 0
-		if hasPlus {
-			rec, err = parsePositiveStep(recStr, tok)
-			if err != nil {
-				return FaultAction{}, err
-			}
 		}
 		return FaultAction{Kind: kind, Service: svc, Step: step, RecoverAfter: rec}, nil
 
@@ -219,18 +211,9 @@ func ParseFaultAction(tok string) (FaultAction, error) {
 			return FaultAction{}, fmt.Errorf("compose: invalid proxy token %q (expected svc:fault@step)", tok)
 		}
 		faultSpec := rest[:atIdx]
-		stepPart := rest[atIdx+1:]
-		stepStr, cntStr, hasPlus := strings.Cut(stepPart, "+")
-		step, err := parsePositiveStep(stepStr, tok)
+		step, count, err := parseStepWithPlus(rest[atIdx+1:], tok, 1)
 		if err != nil {
 			return FaultAction{}, err
-		}
-		count := 1
-		if hasPlus {
-			count, err = parsePositiveStep(cntStr, tok)
-			if err != nil {
-				return FaultAction{}, err
-			}
 		}
 		if err := validateProxyFaultSpec(faultSpec); err != nil {
 			return FaultAction{}, fmt.Errorf("compose: %w in %q", err, tok)
@@ -262,6 +245,22 @@ func ParseFaultAction(tok string) (FaultAction, error) {
 	default:
 		return FaultAction{}, fmt.Errorf("compose: unknown fault kind %q in %q", kindStr, tok)
 	}
+}
+
+func parseStepWithPlus(s, tok string, defaultPlus int) (int, int, error) {
+	stepStr, plusStr, hasPlus := strings.Cut(s, "+")
+	step, err := parsePositiveStep(stepStr, tok)
+	if err != nil {
+		return 0, 0, err
+	}
+	plus := defaultPlus
+	if hasPlus {
+		plus, err = parsePositiveStep(plusStr, tok)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return step, plus, nil
 }
 
 func parsePositiveStep(s, tok string) (int, error) {

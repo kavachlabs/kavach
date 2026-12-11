@@ -1024,3 +1024,143 @@ invariants:
 		})
 	}
 }
+
+func TestParseYAMLAnchorsMergesFlowAndBlockScalars(t *testing.T) {
+	raw := `
+# Anchors, aliases, merge keys, multi-line flow, and block scalars
+base: &base
+  a: 1
+  b: from-base
+  nested:
+    x: 10
+extra: &extra
+  b: from-extra
+  c: 3
+item_anchor: &item_val hello
+
+merged_single:
+  <<: *base
+  a: override
+
+merged_multi:
+  <<: [*base, *extra]
+  c: explicit
+
+seq_items:
+  - &seq_map
+    <<: *base
+    d: 4
+  - *seq_map
+  - *item_val
+  - [
+      "one",
+      "two",
+    ]
+  -
+    sub: yes
+
+flow_multiline:
+  [
+    "CMD-SHELL",
+    "pg_isready -U postgres",
+  ]
+
+flow_map_merge: {<<: *base, a: 99, empty_val: }
+
+literal_block: |
+  line 1
+    indented 2
+  line 3
+
+folded_block: >-
+  part one
+  part two
+
+null_val: null
+tilde_val: ~
+quoted_null: "null"
+`
+	root, err := kconfig.ParseYAML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseYAML failed: %v", err)
+	}
+	if root.Kind != kconfig.YAMLMap {
+		t.Fatalf("expected root map, got %v", root.Kind)
+	}
+
+	ms := root.Field("merged_single")
+	if ms.Field("a").StringValue() != "override" || ms.Field("b").StringValue() != "from-base" ||
+		ms.Field("nested").Field("x").StringValue() != "10" {
+		t.Fatalf("unexpected merged_single: %+v", ms)
+	}
+
+	mm := root.Field("merged_multi")
+	if mm.Field("a").StringValue() != "1" || mm.Field("b").StringValue() != "from-base" || mm.Field("c").StringValue() != "explicit" {
+		t.Fatalf("unexpected merged_multi: %+v", mm)
+	}
+
+	seq := root.Field("seq_items")
+	if seq == nil || seq.Kind != kconfig.YAMLSeq || len(seq.Items) != 5 {
+		t.Fatalf("unexpected seq_items: %+v", seq)
+	}
+	if seq.Items[0].Field("d").StringValue() != "4" || seq.Items[0].Field("b").StringValue() != "from-base" {
+		t.Fatalf("unexpected seq_items[0]: %+v", seq.Items[0])
+	}
+	if seq.Items[1].Field("d").StringValue() != "4" {
+		t.Fatalf("unexpected aliased seq_items[1]: %+v", seq.Items[1])
+	}
+	if seq.Items[2].StringValue() != "hello" {
+		t.Fatalf("unexpected aliased scalar seq_items[2]: %+v", seq.Items[2])
+	}
+	if got, err := seq.Items[3].AsStringSlice(); err != nil || !reflect.DeepEqual(got, []string{"one", "two"}) {
+		t.Fatalf("unexpected multiline flow seq item: %v, %v", got, err)
+	}
+	if b, err := seq.Items[4].Field("sub").AsBool(); err != nil || !b {
+		t.Fatalf("unexpected nested block seq item: %v, %v", b, err)
+	}
+
+	if got, err := root.Field("flow_multiline").AsStringSlice(); err != nil || !reflect.DeepEqual(got, []string{"CMD-SHELL", "pg_isready -U postgres"}) {
+		t.Fatalf("unexpected flow_multiline: %v, %v", got, err)
+	}
+
+	fm := root.Field("flow_map_merge")
+	if fm.Field("a").StringValue() != "99" || fm.Field("b").StringValue() != "from-base" || !fm.Field("empty_val").IsNull() {
+		t.Fatalf("unexpected flow_map_merge: %+v", fm)
+	}
+
+	if got := root.Field("literal_block").StringValue(); got != "line 1\n  indented 2\nline 3" {
+		t.Fatalf("unexpected literal_block: %q", got)
+	}
+	if got := root.Field("folded_block").StringValue(); got != "part one part two" {
+		t.Fatalf("unexpected folded_block: %q", got)
+	}
+	if !root.Field("null_val").IsNull() || !root.Field("tilde_val").IsNull() || root.Field("quoted_null").IsNull() || root.Field("quoted_null").StringValue() != "null" {
+		t.Fatalf("unexpected null handling")
+	}
+
+	// Error cases for anchors, merges, and flow syntax.
+	badYAML := []string{
+		"a: *missing\n",
+		"x: &s scalar\nm:\n  <<: *s\n",
+		"m: [\n  1,\n  2\n",
+		"m: [1, 2]]\n",
+		"a: 'unterminated\n",
+		"a: \"unterminated\n",
+	}
+	for _, s := range badYAML {
+		if _, err := kconfig.ParseYAML([]byte(s)); err == nil {
+			t.Errorf("expected ParseYAML error for %q", s)
+		}
+	}
+
+	// Cover DefaultConfig, IsMetamorphicKind, and YAMLWriter helpers.
+	dc := kconfig.DefaultConfig("billing")
+	if dc.Service != "billing" || dc.Mode != kconfig.ModeDriver || dc.Variants != 25 {
+		t.Fatalf("unexpected DefaultConfig: %+v", dc)
+	}
+	if !kconfig.IsMetamorphicKind(kconfig.KindBatchFramingEquivalence) ||
+		!kconfig.IsMetamorphicKind(kconfig.KindFaultAbsorptionEquivalence) ||
+		kconfig.IsMetamorphicKind(kconfig.KindNonNegative) {
+		t.Fatalf("unexpected IsMetamorphicKind results")
+	}
+}

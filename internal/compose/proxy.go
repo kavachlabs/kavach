@@ -331,9 +331,36 @@ func (p *FaultProxy) pushReorderWaiter() chan struct{} {
 	return ch
 }
 
-func (p *FaultProxy) wakeReorderWaiters() {
-	for _, ch := range p.popReorderWaiters() {
+func closeWaiters(waiters []chan struct{}) {
+	for _, ch := range waiters {
 		close(ch)
+	}
+}
+
+func (p *FaultProxy) wakeReorderWaiters() {
+	closeWaiters(p.popReorderWaiters())
+}
+
+func (p *FaultProxy) deferWakeReorderWaiters(hasFault bool, faultSpec string) func() {
+	if hasFault && faultSpec == "reorder" {
+		return func() {}
+	}
+	pending := p.popReorderWaiters()
+	return func() { closeWaiters(pending) }
+}
+
+func (p *FaultProxy) waitTimer(ctx context.Context, d time.Duration, extra <-chan struct{}) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-extra:
+		return true
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-p.closed:
+		return false
 	}
 }
 
@@ -353,15 +380,7 @@ func (p *FaultProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// If another request is waiting to be reordered behind this one, release it
 	// only after this request finishes forwarding to upstream.
-	var pendingToWake []chan struct{}
-	if !hasFault || faultSpec != "reorder" {
-		pendingToWake = p.popReorderWaiters()
-	}
-	defer func() {
-		for _, ch := range pendingToWake {
-			close(ch)
-		}
-	}()
+	defer p.deferWakeReorderWaiters(hasFault, faultSpec)()
 
 	if hasFault {
 		p.faultsApplied.Add(1)
@@ -379,27 +398,12 @@ func (p *FaultProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.handleHTTPDuplicate(w, r, reqSeq, arrivalNanos, reqBody)
 			return
 		case faultSpec == "reorder":
-			waitCh := p.pushReorderWaiter()
-			timer := time.NewTimer(p.opts.ReorderWait)
-			select {
-			case <-waitCh:
-			case <-timer.C:
-			case <-r.Context().Done():
-			case <-p.closed:
-			}
-			timer.Stop()
+			_ = p.waitTimer(r.Context(), p.opts.ReorderWait, p.pushReorderWaiter())
 			p.forwardHTTPAndRecord(w, r, reqSeq, arrivalNanos, reqBody, "reorder")
 			return
 		case strings.HasPrefix(faultSpec, "delay="):
 			d, _ := time.ParseDuration(strings.TrimPrefix(faultSpec, "delay="))
-			timer := time.NewTimer(d)
-			select {
-			case <-timer.C:
-			case <-r.Context().Done():
-				timer.Stop()
-				return
-			case <-p.closed:
-				timer.Stop()
+			if !p.waitTimer(r.Context(), d, nil) {
 				return
 			}
 			p.forwardHTTPAndRecord(w, r, reqSeq, arrivalNanos, reqBody, faultSpec)
@@ -411,14 +415,7 @@ func (p *FaultProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *FaultProxy) handleHTTPTimeout(w http.ResponseWriter, r *http.Request, seq, arrivalNanos int64, reqBody []byte) {
-	timer := time.NewTimer(p.opts.TimeoutDuration)
-	defer timer.Stop()
-	select {
-	case <-r.Context().Done():
-	case <-p.closed:
-	case <-timer.C:
-	}
-
+	_ = p.waitTimer(r.Context(), p.opts.TimeoutDuration, nil)
 	p.recordHTTPCapture(seq, arrivalNanos, r, reqBody, http.StatusGatewayTimeout, nil, []byte("upstream timeout (fault injected)"), "timeout", "timeout")
 
 	if hj, ok := w.(http.Hijacker); ok {
@@ -469,19 +466,15 @@ func (p *FaultProxy) handleHTTPDuplicate(w http.ResponseWriter, r *http.Request,
 	if ferr != nil && err1 == nil {
 		status, hdr, body, ferr = status1, hdr1, body1, err1
 	}
-	errStr := ""
-	if ferr != nil {
-		errStr = ferr.Error()
-		p.recordHTTPCapture(seq, arrivalNanos, r, reqBody, http.StatusBadGateway, nil, nil, errStr, "duplicate")
-		http.Error(w, ferr.Error(), http.StatusBadGateway)
-		return
-	}
-	p.recordHTTPCapture(seq, arrivalNanos, r, reqBody, status, hdr, body, "", "duplicate")
-	writeHTTPResponse(w, status, hdr, body)
+	p.finishHTTPForward(w, r, seq, arrivalNanos, reqBody, status, hdr, body, ferr, "duplicate")
 }
 
 func (p *FaultProxy) forwardHTTPAndRecord(w http.ResponseWriter, r *http.Request, seq, arrivalNanos int64, reqBody []byte, faultSpec string) {
 	status, hdr, body, err := p.doForwardHTTP(r, reqBody)
+	p.finishHTTPForward(w, r, seq, arrivalNanos, reqBody, status, hdr, body, err, faultSpec)
+}
+
+func (p *FaultProxy) finishHTTPForward(w http.ResponseWriter, r *http.Request, seq, arrivalNanos int64, reqBody []byte, status int, hdr http.Header, body []byte, err error, faultSpec string) {
 	if err != nil {
 		p.recordHTTPCapture(seq, arrivalNanos, r, reqBody, http.StatusBadGateway, nil, nil, err.Error(), faultSpec)
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -554,72 +547,52 @@ type capturedHTTPPayload struct {
 	Error   string            `json:"error,omitempty"`
 }
 
-func (p *FaultProxy) recordHTTPCapture(seq, arrivalNanos int64, r *http.Request, reqBody []byte, status int, respHdr http.Header, respBody []byte, errStr, faultSpec string) {
+func flattenHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, vals := range h {
+		out[k] = strings.Join(vals, ", ")
+	}
+	return out
+}
+
+func (p *FaultProxy) appendCapture(seq, arrivalNanos int64, inputSource, gateway, outputSink string, reqData, respData []byte, errStr string) {
 	p.jmu.Lock()
 	defer p.jmu.Unlock()
 	if p.jf == nil {
 		return
 	}
-
-	reqHeaders := make(map[string]string, len(r.Header))
-	for k, vals := range r.Header {
-		reqHeaders[k] = strings.Join(vals, ", ")
-	}
-	reqJSON, _ := json.Marshal(capturedHTTPPayload{
-		Seq:     seq,
-		Method:  r.Method,
-		Path:    r.URL.Path,
-		Query:   r.URL.RawQuery,
-		Headers: reqHeaders,
-		Body:    string(reqBody),
-		Fault:   faultSpec,
-	})
-
-	respHeaders := make(map[string]string, len(respHdr))
-	for k, vals := range respHdr {
-		respHeaders[k] = strings.Join(vals, ", ")
-	}
-	respJSON, _ := json.Marshal(capturedHTTPPayload{
-		Seq:     seq,
-		Status:  status,
-		Headers: respHeaders,
-		Body:    string(respBody),
-		Fault:   faultSpec,
-		Error:   errStr,
-	})
-
 	records := []journal.Record{
-		{
-			Type:      journal.TypeClock,
-			UnixNanos: arrivalNanos,
-		},
-		{
-			Type:     journal.TypeInput,
-			Source:   "http:" + r.Method,
-			Position: strconv.FormatInt(seq, 10),
-			Data:     reqJSON,
-		},
-		{
-			Type:     journal.TypeGateway,
-			Flags:    journal.FlagCritical,
-			Gateway:  p.opts.Service,
-			Request:  reqJSON,
-			Response: respJSON,
-			Error:    errStr,
-			Scope:    journal.ScopeRemote,
-		},
-		{
-			Type:  journal.TypeOutput,
-			Sink:  "http:response",
-			Data:  respJSON,
-			Scope: journal.ScopeRemote,
-		},
+		{Type: journal.TypeClock, UnixNanos: arrivalNanos},
+		{Type: journal.TypeInput, Source: inputSource, Position: strconv.FormatInt(seq, 10), Data: reqData},
+		{Type: journal.TypeGateway, Flags: journal.FlagCritical, Gateway: gateway, Request: reqData, Response: respData, Error: errStr, Scope: journal.ScopeRemote},
+		{Type: journal.TypeOutput, Sink: outputSink, Data: respData, Scope: journal.ScopeRemote},
 	}
 	for _, rec := range records {
 		if _, err := p.jf.Append(rec); err == nil {
 			p.capturedRecs.Add(1)
 		}
 	}
+}
+
+func (p *FaultProxy) recordHTTPCapture(seq, arrivalNanos int64, r *http.Request, reqBody []byte, status int, respHdr http.Header, respBody []byte, errStr, faultSpec string) {
+	reqJSON, _ := json.Marshal(capturedHTTPPayload{
+		Seq:     seq,
+		Method:  r.Method,
+		Path:    r.URL.Path,
+		Query:   r.URL.RawQuery,
+		Headers: flattenHeaders(r.Header),
+		Body:    string(reqBody),
+		Fault:   faultSpec,
+	})
+	respJSON, _ := json.Marshal(capturedHTTPPayload{
+		Seq:     seq,
+		Status:  status,
+		Headers: flattenHeaders(respHdr),
+		Body:    string(respBody),
+		Fault:   faultSpec,
+		Error:   errStr,
+	})
+	p.appendCapture(seq, arrivalNanos, "http:"+r.Method, p.opts.Service, "http:response", reqJSON, respJSON, errStr)
 }
 
 // --- TCP Proxy Mode ---
@@ -645,15 +618,7 @@ func (p *FaultProxy) handleTCPConn(client net.Conn) {
 	arrivalNanos := time.Now().UTC().UnixNano()
 
 	faultSpec, _, hasFault := p.matchRule(seq)
-	var pendingToWake []chan struct{}
-	if !hasFault || faultSpec != "reorder" {
-		pendingToWake = p.popReorderWaiters()
-	}
-	defer func() {
-		for _, ch := range pendingToWake {
-			close(ch)
-		}
-	}()
+	defer p.deferWakeReorderWaiters(hasFault, faultSpec)()
 
 	if hasFault {
 		p.faultsApplied.Add(1)
@@ -665,33 +630,16 @@ func (p *FaultProxy) handleTCPConn(client net.Conn) {
 			p.recordTCPCapture(seq, arrivalNanos, nil, nil, "connection reset by peer", "reset")
 			return
 		case faultSpec == "timeout":
-			timer := time.NewTimer(p.opts.TimeoutDuration)
-			select {
-			case <-timer.C:
-			case <-p.closed:
-			}
-			timer.Stop()
+			_ = p.waitTimer(context.Background(), p.opts.TimeoutDuration, nil)
 			p.recordTCPCapture(seq, arrivalNanos, nil, nil, "timeout", "timeout")
 			return
 		case faultSpec == "reorder":
-			waitCh := p.pushReorderWaiter()
-			timer := time.NewTimer(p.opts.ReorderWait)
-			select {
-			case <-waitCh:
-			case <-timer.C:
-			case <-p.closed:
-			}
-			timer.Stop()
+			_ = p.waitTimer(context.Background(), p.opts.ReorderWait, p.pushReorderWaiter())
 		case strings.HasPrefix(faultSpec, "delay="):
 			d, _ := time.ParseDuration(strings.TrimPrefix(faultSpec, "delay="))
-			timer := time.NewTimer(d)
-			select {
-			case <-timer.C:
-			case <-p.closed:
-				timer.Stop()
+			if !p.waitTimer(context.Background(), d, nil) {
 				return
 			}
-			timer.Stop()
 		}
 	}
 
@@ -707,58 +655,13 @@ func (p *FaultProxy) handleTCPConn(client net.Conn) {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-
-	// client -> upstream (with duplicate support for initial payload)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
-		first := true
-		for {
-			n, rerr := client.Read(buf)
-			if n > 0 {
-				chunk := buf[:n]
-				bufMu.Lock()
-				reqBuf.Write(chunk)
-				bufMu.Unlock()
-				if _, werr := upstream.Write(chunk); werr != nil {
-					break
-				}
-				if first && hasFault && faultSpec == "duplicate" {
-					_, _ = upstream.Write(chunk)
-				}
-				first = false
-			}
-			if rerr != nil {
-				break
-			}
-		}
-		if tcp, ok := upstream.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
-		}
+		relayTCP(upstream, client, &reqBuf, &bufMu, hasFault && faultSpec == "duplicate")
 	}()
-
-	// upstream -> client
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
-		for {
-			n, rerr := upstream.Read(buf)
-			if n > 0 {
-				chunk := buf[:n]
-				bufMu.Lock()
-				respBuf.Write(chunk)
-				bufMu.Unlock()
-				if _, werr := client.Write(chunk); werr != nil {
-					break
-				}
-			}
-			if rerr != nil {
-				break
-			}
-		}
-		if tcp, ok := client.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
-		}
+		relayTCP(client, upstream, &respBuf, &bufMu, false)
 	}()
 
 	wg.Wait()
@@ -769,45 +672,37 @@ func (p *FaultProxy) handleTCPConn(client net.Conn) {
 	p.recordTCPCapture(seq, arrivalNanos, reqBytes, respBytes, "", faultSpec)
 }
 
-func (p *FaultProxy) recordTCPCapture(seq, arrivalNanos int64, reqBytes, respBytes []byte, errStr, faultSpec string) {
-	p.jmu.Lock()
-	defer p.jmu.Unlock()
-	if p.jf == nil {
-		return
-	}
-	records := []journal.Record{
-		{
-			Type:      journal.TypeClock,
-			UnixNanos: arrivalNanos,
-		},
-		{
-			Type:     journal.TypeInput,
-			Source:   "tcp",
-			Position: strconv.FormatInt(seq, 10),
-			Data:     reqBytes,
-		},
-		{
-			Type:     journal.TypeGateway,
-			Flags:    journal.FlagCritical,
-			Gateway:  p.opts.Service,
-			Request:  reqBytes,
-			Response: respBytes,
-			Error:    errStr,
-			Scope:    journal.ScopeRemote,
-		},
-		{
-			Type:  journal.TypeOutput,
-			Sink:  "tcp:response",
-			Data:  respBytes,
-			Scope: journal.ScopeRemote,
-		},
-	}
-	if faultSpec != "" {
-		records[2].Gateway = p.opts.Service + ":" + faultSpec
-	}
-	for _, rec := range records {
-		if _, err := p.jf.Append(rec); err == nil {
-			p.capturedRecs.Add(1)
+func relayTCP(dst, src net.Conn, buf *bytes.Buffer, mu *sync.Mutex, dupFirst bool) {
+	chunkBuf := make([]byte, 32*1024)
+	first := true
+	for {
+		n, rerr := src.Read(chunkBuf)
+		if n > 0 {
+			chunk := chunkBuf[:n]
+			mu.Lock()
+			buf.Write(chunk)
+			mu.Unlock()
+			if _, werr := dst.Write(chunk); werr != nil {
+				break
+			}
+			if first && dupFirst {
+				_, _ = dst.Write(chunk)
+			}
+			first = false
+		}
+		if rerr != nil {
+			break
 		}
 	}
+	if tcp, ok := dst.(*net.TCPConn); ok {
+		_ = tcp.CloseWrite()
+	}
+}
+
+func (p *FaultProxy) recordTCPCapture(seq, arrivalNanos int64, reqBytes, respBytes []byte, errStr, faultSpec string) {
+	gw := p.opts.Service
+	if faultSpec != "" {
+		gw += ":" + faultSpec
+	}
+	p.appendCapture(seq, arrivalNanos, "tcp", gw, "tcp:response", reqBytes, respBytes, errStr)
 }

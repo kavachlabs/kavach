@@ -1137,3 +1137,138 @@ func TestRunScheduleExportsComposeEnvAndResolvesBaseDir(t *testing.T) {
 		t.Fatalf("expected script CWD to be baseDir %q, got:\n%s", baseDir, got)
 	}
 }
+
+func TestComposeYAMLBlockScalarHTTPRequestsAndReproAllFaults(t *testing.T) {
+	// 1. Parse compose.yaml with block scalar and config with http_requests + headers.
+	specYAML := `
+services:
+  worker:
+    image: example/worker:v1
+    environment:
+      SCRIPT: |
+        echo hello
+        echo world
+    command: >-
+      ./worker --once
+`
+	spec, err := ParseComposeSpec([]byte(specYAML))
+	if err != nil {
+		t.Fatalf("ParseComposeSpec(block scalar) failed: %v", err)
+	}
+	w := spec.Services["worker"]
+	if w.Environment["SCRIPT"] != "echo hello\necho world" {
+		t.Fatalf("unexpected block scalar env: %q", w.Environment["SCRIPT"])
+	}
+	if len(w.Command) != 2 || w.Command[0] != "./worker" || w.Command[1] != "--once" {
+		t.Fatalf("unexpected folded command: %v", w.Command)
+	}
+
+	cfgYAML := `
+compose_file: compose.yaml
+project_name: shop
+services:
+  - name: api
+    image: example/api:v1
+    ports: [8080]
+    networks: [net_a]
+    faultable: true
+  - name: db
+    image: postgres:16
+    volumes: [/var/lib/pgdata]
+    faultable: true
+proxies:
+  - name: api-proxy
+    service: api
+    mode: http
+    listen_addr: 127.0.0.1:0
+    target_addr: 127.0.0.1:8080
+    match_by_step: true
+workload:
+  dir: .kavach/workload
+  timeout: 30s
+  steps: 4
+  concurrency: 2
+  http_target: http://127.0.0.1:8080
+  http_requests:
+    - name: create
+      method: post
+      path: /orders
+      headers:
+        Content-Type: application/json
+      body: '{"id":1}'
+      expected_status: 201
+checks:
+  dir: .kavach/checks
+  sql_service: db
+  timeout: 15s
+  poll_interval: 250ms
+explore:
+  trials: 5
+  seed: 7
+  max_faults: 2
+  confirm_runs: 1
+  shrink: true
+  verify_baseline: false
+  recovery_wait: 100ms
+  exclude_kinds: [corrupt]
+`
+	cfg, err := ParseComposeConfig([]byte(cfgYAML))
+	if err != nil {
+		t.Fatalf("ParseComposeConfig failed: %v", err)
+	}
+	if len(cfg.Workload.HTTPRequests) != 1 || cfg.Workload.HTTPRequests[0].Method != "POST" ||
+		cfg.Workload.HTTPRequests[0].ExpectedStatus != 201 || cfg.Workload.HTTPRequests[0].Headers["Content-Type"] != "application/json" {
+		t.Fatalf("unexpected parsed http_requests: %+v", cfg.Workload.HTTPRequests)
+	}
+	if got := cfg.SortedServices(); len(got) != 2 || got[0] != "api" || got[1] != "db" {
+		t.Fatalf("unexpected SortedServices: %v", got)
+	}
+
+	// 2. Container-exec fallback for ApplyVolumeCorruption across all corrupt modes.
+	drv := NewMockDriver("db")
+	_ = drv.Up(context.Background())
+	var execCmds []string
+	drv.OnExec = func(_ context.Context, _ string, cmd []string) (ExecResult, error) {
+		execCmds = append(execCmds, strings.Join(cmd, " "))
+		return ExecResult{ExitCode: 0}, nil
+	}
+	dbTarget := &ServiceTarget{Name: "db", Volumes: []string{"/nonexistent-container-vol"}}
+	for _, mode := range []CorruptMode{CorruptFlip, CorruptZero, CorruptTrunc} {
+		if err := ApplyVolumeCorruption(context.Background(), drv, dbTarget, "", mode, 1); err != nil {
+			t.Fatalf("ApplyVolumeCorruption(%s) failed: %v", mode, err)
+		}
+	}
+	if len(execCmds) != 3 || !strings.Contains(execCmds[2], "truncate") {
+		t.Fatalf("unexpected container corrupt exec cmds: %v", execCmds)
+	}
+
+	// 3. ExportNativeRepro with all fault kinds and bash -n syntax validation.
+	sched, err := ParseSchedule("seed=9 | kill=api@1+1 term=db@1+2 pause=api@2~100ms partition=api/db@2-3 corrupt=db@3:trunc corrupt=db@3:zero corrupt=db@3:flip proxy=api:reset@4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reproPath, err := ExportNativeRepro(t.TempDir(), cfg, Finding{
+		ID:               "finding-all-faults",
+		MinimalSchedule:  sched,
+		Confirmed:        true,
+		ConfirmSuccesses: 1,
+		ConfirmAttempts:  1,
+	})
+	if err != nil {
+		t.Fatalf("ExportNativeRepro(all faults) failed: %v", err)
+	}
+	reproRaw, err := os.ReadFile(reproPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"SIGKILL", "SIGTERM", "pause", "network disconnect", "network connect", "truncate -s 50%", "/dev/zero", `printf "\377"`, "curl -sS -X POST"} {
+		if !strings.Contains(string(reproRaw), want) {
+			t.Fatalf("repro.sh missing %q:\n%s", want, string(reproRaw))
+		}
+	}
+	if bashPath, err := exec.LookPath("bash"); err == nil {
+		if out, err := exec.Command(bashPath, "-n", reproPath).CombinedOutput(); err != nil {
+			t.Fatalf("bash -n repro.sh failed: %v\n%s", err, string(out))
+		}
+	}
+}

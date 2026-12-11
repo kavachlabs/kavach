@@ -123,20 +123,20 @@ func (d *DockerDriver) Down(ctx context.Context) error {
 
 // Kill sends SIGKILL to service and waits briefly until containers exit.
 func (d *DockerDriver) Kill(ctx context.Context, service string) error {
-	if _, err := d.runCmd(ctx, d.composeArgs("kill", "-s", "SIGKILL", service)...); err != nil {
-		return err
-	}
-	d.waitStopped(ctx, service, 2*time.Second)
-	return nil
+	return d.signalAndWait(ctx, service, "SIGKILL", 2*time.Second)
 }
 
 // Term sends SIGTERM to service and waits briefly until containers exit so
 // a subsequent Start always brings up a fresh process.
 func (d *DockerDriver) Term(ctx context.Context, service string) error {
-	if _, err := d.runCmd(ctx, d.composeArgs("kill", "-s", "SIGTERM", service)...); err != nil {
+	return d.signalAndWait(ctx, service, "SIGTERM", 5*time.Second)
+}
+
+func (d *DockerDriver) signalAndWait(ctx context.Context, service, sig string, timeout time.Duration) error {
+	if _, err := d.runCmd(ctx, d.composeArgs("kill", "-s", sig, service)...); err != nil {
 		return err
 	}
-	d.waitStopped(ctx, service, 5*time.Second)
+	d.waitStopped(ctx, service, timeout)
 	return nil
 }
 
@@ -267,10 +267,7 @@ func (d *DockerDriver) Logs(ctx context.Context, service string, tail int) (stri
 	}
 	args = append(args, service)
 	res, err := d.runCmd(ctx, d.composeArgs(args...)...)
-	if err != nil {
-		return res.Stdout + res.Stderr, err
-	}
-	return res.Stdout + res.Stderr, nil
+	return res.Stdout + res.Stderr, err
 }
 
 // --- Volume / File Corruption Helpers ---
@@ -302,41 +299,30 @@ func CorruptFile(path string, mode CorruptMode, seed int64) error {
 		}
 		return nil
 
-	case CorruptFlip:
+	case CorruptFlip, CorruptZero:
 		f, err := os.OpenFile(path, os.O_RDWR, 0)
 		if err != nil {
 			return fmt.Errorf("compose: open %s: %w", path, err)
 		}
 		defer f.Close()
 		offset := rng.Int64N(size)
-		var b [1]byte
-		if _, err := f.ReadAt(b[:], offset); err != nil {
-			return fmt.Errorf("compose: read %s: %w", path, err)
-		}
-		bit := uint(rng.IntN(8))
-		b[0] ^= 1 << bit
-		if _, err := f.WriteAt(b[:], offset); err != nil {
-			return fmt.Errorf("compose: write %s: %w", path, err)
-		}
-		return f.Sync()
-
-	case CorruptZero:
-		f, err := os.OpenFile(path, os.O_RDWR, 0)
-		if err != nil {
-			return fmt.Errorf("compose: open %s: %w", path, err)
-		}
-		defer f.Close()
-		offset := rng.Int64N(size)
-		zeroLen := int64(512)
-		if rem := size - offset; rem < zeroLen {
-			zeroLen = rem
-		}
-		if zeroLen <= 0 {
-			zeroLen = 1
-		}
-		zeros := make([]byte, zeroLen)
-		if _, err := f.WriteAt(zeros, offset); err != nil {
-			return fmt.Errorf("compose: zero %s: %w", path, err)
+		if mode == CorruptFlip {
+			var b [1]byte
+			if _, err := f.ReadAt(b[:], offset); err != nil {
+				return fmt.Errorf("compose: read %s: %w", path, err)
+			}
+			b[0] ^= 1 << uint(rng.IntN(8))
+			if _, err := f.WriteAt(b[:], offset); err != nil {
+				return fmt.Errorf("compose: write %s: %w", path, err)
+			}
+		} else {
+			zeroLen := min(int64(512), size-offset)
+			if zeroLen <= 0 {
+				zeroLen = 1
+			}
+			if _, err := f.WriteAt(make([]byte, zeroLen), offset); err != nil {
+				return fmt.Errorf("compose: zero %s: %w", path, err)
+			}
 		}
 		return f.Sync()
 
@@ -377,17 +363,40 @@ func CorruptDir(dir string, mode CorruptMode, seed int64) (string, error) {
 	return chosen, nil
 }
 
+func resolveCorruptPath(svc *ServiceTarget, target string) string {
+	if target != "" {
+		return target
+	}
+	if svc == nil {
+		return ""
+	}
+	if svc.CorruptDir != "" {
+		return svc.CorruptDir
+	}
+	if len(svc.Volumes) > 0 {
+		return svc.Volumes[0]
+	}
+	return ""
+}
+
+func containerCorruptShellCmd(path string, mode CorruptMode) (string, error) {
+	prefix := fmt.Sprintf("f=$(find %q -type f -size +0c | sort | head -n1); [ -n \"$f\" ] && ", path)
+	switch mode {
+	case CorruptTrunc:
+		return prefix + `truncate -s 50% "$f"`, nil
+	case CorruptZero:
+		return prefix + `dd if=/dev/zero of="$f" bs=64 count=1 conv=notrunc 2>/dev/null`, nil
+	case CorruptFlip:
+		return prefix + `printf "\377" | dd of="$f" bs=1 count=1 conv=notrunc 2>/dev/null`, nil
+	default:
+		return "", fmt.Errorf("compose: unsupported corrupt mode %q", mode)
+	}
+}
+
 // ApplyVolumeCorruption applies a corruption fault either to a local bind path
 // or inside the container via driver.Exec.
 func ApplyVolumeCorruption(ctx context.Context, driver ContainerDriver, svc *ServiceTarget, target string, mode CorruptMode, seed int64) error {
-	path := target
-	if path == "" && svc != nil {
-		if svc.CorruptDir != "" {
-			path = svc.CorruptDir
-		} else if len(svc.Volumes) > 0 {
-			path = svc.Volumes[0]
-		}
-	}
+	path := resolveCorruptPath(svc, target)
 	if path != "" {
 		if st, err := os.Stat(path); err == nil {
 			if st.IsDir() {
@@ -403,19 +412,11 @@ func ApplyVolumeCorruption(ctx context.Context, driver ContainerDriver, svc *Ser
 	if path == "" {
 		path = "/var/lib/data"
 	}
-	// Fallback inside container for named Docker volumes.
-	var cmd []string
-	switch mode {
-	case CorruptTrunc:
-		cmd = []string{"sh", "-c", fmt.Sprintf("f=$(find %q -type f -size +0c | sort | head -n1); [ -n \"$f\" ] && truncate -s 50%% \"$f\"", path)}
-	case CorruptZero:
-		cmd = []string{"sh", "-c", fmt.Sprintf("f=$(find %q -type f -size +0c | sort | head -n1); [ -n \"$f\" ] && dd if=/dev/zero of=\"$f\" bs=64 count=1 conv=notrunc 2>/dev/null", path)}
-	case CorruptFlip:
-		cmd = []string{"sh", "-c", fmt.Sprintf("f=$(find %q -type f -size +0c | sort | head -n1); [ -n \"$f\" ] && printf '\\377' | dd of=\"$f\" bs=1 count=1 conv=notrunc 2>/dev/null", path)}
-	default:
-		return fmt.Errorf("compose: unsupported corrupt mode %q", mode)
+	shCmd, err := containerCorruptShellCmd(path, mode)
+	if err != nil {
+		return err
 	}
-	_, err := driver.Exec(ctx, svc.Name, cmd)
+	_, err = driver.Exec(ctx, svc.Name, []string{"sh", "-c", shCmd})
 	return err
 }
 
@@ -492,53 +493,50 @@ func (m *MockDriver) Down(_ context.Context) error {
 	return m.recordOp(DriverOp{Op: "down"})
 }
 
-// Kill marks service as StateKilled.
-func (m *MockDriver) Kill(_ context.Context, service string) error {
+func (m *MockDriver) setState(service string, state ContainerState, op string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.States[service] = StateKilled
-	return m.recordOp(DriverOp{Op: "kill", Service: service})
+	m.States[service] = state
+	return m.recordOp(DriverOp{Op: op, Service: service})
+}
+
+func defaultNet(network string) string {
+	if network == "" {
+		return "default"
+	}
+	return network
+}
+
+// Kill marks service as StateKilled.
+func (m *MockDriver) Kill(_ context.Context, service string) error {
+	return m.setState(service, StateKilled, "kill")
 }
 
 // Term marks service as StateStopped.
 func (m *MockDriver) Term(_ context.Context, service string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.States[service] = StateStopped
-	return m.recordOp(DriverOp{Op: "term", Service: service})
+	return m.setState(service, StateStopped, "term")
 }
 
 // Start marks service as StateRunning.
 func (m *MockDriver) Start(_ context.Context, service string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.States[service] = StateRunning
-	return m.recordOp(DriverOp{Op: "start", Service: service})
+	return m.setState(service, StateRunning, "start")
 }
 
 // Pause marks service as StatePaused.
 func (m *MockDriver) Pause(_ context.Context, service string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.States[service] = StatePaused
-	return m.recordOp(DriverOp{Op: "pause", Service: service})
+	return m.setState(service, StatePaused, "pause")
 }
 
 // Unpause marks service as StateRunning.
 func (m *MockDriver) Unpause(_ context.Context, service string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.States[service] = StateRunning
-	return m.recordOp(DriverOp{Op: "unpause", Service: service})
+	return m.setState(service, StateRunning, "unpause")
 }
 
 // DisconnectNetwork marks service disconnected from network.
 func (m *MockDriver) DisconnectNetwork(_ context.Context, service, network string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if network == "" {
-		network = "default"
-	}
+	network = defaultNet(network)
 	if m.Disconnected[service] == nil {
 		m.Disconnected[service] = make(map[string]bool)
 	}
@@ -550,9 +548,7 @@ func (m *MockDriver) DisconnectNetwork(_ context.Context, service, network strin
 func (m *MockDriver) ConnectNetwork(_ context.Context, service, network string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if network == "" {
-		network = "default"
-	}
+	network = defaultNet(network)
 	if m.Disconnected[service] != nil {
 		delete(m.Disconnected[service], network)
 	}
@@ -606,10 +602,7 @@ func (m *MockDriver) StateOf(service string) ContainerState {
 func (m *MockDriver) IsDisconnected(service, network string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if network == "" {
-		network = "default"
-	}
-	return m.Disconnected[service][network]
+	return m.Disconnected[service][defaultNet(network)]
 }
 
 // SnapshotOps returns a copy of all recorded DriverOps.

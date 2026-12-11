@@ -53,13 +53,11 @@ func KafkaTopicFromSource(source string) (string, bool) {
 	if s == "" || s == "kafka:control" {
 		return "", false
 	}
-	if topic, ok := strings.CutPrefix(s, "kafka-batch:"); ok {
-		topic = strings.TrimSpace(topic)
-		return topic, topic != ""
-	}
-	if topic, ok := strings.CutPrefix(s, "kafka:"); ok {
-		topic = strings.TrimSpace(topic)
-		return topic, topic != ""
+	for _, prefix := range []string{"kafka-batch:", "kafka:"} {
+		if topic, ok := strings.CutPrefix(s, prefix); ok {
+			topic = strings.TrimSpace(topic)
+			return topic, topic != ""
+		}
 	}
 	return "", false
 }
@@ -211,18 +209,50 @@ func DefaultConfig(service string) *Config {
 	}
 }
 
-// FindInvariantsFile returns filepath.Join(dir, DefaultInvariantsFile) if that
-// file exists and is not a directory, or "" otherwise.
-func FindInvariantsFile(dir string) string {
+func findConfigFile(dir, rel string) string {
 	if dir == "" {
 		dir = "."
 	}
-	p := filepath.Join(dir, DefaultInvariantsFile)
-	st, err := os.Stat(p)
-	if err != nil || st.IsDir() {
+	p := filepath.Join(dir, rel)
+	if st, err := os.Stat(p); err != nil || st.IsDir() {
 		return ""
 	}
 	return p
+}
+
+func writeYAMLFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+func parseRootMap(data []byte, fileLabel string) (*YAMLNode, error) {
+	root, err := ParseYAML(data)
+	if err != nil {
+		return nil, fmt.Errorf("kconfig: parse %s: %w", fileLabel, err)
+	}
+	if root.Kind != YAMLMap {
+		return nil, fmt.Errorf("kconfig: parse %s: root must be a YAML mapping", fileLabel)
+	}
+	return root, nil
+}
+
+func requireMapping(n *YAMLNode, what string) error {
+	if n != nil && n.Kind == YAMLMap {
+		return nil
+	}
+	line := 0
+	if n != nil {
+		line = n.Line
+	}
+	return fmt.Errorf("line %d: expected %s mapping", line, what)
+}
+
+// FindInvariantsFile returns filepath.Join(dir, DefaultInvariantsFile) if that
+// file exists and is not a directory, or "" otherwise.
+func FindInvariantsFile(dir string) string {
+	return findConfigFile(dir, DefaultInvariantsFile)
 }
 
 // Validate checks Config fields for validity.
@@ -248,45 +278,33 @@ func (c *Config) Validate() error {
 
 // ParseConfig parses YAML bytes into a validated Config.
 func ParseConfig(data []byte) (*Config, error) {
-	root, err := parseYAML(data)
+	root, err := parseRootMap(data, "config.yaml")
 	if err != nil {
-		return nil, fmt.Errorf("kconfig: parse config.yaml: %w", err)
-	}
-	if root.kind != yamlMap {
-		return nil, errors.New("kconfig: parse config.yaml: root must be a YAML mapping")
+		return nil, err
 	}
 	cfg := &Config{}
-	for _, k := range root.keys {
-		v := root.fields[k]
+	for _, k := range root.Keys {
+		v := root.Fields[k]
 		switch k {
 		case "service":
-			if cfg.Service, err = v.asString(); err != nil {
-				return nil, fmt.Errorf("kconfig: service: %w", err)
-			}
+			cfg.Service, err = v.AsString()
 		case "mode":
-			if cfg.Mode, err = v.asString(); err != nil {
-				return nil, fmt.Errorf("kconfig: mode: %w", err)
-			}
+			cfg.Mode, err = v.AsString()
 		case "pii":
-			if cfg.PII, err = v.asString(); err != nil {
-				return nil, fmt.Errorf("kconfig: pii: %w", err)
-			}
+			cfg.PII, err = v.AsString()
 		case "ring_path":
-			if cfg.RingPath, err = v.asString(); err != nil {
-				return nil, fmt.Errorf("kconfig: ring_path: %w", err)
-			}
+			cfg.RingPath, err = v.AsString()
 		case "vault_path":
-			if cfg.VaultPath, err = v.asString(); err != nil {
-				return nil, fmt.Errorf("kconfig: vault_path: %w", err)
-			}
+			cfg.VaultPath, err = v.AsString()
 		case "variants":
-			if cfg.Variants, err = v.asInt(); err != nil {
-				return nil, fmt.Errorf("kconfig: variants: %w", err)
-			}
+			cfg.Variants, err = v.AsInt()
 		case "drivers":
-			if cfg.Drivers, err = v.asStringSlice(); err != nil {
-				return nil, fmt.Errorf("kconfig: drivers: %w", err)
-			}
+			cfg.Drivers, err = v.AsStringSlice()
+		default:
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("kconfig: %s: %w", k, err)
 		}
 	}
 	if err := cfg.Validate(); err != nil {
@@ -309,29 +327,15 @@ func MarshalConfig(cfg *Config) ([]byte, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	var b strings.Builder
-	if cfg.Service != "" {
-		b.WriteString("service: " + formatYAMLScalar(cfg.Service) + "\n")
-	}
-	if cfg.Mode != "" {
-		b.WriteString("mode: " + formatYAMLScalar(cfg.Mode) + "\n")
-	}
-	if cfg.PII != "" {
-		b.WriteString("pii: " + formatYAMLScalar(cfg.PII) + "\n")
-	}
-	if cfg.RingPath != "" {
-		b.WriteString("ring_path: " + formatYAMLScalar(cfg.RingPath) + "\n")
-	}
-	if cfg.VaultPath != "" {
-		b.WriteString("vault_path: " + formatYAMLScalar(cfg.VaultPath) + "\n")
-	}
-	if cfg.Variants > 0 {
-		b.WriteString("variants: " + strconv.Itoa(cfg.Variants) + "\n")
-	}
-	if len(cfg.Drivers) > 0 {
-		b.WriteString("drivers: " + formatInlineList(cfg.Drivers) + "\n")
-	}
-	return []byte(b.String()), nil
+	var w YAMLWriter
+	w.KV(0, "service", cfg.Service)
+	w.KV(0, "mode", cfg.Mode)
+	w.KV(0, "pii", cfg.PII)
+	w.KV(0, "ring_path", cfg.RingPath)
+	w.KV(0, "vault_path", cfg.VaultPath)
+	w.Int(0, "variants", cfg.Variants)
+	w.List(0, "drivers", cfg.Drivers)
+	return w.Bytes(), nil
 }
 
 // WriteConfig writes cfg as YAML to path, creating parent directories as needed.
@@ -340,10 +344,7 @@ func WriteConfig(path string, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o644)
+	return writeYAMLFile(path, b)
 }
 
 // Validate checks a single SinkSpec for validity.
@@ -364,11 +365,7 @@ func (f *InvariantsFile) Validate() error {
 		return errors.New("kconfig: nil invariants file")
 	}
 	if len(f.Sinks) > 0 {
-		names := make([]string, 0, len(f.Sinks))
-		for name := range f.Sinks {
-			names = append(names, name)
-		}
-		sort.Strings(names)
+		names := sortedKeys(f.Sinks)
 		for _, name := range names {
 			if strings.TrimSpace(name) == "" {
 				return errors.New("kconfig: sink name must not be empty")
@@ -389,6 +386,15 @@ func (f *InvariantsFile) Validate() error {
 		seen[r.Name] = true
 	}
 	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // SinkSpecFor looks up sink metadata in f.Sinks.
@@ -432,22 +438,14 @@ func (r InvariantRule) Validate() error {
 		if !hasSink {
 			return fmt.Errorf("invariant %q: at_least_once_emit requires sink", r.Name)
 		}
-		for _, f := range r.IgnoreFields {
-			if strings.TrimSpace(f) == "" {
-				return fmt.Errorf("invariant %q: at_least_once_emit ignore_fields entry must not be empty", r.Name)
-			}
-		}
+		return validateNonEmptyEntries(r, "ignore_fields", r.IgnoreFields)
 	case KindAntiLobotomy:
 		if r.MinRatioVsBaseline < 0 {
 			return fmt.Errorf("invariant %q: min_ratio_vs_baseline must not be negative (%g)", r.Name, r.MinRatioVsBaseline)
 		}
-	case KindNonNegative:
+	case KindNonNegative, KindConservation, KindValueKeep:
 		if strings.TrimSpace(r.Field) == "" && strings.TrimSpace(r.Expr) == "" {
-			return fmt.Errorf("invariant %q: non_negative requires field", r.Name)
-		}
-	case KindConservation:
-		if strings.TrimSpace(r.Field) == "" && strings.TrimSpace(r.Expr) == "" {
-			return fmt.Errorf("invariant %q: conservation requires field", r.Name)
+			return fmt.Errorf("invariant %q: %s requires field", r.Name, r.Kind)
 		}
 	case KindSometimes:
 		if strings.TrimSpace(r.Match) == "" && strings.TrimSpace(r.Field) == "" &&
@@ -455,12 +453,7 @@ func (r InvariantRule) Validate() error {
 			len(r.TargetSinks()) == 0 {
 			return fmt.Errorf("invariant %q: sometimes requires match, field, target, expr, or sink", r.Name)
 		}
-		if r.WithinSteps < 0 {
-			return fmt.Errorf("invariant %q: within_steps must not be negative (%d)", r.Name, r.WithinSteps)
-		}
-		if r.WithinMS < 0 {
-			return fmt.Errorf("invariant %q: within_ms must not be negative (%d)", r.Name, r.WithinMS)
-		}
+		return validateWithinBounds(r)
 	case KindEventually:
 		if strings.TrimSpace(r.Anchor) == "" {
 			return fmt.Errorf("invariant %q: eventually requires anchor", r.Name)
@@ -468,16 +461,7 @@ func (r InvariantRule) Validate() error {
 		if strings.TrimSpace(r.Target) == "" {
 			return fmt.Errorf("invariant %q: eventually requires target", r.Name)
 		}
-		if r.WithinSteps < 0 {
-			return fmt.Errorf("invariant %q: within_steps must not be negative (%d)", r.Name, r.WithinSteps)
-		}
-		if r.WithinMS < 0 {
-			return fmt.Errorf("invariant %q: within_ms must not be negative (%d)", r.Name, r.WithinMS)
-		}
-	case KindValueKeep:
-		if strings.TrimSpace(r.Field) == "" && strings.TrimSpace(r.Expr) == "" {
-			return fmt.Errorf("invariant %q: value_keep requires field", r.Name)
-		}
+		return validateWithinBounds(r)
 	case KindCausalOrder:
 		if strings.TrimSpace(r.Before) == "" {
 			return fmt.Errorf("invariant %q: causal_order requires before", r.Name)
@@ -515,18 +499,12 @@ func (r InvariantRule) Validate() error {
 		if _, ok := KafkaTopicFromSource(src); !ok {
 			return fmt.Errorf("invariant %q: batch_framing_equivalence source %q must be kafka:<topic> or kafka-batch:<topic>", r.Name, r.Source)
 		}
-		if err := validateOptionalMetamorphicFields(r); err != nil {
-			return err
-		}
+		return validateOptionalMetamorphicFields(r)
 	case KindFaultAbsorptionEquivalence:
 		if err := validateOptionalMetamorphicFields(r); err != nil {
 			return err
 		}
-		for _, g := range r.Gateways {
-			if strings.TrimSpace(g) == "" {
-				return fmt.Errorf("invariant %q: fault_absorption_equivalence gateways entry must not be empty", r.Name)
-			}
-		}
+		return validateNonEmptyEntries(r, "gateways", r.Gateways)
 	case "":
 		return fmt.Errorf("invariant %q is missing kind", r.Name)
 	default:
@@ -535,19 +513,34 @@ func (r InvariantRule) Validate() error {
 	return nil
 }
 
+func validateWithinBounds(r InvariantRule) error {
+	if r.WithinSteps < 0 {
+		return fmt.Errorf("invariant %q: within_steps must not be negative (%d)", r.Name, r.WithinSteps)
+	}
+	if r.WithinMS < 0 {
+		return fmt.Errorf("invariant %q: within_ms must not be negative (%d)", r.Name, r.WithinMS)
+	}
+	return nil
+}
+
+func validateNonEmptyEntries(r InvariantRule, field string, items []string) error {
+	for _, it := range items {
+		if strings.TrimSpace(it) == "" {
+			return fmt.Errorf("invariant %q: %s %s entry must not be empty", r.Name, r.Kind, field)
+		}
+	}
+	return nil
+}
+
 func validateOptionalMetamorphicFields(r InvariantRule) error {
 	if r.Sink != "" && strings.TrimSpace(r.Sink) == "" {
 		return fmt.Errorf("invariant %q: %s sink must not be empty", r.Name, r.Kind)
 	}
-	for _, s := range r.Sinks {
-		if strings.TrimSpace(s) == "" {
-			return fmt.Errorf("invariant %q: %s sinks entry must not be empty", r.Name, r.Kind)
-		}
+	if err := validateNonEmptyEntries(r, "sinks", r.Sinks); err != nil {
+		return err
 	}
-	for _, f := range r.IgnoreFields {
-		if strings.TrimSpace(f) == "" {
-			return fmt.Errorf("invariant %q: %s ignore_fields entry must not be empty", r.Name, r.Kind)
-		}
+	if err := validateNonEmptyEntries(r, "ignore_fields", r.IgnoreFields); err != nil {
+		return err
 	}
 	if r.CommitSink != "" && strings.TrimSpace(r.CommitSink) == "" {
 		return fmt.Errorf("invariant %q: %s commit_sink must not be empty", r.Name, r.Kind)
@@ -641,12 +634,10 @@ func (r InvariantRule) MatchesOffsetSource(inputSource string) bool {
 	if inputSource == r.Source {
 		return true
 	}
-	if strings.HasPrefix(r.Source, "kafka:") {
-		topic := strings.TrimPrefix(r.Source, "kafka:")
+	if topic, ok := strings.CutPrefix(r.Source, "kafka:"); ok {
 		return topic != "" && inputSource == "kafka-batch:"+topic
 	}
-	if strings.HasPrefix(r.Source, "kafka-batch:") {
-		topic := strings.TrimPrefix(r.Source, "kafka-batch:")
+	if topic, ok := strings.CutPrefix(r.Source, "kafka-batch:"); ok {
 		return topic != "" && inputSource == "kafka:"+topic
 	}
 	return false
@@ -654,32 +645,29 @@ func (r InvariantRule) MatchesOffsetSource(inputSource string) bool {
 
 // ParseInvariants parses YAML bytes into a validated InvariantsFile.
 func ParseInvariants(data []byte) (*InvariantsFile, error) {
-	root, err := parseYAML(data)
+	root, err := parseRootMap(data, "invariants.yaml")
 	if err != nil {
-		return nil, fmt.Errorf("kconfig: parse invariants.yaml: %w", err)
-	}
-	if root.kind != yamlMap {
-		return nil, errors.New("kconfig: parse invariants.yaml: root must be a YAML mapping")
+		return nil, err
 	}
 	out := &InvariantsFile{}
-	for _, k := range root.keys {
-		v := root.fields[k]
+	for _, k := range root.Keys {
+		v := root.Fields[k]
 		switch k {
 		case "service":
-			if out.Service, err = v.asString(); err != nil {
+			if out.Service, err = v.AsString(); err != nil {
 				return nil, fmt.Errorf("kconfig: service: %w", err)
 			}
 		case "sinks":
-			if v.isNull() {
+			if v.IsNull() {
 				continue
 			}
-			if v.kind != yamlMap {
-				return nil, fmt.Errorf("kconfig: sinks: line %d: expected mapping", v.line)
+			if v.Kind != YAMLMap {
+				return nil, fmt.Errorf("kconfig: sinks: line %d: expected mapping", v.Line)
 			}
-			if len(v.keys) > 0 {
-				out.Sinks = make(map[string]SinkSpec, len(v.keys))
-				for _, sinkName := range v.keys {
-					spec, err := decodeSinkSpec(v.fields[sinkName])
+			if len(v.Keys) > 0 {
+				out.Sinks = make(map[string]SinkSpec, len(v.Keys))
+				for _, sinkName := range v.Keys {
+					spec, err := decodeSinkSpec(v.Fields[sinkName])
 					if err != nil {
 						return nil, fmt.Errorf("kconfig: sinks[%q]: %w", sinkName, err)
 					}
@@ -687,13 +675,13 @@ func ParseInvariants(data []byte) (*InvariantsFile, error) {
 				}
 			}
 		case "invariants":
-			if v.isNull() {
+			if v.IsNull() {
 				continue
 			}
-			if v.kind != yamlSeq {
-				return nil, fmt.Errorf("kconfig: invariants: line %d: expected list", v.line)
+			if v.Kind != YAMLSeq {
+				return nil, fmt.Errorf("kconfig: invariants: line %d: expected list", v.Line)
 			}
-			for idx, item := range v.items {
+			for idx, item := range v.Items {
 				rule, err := decodeInvariantRule(item)
 				if err != nil {
 					return nil, fmt.Errorf("kconfig: invariants[%d]: %w", idx, err)
@@ -708,177 +696,112 @@ func ParseInvariants(data []byte) (*InvariantsFile, error) {
 	return out, nil
 }
 
-func decodeSinkSpec(n *yamlNode) (SinkSpec, error) {
-	if n == nil || n.kind != yamlMap {
-		line := 0
-		if n != nil {
-			line = n.line
-		}
-		return SinkSpec{}, fmt.Errorf("line %d: expected sink mapping", line)
+func decodeSinkSpec(n *YAMLNode) (SinkSpec, error) {
+	if err := requireMapping(n, "sink"); err != nil {
+		return SinkSpec{}, err
 	}
 	var s SinkSpec
 	var err error
-	for _, k := range n.keys {
-		v := n.fields[k]
+	for _, k := range n.Keys {
+		v := n.Fields[k]
 		switch k {
 		case "delivery":
-			if s.Delivery, err = v.asString(); err != nil {
-				return s, fmt.Errorf("delivery: %w", err)
-			}
+			s.Delivery, err = v.AsString()
 		case "idempotent":
-			if s.Idempotent, err = v.asBool(); err != nil {
-				return s, fmt.Errorf("idempotent: %w", err)
-			}
+			s.Idempotent, err = v.AsBool()
 		case "dedup_key":
-			if s.DedupKey, err = v.asString(); err != nil {
-				return s, fmt.Errorf("dedup_key: %w", err)
-			}
+			s.DedupKey, err = v.AsString()
 		case "downstream":
-			if s.Downstream, err = v.asString(); err != nil {
-				return s, fmt.Errorf("downstream: %w", err)
-			}
+			s.Downstream, err = v.AsString()
+		default:
+			continue
+		}
+		if err != nil {
+			return s, fmt.Errorf("%s: %w", k, err)
 		}
 	}
 	return s, nil
 }
 
-func decodeInvariantRule(n *yamlNode) (InvariantRule, error) {
-	if n == nil || n.kind != yamlMap {
-		line := 0
-		if n != nil {
-			line = n.line
-		}
-		return InvariantRule{}, fmt.Errorf("line %d: expected invariant mapping", line)
+func decodeInvariantRule(n *YAMLNode) (InvariantRule, error) {
+	if err := requireMapping(n, "invariant"); err != nil {
+		return InvariantRule{}, err
 	}
 	var r InvariantRule
 	var err error
-	for _, k := range n.keys {
-		v := n.fields[k]
+	for _, k := range n.Keys {
+		v := n.Fields[k]
 		switch k {
 		case "name":
-			if r.Name, err = v.asString(); err != nil {
-				return r, fmt.Errorf("name: %w", err)
-			}
+			r.Name, err = v.AsString()
 		case "kind":
-			if r.Kind, err = v.asString(); err != nil {
-				return r, fmt.Errorf("kind: %w", err)
-			}
+			r.Kind, err = v.AsString()
 		case "sink":
-			if r.Sink, err = v.asString(); err != nil {
-				return r, fmt.Errorf("sink: %w", err)
-			}
+			r.Sink, err = v.AsString()
 		case "sinks":
-			if r.Sinks, err = v.asStringSlice(); err != nil {
-				return r, fmt.Errorf("sinks: %w", err)
-			}
+			r.Sinks, err = v.AsStringSlice()
 		case "key":
-			if r.Key, err = v.asString(); err != nil {
-				return r, fmt.Errorf("key: %w", err)
-			}
+			r.Key, err = v.AsString()
 		case "field":
-			if r.Field, err = v.asString(); err != nil {
-				return r, fmt.Errorf("field: %w", err)
-			}
+			r.Field, err = v.AsString()
 		case "on_error_emit_count":
-			if !v.isNull() {
-				val, err := v.asInt()
-				if err != nil {
-					return r, fmt.Errorf("on_error_emit_count: %w", err)
+			if !v.IsNull() {
+				var val int
+				if val, err = v.AsInt(); err == nil {
+					r.OnErrorEmitCount = IntPtr(val)
 				}
-				r.OnErrorEmitCount = IntPtr(val)
 			}
 		case "min_ratio_vs_baseline":
-			if r.MinRatioVsBaseline, err = v.asFloat64(); err != nil {
-				return r, fmt.Errorf("min_ratio_vs_baseline: %w", err)
-			}
+			r.MinRatioVsBaseline, err = v.AsFloat64()
 		case "expr":
-			if r.Expr, err = v.asString(); err != nil {
-				return r, fmt.Errorf("expr: %w", err)
-			}
+			r.Expr, err = v.AsString()
 		case "anchor":
-			if r.Anchor, err = v.asString(); err != nil {
-				return r, fmt.Errorf("anchor: %w", err)
-			}
+			r.Anchor, err = v.AsString()
 		case "target":
-			if r.Target, err = v.asString(); err != nil {
-				return r, fmt.Errorf("target: %w", err)
-			}
+			r.Target, err = v.AsString()
 		case "within_steps":
-			if r.WithinSteps, err = v.asInt(); err != nil {
-				return r, fmt.Errorf("within_steps: %w", err)
-			}
+			r.WithinSteps, err = v.AsInt()
 		case "within_ms":
-			if r.WithinMS, err = v.asInt64(); err != nil {
-				return r, fmt.Errorf("within_ms: %w", err)
-			}
+			r.WithinMS, err = v.AsInt64()
 		case "match":
-			if r.Match, err = v.asString(); err != nil {
-				return r, fmt.Errorf("match: %w", err)
-			}
+			r.Match, err = v.AsString()
 		case "once_set":
-			if r.OnceSet, err = v.asBool(); err != nil {
-				return r, fmt.Errorf("once_set: %w", err)
-			}
+			r.OnceSet, err = v.AsBool()
 		case "value":
-			if r.Value, err = v.asString(); err != nil {
-				return r, fmt.Errorf("value: %w", err)
-			}
+			r.Value, err = v.AsString()
 		case "before":
-			if r.Before, err = v.asString(); err != nil {
-				return r, fmt.Errorf("before: %w", err)
-			}
+			r.Before, err = v.AsString()
 		case "after":
-			if r.After, err = v.asStringSlice(); err != nil {
-				return r, fmt.Errorf("after: %w", err)
-			}
+			r.After, err = v.AsStringSlice()
 		case "scope":
-			if r.Scope, err = v.asString(); err != nil {
-				return r, fmt.Errorf("scope: %w", err)
-			}
+			r.Scope, err = v.AsString()
 		case "require_before_present":
-			if r.RequireBeforePresent, err = v.asBoolPtr(); err != nil {
-				return r, fmt.Errorf("require_before_present: %w", err)
-			}
+			r.RequireBeforePresent, err = v.AsBoolPtr()
 		case "source":
-			if r.Source, err = v.asString(); err != nil {
-				return r, fmt.Errorf("source: %w", err)
-			}
+			r.Source, err = v.AsString()
 		case "commit_sink":
-			if r.CommitSink, err = v.asString(); err != nil {
-				return r, fmt.Errorf("commit_sink: %w", err)
-			}
+			r.CommitSink, err = v.AsString()
 		case "seek_sink":
-			if r.SeekSink, err = v.asString(); err != nil {
-				return r, fmt.Errorf("seek_sink: %w", err)
-			}
+			r.SeekSink, err = v.AsString()
 		case "dlq_sink":
-			if r.DLQSink, err = v.asString(); err != nil {
-				return r, fmt.Errorf("dlq_sink: %w", err)
-			}
+			r.DLQSink, err = v.AsString()
 		case "forbid_commit_past_failed":
-			if r.ForbidCommitPastFailed, err = v.asBoolPtr(); err != nil {
-				return r, fmt.Errorf("forbid_commit_past_failed: %w", err)
-			}
+			r.ForbidCommitPastFailed, err = v.AsBoolPtr()
 		case "retry_containment":
-			if r.RetryContainment, err = v.asString(); err != nil {
-				return r, fmt.Errorf("retry_containment: %w", err)
-			}
+			r.RetryContainment, err = v.AsString()
 		case "retry_scope":
-			if r.RetryScope, err = v.asString(); err != nil {
-				return r, fmt.Errorf("retry_scope: %w", err)
-			}
+			r.RetryScope, err = v.AsString()
 		case "consistent_payload_on_retry":
-			if r.ConsistentPayloadOnRetry, err = v.asBool(); err != nil {
-				return r, fmt.Errorf("consistent_payload_on_retry: %w", err)
-			}
+			r.ConsistentPayloadOnRetry, err = v.AsBool()
 		case "ignore_fields":
-			if r.IgnoreFields, err = v.asStringSlice(); err != nil {
-				return r, fmt.Errorf("ignore_fields: %w", err)
-			}
+			r.IgnoreFields, err = v.AsStringSlice()
 		case "gateways":
-			if r.Gateways, err = v.asStringSlice(); err != nil {
-				return r, fmt.Errorf("gateways: %w", err)
-			}
+			r.Gateways, err = v.AsStringSlice()
+		default:
+			continue
+		}
+		if err != nil {
+			return r, fmt.Errorf("%s: %w", k, err)
 		}
 	}
 	return r, nil
@@ -898,129 +821,64 @@ func MarshalInvariants(inv *InvariantsFile) ([]byte, error) {
 	if err := inv.Validate(); err != nil {
 		return nil, err
 	}
-	var b strings.Builder
-	if inv.Service != "" {
-		b.WriteString("service: " + formatYAMLScalar(inv.Service) + "\n")
-	}
+	var w YAMLWriter
+	w.KV(0, "service", inv.Service)
 	if len(inv.Sinks) > 0 {
-		b.WriteString("sinks:\n")
-		names := make([]string, 0, len(inv.Sinks))
-		for name := range inv.Sinks {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
+		w.Line("sinks:")
+		for _, name := range sortedKeys(inv.Sinks) {
 			s := inv.Sinks[name]
-			b.WriteString("  " + formatYAMLScalar(name) + ":\n")
-			b.WriteString("    delivery: " + formatYAMLScalar(s.Delivery) + "\n")
-			if s.Idempotent {
-				b.WriteString("    idempotent: true\n")
-			}
-			if s.DedupKey != "" {
-				b.WriteString("    dedup_key: " + formatYAMLScalar(s.DedupKey) + "\n")
-			}
-			if s.Downstream != "" {
-				b.WriteString("    downstream: " + formatYAMLScalar(s.Downstream) + "\n")
-			}
+			w.Line("  " + FormatYAMLScalar(name) + ":")
+			w.KVAlways(4, "delivery", s.Delivery)
+			w.Bool(4, "idempotent", s.Idempotent)
+			w.KV(4, "dedup_key", s.DedupKey)
+			w.KV(4, "downstream", s.Downstream)
 		}
 	}
 	if len(inv.Invariants) == 0 {
-		b.WriteString("invariants: []\n")
-		return []byte(b.String()), nil
+		w.Line("invariants: []")
+		return w.Bytes(), nil
 	}
-	b.WriteString("invariants:\n")
+	w.Line("invariants:")
 	for i, r := range inv.Invariants {
 		if i > 0 {
-			b.WriteByte('\n')
+			w.WriteByte('\n')
 		}
-		b.WriteString("  - name: " + formatYAMLScalar(r.Name) + "\n")
-		b.WriteString("    kind: " + formatYAMLScalar(r.Kind) + "\n")
-		if r.Sink != "" {
-			b.WriteString("    sink: " + formatYAMLScalar(r.Sink) + "\n")
-		}
-		if len(r.Sinks) > 0 {
-			b.WriteString("    sinks: " + formatInlineList(r.Sinks) + "\n")
-		}
-		if r.Key != "" {
-			b.WriteString("    key: " + formatYAMLScalar(r.Key) + "\n")
-		}
-		if r.Field != "" {
-			b.WriteString("    field: " + formatYAMLScalar(r.Field) + "\n")
-		}
-		if r.OnErrorEmitCount != nil {
-			b.WriteString("    on_error_emit_count: " + strconv.Itoa(*r.OnErrorEmitCount) + "\n")
-		}
+		w.Line("  - name: " + FormatYAMLScalar(r.Name))
+		w.KVAlways(4, "kind", r.Kind)
+		w.KV(4, "sink", r.Sink)
+		w.List(4, "sinks", r.Sinks)
+		w.KV(4, "key", r.Key)
+		w.KV(4, "field", r.Field)
+		w.IntPtr(4, "on_error_emit_count", r.OnErrorEmitCount)
 		if r.MinRatioVsBaseline > 0 {
-			b.WriteString("    min_ratio_vs_baseline: " + formatFloat(r.MinRatioVsBaseline) + "\n")
+			w.Raw(4, "min_ratio_vs_baseline", formatFloat(r.MinRatioVsBaseline))
 		}
-		if r.Expr != "" {
-			b.WriteString("    expr: " + formatYAMLScalar(r.Expr) + "\n")
-		}
-		if r.Anchor != "" {
-			b.WriteString("    anchor: " + formatYAMLScalar(r.Anchor) + "\n")
-		}
-		if r.Target != "" {
-			b.WriteString("    target: " + formatYAMLScalar(r.Target) + "\n")
-		}
-		if r.WithinSteps > 0 {
-			b.WriteString("    within_steps: " + strconv.Itoa(r.WithinSteps) + "\n")
-		}
+		w.KV(4, "expr", r.Expr)
+		w.KV(4, "anchor", r.Anchor)
+		w.KV(4, "target", r.Target)
+		w.Int(4, "within_steps", r.WithinSteps)
 		if r.WithinMS > 0 {
-			b.WriteString("    within_ms: " + strconv.FormatInt(r.WithinMS, 10) + "\n")
+			w.Raw(4, "within_ms", strconv.FormatInt(r.WithinMS, 10))
 		}
-		if r.Match != "" {
-			b.WriteString("    match: " + formatYAMLScalar(r.Match) + "\n")
-		}
-		if r.OnceSet {
-			b.WriteString("    once_set: true\n")
-		}
-		if r.Value != "" {
-			b.WriteString("    value: " + formatYAMLScalar(r.Value) + "\n")
-		}
-		if r.Before != "" {
-			b.WriteString("    before: " + formatYAMLScalar(r.Before) + "\n")
-		}
-		if len(r.After) > 0 {
-			b.WriteString("    after: " + formatInlineList(r.After) + "\n")
-		}
-		if r.Scope != "" {
-			b.WriteString("    scope: " + formatYAMLScalar(r.Scope) + "\n")
-		}
-		if r.RequireBeforePresent != nil {
-			b.WriteString("    require_before_present: " + strconv.FormatBool(*r.RequireBeforePresent) + "\n")
-		}
-		if r.Source != "" {
-			b.WriteString("    source: " + formatYAMLScalar(r.Source) + "\n")
-		}
-		if r.CommitSink != "" {
-			b.WriteString("    commit_sink: " + formatYAMLScalar(r.CommitSink) + "\n")
-		}
-		if r.SeekSink != "" {
-			b.WriteString("    seek_sink: " + formatYAMLScalar(r.SeekSink) + "\n")
-		}
-		if r.DLQSink != "" {
-			b.WriteString("    dlq_sink: " + formatYAMLScalar(r.DLQSink) + "\n")
-		}
-		if r.ForbidCommitPastFailed != nil {
-			b.WriteString("    forbid_commit_past_failed: " + strconv.FormatBool(*r.ForbidCommitPastFailed) + "\n")
-		}
-		if r.RetryContainment != "" {
-			b.WriteString("    retry_containment: " + formatYAMLScalar(r.RetryContainment) + "\n")
-		}
-		if r.RetryScope != "" {
-			b.WriteString("    retry_scope: " + formatYAMLScalar(r.RetryScope) + "\n")
-		}
-		if r.ConsistentPayloadOnRetry {
-			b.WriteString("    consistent_payload_on_retry: true\n")
-		}
-		if len(r.IgnoreFields) > 0 {
-			b.WriteString("    ignore_fields: " + formatInlineList(r.IgnoreFields) + "\n")
-		}
-		if len(r.Gateways) > 0 {
-			b.WriteString("    gateways: " + formatInlineList(r.Gateways) + "\n")
-		}
+		w.KV(4, "match", r.Match)
+		w.Bool(4, "once_set", r.OnceSet)
+		w.KV(4, "value", r.Value)
+		w.KV(4, "before", r.Before)
+		w.List(4, "after", r.After)
+		w.KV(4, "scope", r.Scope)
+		w.BoolPtr(4, "require_before_present", r.RequireBeforePresent)
+		w.KV(4, "source", r.Source)
+		w.KV(4, "commit_sink", r.CommitSink)
+		w.KV(4, "seek_sink", r.SeekSink)
+		w.KV(4, "dlq_sink", r.DLQSink)
+		w.BoolPtr(4, "forbid_commit_past_failed", r.ForbidCommitPastFailed)
+		w.KV(4, "retry_containment", r.RetryContainment)
+		w.KV(4, "retry_scope", r.RetryScope)
+		w.Bool(4, "consistent_payload_on_retry", r.ConsistentPayloadOnRetry)
+		w.List(4, "ignore_fields", r.IgnoreFields)
+		w.List(4, "gateways", r.Gateways)
 	}
-	return []byte(b.String()), nil
+	return w.Bytes(), nil
 }
 
 func formatFloat(f float64) string {
@@ -1037,24 +895,13 @@ func WriteInvariants(path string, inv *InvariantsFile) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o644)
+	return writeYAMLFile(path, b)
 }
 
 // FindKnownFindingsFile returns filepath.Join(dir, DefaultKnownFindingsFile)
 // if that file exists and is not a directory, or "" otherwise.
 func FindKnownFindingsFile(dir string) string {
-	if dir == "" {
-		dir = "."
-	}
-	p := filepath.Join(dir, DefaultKnownFindingsFile)
-	st, err := os.Stat(p)
-	if err != nil || st.IsDir() {
-		return ""
-	}
-	return p
+	return findConfigFile(dir, DefaultKnownFindingsFile)
 }
 
 // Validate checks a single KnownFinding for validity.
@@ -1086,29 +933,26 @@ func (kf *KnownFindingsFile) Validate() error {
 
 // ParseKnownFindings parses YAML bytes into a validated KnownFindingsFile.
 func ParseKnownFindings(data []byte) (*KnownFindingsFile, error) {
-	root, err := parseYAML(data)
+	root, err := parseRootMap(data, "known-findings.yaml")
 	if err != nil {
-		return nil, fmt.Errorf("kconfig: parse known-findings.yaml: %w", err)
-	}
-	if root.kind != yamlMap {
-		return nil, errors.New("kconfig: parse known-findings.yaml: root must be a YAML mapping")
+		return nil, err
 	}
 	out := &KnownFindingsFile{}
-	for _, k := range root.keys {
-		v := root.fields[k]
+	for _, k := range root.Keys {
+		v := root.Fields[k]
 		switch k {
 		case "service":
-			if out.Service, err = v.asString(); err != nil {
+			if out.Service, err = v.AsString(); err != nil {
 				return nil, fmt.Errorf("kconfig: service: %w", err)
 			}
 		case "findings":
-			if v.isNull() {
+			if v.IsNull() {
 				continue
 			}
-			if v.kind != yamlSeq {
-				return nil, fmt.Errorf("kconfig: findings: line %d: expected list", v.line)
+			if v.Kind != YAMLSeq {
+				return nil, fmt.Errorf("kconfig: findings: line %d: expected list", v.Line)
 			}
-			for idx, item := range v.items {
+			for idx, item := range v.Items {
 				f, err := decodeKnownFinding(item)
 				if err != nil {
 					return nil, fmt.Errorf("kconfig: findings[%d]: %w", idx, err)
@@ -1123,35 +967,28 @@ func ParseKnownFindings(data []byte) (*KnownFindingsFile, error) {
 	return out, nil
 }
 
-func decodeKnownFinding(n *yamlNode) (KnownFinding, error) {
-	if n == nil || n.kind != yamlMap {
-		line := 0
-		if n != nil {
-			line = n.line
-		}
-		return KnownFinding{}, fmt.Errorf("line %d: expected finding mapping", line)
+func decodeKnownFinding(n *YAMLNode) (KnownFinding, error) {
+	if err := requireMapping(n, "finding"); err != nil {
+		return KnownFinding{}, err
 	}
 	var f KnownFinding
 	var err error
-	for _, k := range n.keys {
-		v := n.fields[k]
+	for _, k := range n.Keys {
+		v := n.Fields[k]
 		switch k {
 		case "signature":
-			if f.Signature, err = v.asString(); err != nil {
-				return f, fmt.Errorf("signature: %w", err)
-			}
+			f.Signature, err = v.AsString()
 		case "reason":
-			if f.Reason, err = v.asString(); err != nil {
-				return f, fmt.Errorf("reason: %w", err)
-			}
+			f.Reason, err = v.AsString()
 		case "added_at":
-			if f.AddedAt, err = v.asString(); err != nil {
-				return f, fmt.Errorf("added_at: %w", err)
-			}
+			f.AddedAt, err = v.AsString()
 		case "fixture":
-			if f.Fixture, err = v.asString(); err != nil {
-				return f, fmt.Errorf("fixture: %w", err)
-			}
+			f.Fixture, err = v.AsString()
+		default:
+			continue
+		}
+		if err != nil {
+			return f, fmt.Errorf("%s: %w", k, err)
 		}
 	}
 	return f, nil
@@ -1171,31 +1008,23 @@ func MarshalKnownFindings(kf *KnownFindingsFile) ([]byte, error) {
 	if err := kf.Validate(); err != nil {
 		return nil, err
 	}
-	var b strings.Builder
-	if kf.Service != "" {
-		b.WriteString("service: " + formatYAMLScalar(kf.Service) + "\n")
-	}
+	var w YAMLWriter
+	w.KV(0, "service", kf.Service)
 	if len(kf.Findings) == 0 {
-		b.WriteString("findings: []\n")
-		return []byte(b.String()), nil
+		w.Line("findings: []")
+		return w.Bytes(), nil
 	}
-	b.WriteString("findings:\n")
+	w.Line("findings:")
 	for i, f := range kf.Findings {
 		if i > 0 {
-			b.WriteByte('\n')
+			w.WriteByte('\n')
 		}
-		b.WriteString("  - signature: " + formatYAMLScalar(f.Signature) + "\n")
-		if f.Reason != "" {
-			b.WriteString("    reason: " + formatYAMLScalar(f.Reason) + "\n")
-		}
-		if f.AddedAt != "" {
-			b.WriteString("    added_at: " + formatYAMLScalar(f.AddedAt) + "\n")
-		}
-		if f.Fixture != "" {
-			b.WriteString("    fixture: " + formatYAMLScalar(f.Fixture) + "\n")
-		}
+		w.Line("  - signature: " + FormatYAMLScalar(f.Signature))
+		w.KV(4, "reason", f.Reason)
+		w.KV(4, "added_at", f.AddedAt)
+		w.KV(4, "fixture", f.Fixture)
 	}
-	return []byte(b.String()), nil
+	return w.Bytes(), nil
 }
 
 // WriteKnownFindings writes kf as YAML to path, creating parent directories as needed.
@@ -1204,8 +1033,5 @@ func WriteKnownFindings(path string, kf *KnownFindingsFile) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o644)
+	return writeYAMLFile(path, b)
 }
