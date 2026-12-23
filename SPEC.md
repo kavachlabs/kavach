@@ -625,7 +625,15 @@ elements of earlier arrays that hold the element at another index, and to
 nearby values, so that a command's arguments (`{"argv":[...]}`) are varied
 one by one and across argument positions; fields and array elements changed
 in pairs; the failing input moved earlier; earlier inputs dropped or
-delivered twice; and every clock read shifted. Variant generation is
+delivered twice; and every clock read shifted, if there is one. When these
+leave part of the 64 unused, as they do for a short incident, it is filled
+with further variants of the failing input, numbered after the others: its values, nested ones and
+array elements included, set to edge values (`null`, the empty string, array or
+object, -1, the largest 32- and 64-bit integers) and to values of another JSON
+type; more pairs of fields, for an input with at most 8; and the timestamps in
+the inputs shifted, together with the clock or in the failing input alone.
+Clock shifts and these further variants are never copies of the incident, which
+would reproduce it without testing the fix. Variant generation is
 deterministic.
 
 A neighbour is an input before the failing one, at which the recorded journal

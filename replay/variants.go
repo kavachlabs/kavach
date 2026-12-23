@@ -161,7 +161,17 @@ func VariantsWithOptions(j *journal.Journal, opts VariantOptions) ([]*journal.Jo
 	if len(classes) == 0 {
 		return nil, nil
 	}
-	return interleave(j.Header.Meta, snap, env, [][][]candidate{classes}, markerFailure(*steps[k].marker), activeKinds, MaxCandidates), nil
+	failure := markerFailure(*steps[k].marker)
+	out := interleave(j.Header.Meta, snap, env, [][][]candidate{classes}, failure, activeKinds, MaxCandidates)
+	if len(out) < MaxCandidates {
+		base := incidentBase(steps, k)
+		extra, extraKinds := topUpCandidates(base, k, classes, excluded)
+		for _, v := range interleave(j.Header.Meta, snap, env, [][][]candidate{extra}, failure, extraKinds, MaxCandidates-len(out)) {
+			v.Header.Meta.Variant.ID = len(out) + 1
+			out = append(out, v)
+		}
+	}
+	return out, nil
 }
 
 // FeatureVariants derives variants of a journal's feature steps (SPEC.md §6.4).
@@ -214,11 +224,16 @@ func excludedKindSet(exclude []string) map[string]bool {
 	return out
 }
 
-func candidatesFiltered(steps []*step, k int, opts mutationOpts, excluded map[string]bool, fopts FaultVariantOptions) ([][]candidate, []string) {
+func incidentBase(steps []*step, k int) []vstep {
 	base := make([]vstep, k+1)
 	for i, st := range steps[:k+1] {
 		base[i] = vstep{input: st.input, reads: st.reads, incident: i == k}
 	}
+	return base
+}
+
+func candidatesFiltered(steps []*step, k int, opts mutationOpts, excluded map[string]bool, fopts FaultVariantOptions) ([][]candidate, []string) {
+	base := incidentBase(steps, k)
 	var classes [][]candidate
 	var activeKinds []string
 	addClass := func(kind string, cs []candidate) {
@@ -667,6 +682,9 @@ func calendarBoundaryCandidates(base []vstep, k int) []candidate {
 }
 
 func clockShifts(base []vstep, k int) []candidate {
+	if _, ok := maxClockInSteps(base); !ok {
+		return nil // nothing to shift: a variant would be a copy of the incident
+	}
 	var out []candidate
 	for _, off := range clockOffsets {
 		out = append(out, candidate{"clock shifted by " + off.label, shiftAllClocks(base, int64(off.d))})

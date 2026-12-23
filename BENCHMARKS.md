@@ -21,8 +21,10 @@ Go 1.24.7. Laptop numbers will differ; the commands are below.
 | Variants of the demo crash that reproduce it on the old build | ≥ 10 | 51 of 61 | `go test -run VerifyCandidateFixes -v ./examples/ledger/sdk` |
 | Wrong fixes rejected by variants (demo crash) | — | 2 of 2 (`skip evt-008`: 9 variants fail; `deposits only`: 7 fail); correct fix passes 51 of 51 | same |
 | Ten planted bugs (panic, returned error, invariant; see below): old build reproduces the recorded failure | 10 of 10 | 10 of 10 | `go test ./bench -run TestBenchmark -v` |
-| Same ten: correct fix verified as `fixed` | 10 of 10 | 10 of 10 (344 of 484 variants reproduce on the old build, 34.4 per bug on average; each fix passes all it is shown) | same |
+| Same ten: correct fix verified as `fixed` | 10 of 10 | 10 of 10 (421 of 631 variants reproduce on the old build, 42.1 per bug on average; each fix passes all it is shown) | same |
 | Same ten: narrow fix rejected | — | 10 of 10, all `variant_failed` | same |
+| Same bugs with only the last 1–3 events (19 of 30 cuts still fail): correct fix verified as `fixed` | 19 of 19 | 18 of 19; the other is `unverified`, with 7 reproducing variants | `go test ./bench -run TestShortIncidents -v` |
+| Same 19: narrow fix rejected | — | 14 of 19; the other 5 are accepted, because the value that exposes them occurs nowhere in the cut recording | same |
 | Demo crash fixture size | < 100 KB | 1,954 bytes | `wc -c examples/ledger/testdata/null-amount.kavach` |
 | Determinism | 1,000 replays byte-identical | 1,000 / 1,000 | `go test -run Determinism ./examples/ledger/sdk` |
 | Test coverage, core packages | ≥ 80% | `sdk/go` with `replay` 81.7%, `journal` 86.8% | `go test -coverpkg=./sdk/go,./replay -cover ./replay` and `go test -cover ./journal` |

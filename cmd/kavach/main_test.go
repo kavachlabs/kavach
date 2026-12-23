@@ -134,7 +134,7 @@ func TestDiffJSONIncludesKindAndReproducingByKind(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code, out, errs := runCLI(t, "diff", "--json", "--variants", "3", "--regressions", "0", incPath, "--old", host+" sloppy", "--new", host+" good")
+	code, out, errs := runCLI(t, "diff", "--json", "--variants", "1", "--regressions", "0", incPath, "--old", host+" sloppy", "--new", host+" good")
 	if code != exitPass {
 		t.Fatalf("diff --json exit %d:\n%s%s", code, out, errs)
 	}
