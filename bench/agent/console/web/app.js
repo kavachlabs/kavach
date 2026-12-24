@@ -5,12 +5,9 @@ import { checksOf, renderInvariantBand, renderInvariants } from "./invariants.js
 import { closeReplay, renderReplay, replayKey } from "./replay.js";
 import { renderHeadline, renderProbe, renderScrubber, renderTrail, showStep, trailRows } from "./trail.js";
 import { LABS } from "./logos.js";
-import { retheme } from "./monaco.js";
 import { TRIAL_VIEWS, forgetKeys, renderTrialView, resetTurnstile, turnstileBox, turnstileToken } from "./trial.js";
 import { NARROW, UI_PREFS_KEY, initialPanes, prefsJSON, readPrefs, sideOpen as sideOpenOn, statusRedraw, toggleFold, toggleRight, toggleSide } from "./uistate.js";
 
-// Where the theme a person picked is kept; index.html reads it too.
-const THEME_KEY = "kavach-bench-theme";
 
 const COMMANDS = [
   ["/run", "start the benchmark run"],
@@ -41,32 +38,28 @@ const ARM_INFO = {
     label: "control",
     tag: "Baseline",
     tone: "blue",
-    short: "Base repo + bug report or spec only (no Kavach tools)",
-    tileHint: "Baseline arm: agent receives only the repository and prompt. Kavach checks the patch after the run.",
+    short: "The repo and the bug report or spec. No Kavach tools.",
     detail: "The agent works with the base repository and issue/feature prompt alone, without Kavach CLI or MCP tools. After the attempt finishes, the grader runs kavach diff or kavach contract check post-hoc.",
   },
   workflow: {
     label: "workflow",
     tag: "Test workflow",
     tone: "blue",
-    short: "Contract-first workflow using the repo's own test suite",
-    tileHint: "Workflow arm: agent follows a contract-first test workflow using repo tests only (no Kavach tools).",
+    short: "A contract-first workflow that uses only the repo's own tests.",
     detail: "The agent is instructed to follow a contract-first workflow using only the project's existing unit test suite, isolating the effect of workflow discipline from Kavach's verifier.",
   },
   kavach: {
     label: "kavach",
     tag: "Kavach-assisted",
     tone: "peach",
-    short: "Kavach CLI & MCP + recorded incident fixture or locked contract",
-    tileHint: "Kavach arm: agent uses kavach diff / contract check with the incident fixture or locked contract during the run.",
+    short: "The Kavach CLI and MCP, with the recorded incident or the locked contract.",
     detail: "The agent is equipped with the kavach CLI and MCP server plus the recorded production fixture (incidents: kavach diff with variants) or locked behavior contract (features: kavach contract check).",
   },
   "kavach-implement": {
     label: "kavach-implement",
     tag: "Self-contract",
     tone: "peach",
-    short: "Kavach tools · agent records traffic & builds its own contract",
-    tileHint: "Kavach-implement arm: agent records baseline traffic, writes invariants, and checks its own contract.",
+    short: "Kavach tools. The agent records traffic and builds its own contract.",
     detail: "The agent has the Kavach SDK integration and tools, and autonomously records baseline traffic, declares invariants from the specification, and initializes and checks its own contract.",
   },
 };
@@ -75,17 +68,15 @@ const ARM_INFO = {
 // a feature's spec and contract.
 const ARM_TRACK = {
   incident: {
-    control: { short: "Base repo + bug report only (no Kavach tools)" },
+    control: { short: "The repo and the bug report. No Kavach tools." },
     kavach: {
-      short: "Kavach CLI & MCP + the recorded incident fixture",
-      tileHint: "Kavach arm: agent checks its fix with kavach diff on the recorded incident during the run.",
+      short: "The Kavach CLI and MCP, with the recorded incident.",
     },
   },
   feature: {
-    control: { short: "Base repo + spec only (no Kavach tools)" },
+    control: { short: "The repo and the spec. No Kavach tools." },
     kavach: {
-      short: "Kavach CLI & MCP + the locked behaviour contract",
-      tileHint: "Kavach arm: agent checks its build with kavach contract check against the locked contract during the run.",
+      short: "The Kavach CLI and MCP, with the locked behaviour contract.",
     },
   },
 };
@@ -98,7 +89,6 @@ function armInfo(arm, track) {
     tag: "Standard",
     tone: "peach",
     short: "Standard benchmark execution arm",
-    tileHint: "Standard benchmark trial execution.",
     detail: "Standard benchmark task execution.",
   };
 }
@@ -686,7 +676,7 @@ function onTrial(t) {
 let stepsReq = 0;
 async function patchTrial(t, moreSteps) {
   if (current.view === "compare") {
-    const meta = document.querySelector(`.kcard[data-key="${CSS.escape(trialKey(t))}"] .card-meta`);
+    const meta = document.querySelector(`.att[data-key="${CSS.escape(trialKey(t))}"] .card-meta`);
     if (meta) meta.replaceWith(cardMeta(t));
     else renderView();
     return;
@@ -796,7 +786,7 @@ function renderTop() {
   if (TRIAL && TRIAL_VIEWS.includes(current.view)) {
     title.textContent = current.view === "landing" ? "kavach bench · trial" : current.view === "terms" ? "Terms" : "Trial setup";
     document.title = "Try Kavach bench";
-    return right.replaceChildren(h("a", { class: "btn wide", href: "#/" }, "Home"), themeToggle());
+    return right.replaceChildren(h("a", { class: "btn wide", href: "#/" }, "Home"));
   }
   if (!state.live && state.statusErr) {
     kids.push(h("span", { class: "status-pill bad" }, h("span", { class: "dot bad" }), "server unreachable"));
@@ -820,9 +810,9 @@ function renderTop() {
     }
     const enc = encodeURIComponent(job.id);
     if (current.view === "runs") {
-      kids.push(h("a", { class: "btn peach", href: `#/jobs/${enc}/compare` }, "Compare Results →"));
+      kids.push(h("a", { class: "btn peach", href: `#/jobs/${enc}/compare` }, "Compare results"));
     } else {
-      kids.push(h("a", { class: "btn wide", href: `#/jobs/${enc}` }, "← Matrix & Steps"));
+      kids.push(h("a", { class: "btn wide", href: `#/jobs/${enc}` }, "Matrix and steps"));
       kids.push(h("button", { class: "btn", type: "button", onclick: exportCSV, disabled: !state.compare }, "Export CSV"));
     }
   } else if (current.view !== "new") {
@@ -832,8 +822,6 @@ function renderTop() {
     kids.push(TRIAL ? null : statusDot("docker", state.status.docker), statusDot("harbor", state.status.harbor), TRIAL ? sandboxPill() : null);
     if (state.jobs) kids.push(h("span", { class: "wide" }, `${state.jobs.length} run${state.jobs.length === 1 ? "" : "s"} saved`));
   }
-
-  kids.push(themeToggle());
 
   if ((current.view === "new" && fullConsole()) || current.view === "runs") {
     kids.push(h("button", {
@@ -851,59 +839,6 @@ function renderTop() {
   document.title = current.view === "new" ? "kavach bench" : `${text} · kavach bench`;
   right.replaceChildren(...kids.filter(Boolean));
 }
-
-// The theme in effect: the one a person picked, else the system's.
-function currentTheme() {
-  return document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-}
-
-function themeToggle() {
-  const dark = currentTheme() === "dark";
-  const icon = dark
-    ? '<circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.35"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>'
-    : '<path d="M13.5 9.6A5.6 5.6 0 0 1 6.4 2.5a5.6 5.6 0 1 0 7.1 7.1Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>';
-  const btn = h("button", {
-    type: "button",
-    class: "theme-toggle",
-    title: `Switch to ${dark ? "light" : "dark"} theme`,
-    "aria-label": `Switch to ${dark ? "light" : "dark"} theme`,
-    onclick: (e) => setTheme(dark ? "light" : "dark", e.currentTarget),
-  });
-  btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">${icon}</svg>`;
-  return btn;
-}
-
-// setTheme switches the theme, revealing the new one in a circle that grows
-// from the button that asked for it.
-function setTheme(theme, from) {
-  const root = document.documentElement;
-  const apply = () => {
-    root.dataset.theme = theme;
-    try { localStorage.setItem(THEME_KEY, theme); } catch {}
-    retheme();
-    renderTop();
-  };
-  if (!document.startViewTransition || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return apply();
-  const r = from.getBoundingClientRect();
-  const x = r.left + r.width / 2;
-  const y = r.top + r.height / 2;
-  const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
-  // Without transitions, the new snapshot has the new colours, not the
-  // first frame of a fade to them.
-  root.classList.add("theme-switching");
-  const t = document.startViewTransition(apply);
-  t.ready.then(() => root.animate(
-    { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] },
-    { duration: 560, easing: "cubic-bezier(0.16, 1, 0.3, 1)", pseudoElement: "::view-transition-new(root)" },
-  ));
-  t.finished.finally(() => root.classList.remove("theme-switching"));
-}
-
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-  if (document.documentElement.dataset.theme) return;
-  retheme();
-  renderTop();
-});
 
 // The right pane's state as last drawn. Each render builds the layout anew, so
 // a new layout starts from this state and transitions to the current one.
@@ -984,8 +919,8 @@ function renderNav() {
   if (TRIAL) kids.unshift(trialReady() ? h("a", { href: "#/trial/about" }, h("span", {}, "About the trial")) : h("a", { href: "#/" }, h("span", {}, "Home")));
   if (current.job) {
     const enc = encodeURIComponent(current.job);
-    kids.push(h("a", { href: `#/jobs/${enc}` }, "Matrix & Step Inspector", h("span", { class: "dim m" }, current.job)));
-    kids.push(h("a", { href: `#/jobs/${enc}/compare` }, "Pass Rate & Arm Comparison", h("span", { class: "dim m" }, current.job)));
+    kids.push(h("a", { href: `#/jobs/${enc}` }, "Matrix and steps", h("span", { class: "dim m" }, current.job)));
+    kids.push(h("a", { href: `#/jobs/${enc}/compare` }, "Pass rate by arm", h("span", { class: "dim m" }, current.job)));
   }
   const jobs = (state.jobs || []).slice(0, 8);
   if (jobs.length) kids.push(h("div", { class: "lbl" }, "Recent runs"));
@@ -1118,7 +1053,7 @@ function renderSide() {
       class: j.id === current.job ? "on" : null,
       title: `${name} (${j.id})`,
     },
-      h("span", {}, shape ? `${name} · ${shape}` : name, h("span", { class: "sub" }, j.environment && j.environment !== "docker" ? `${j.id} · ${j.environment}` : j.id)),
+      h("span", {}, name, h("span", { class: "sub" }, [shape, j.id, j.environment && j.environment !== "docker" ? j.environment : ""].filter(Boolean).join(" · "))),
       mark));
   }
 
@@ -1236,7 +1171,7 @@ function renderRail() {
         },
       })
       : railItem({ icon: "replay", label: "Open a run to replay its recording", off: true }),
-    railItem({ icon: "compare", label: "Pass rate & arm comparison", href: `#/jobs/${enc}/compare`, on: current.view === "compare", off: !current.job }),
+    railItem({ icon: "compare", label: "Pass rate by arm", href: `#/jobs/${enc}/compare`, on: current.view === "compare", off: !current.job }),
     hasTasksPane() ? railItem({ icon: "tasks", label: `${open && state.sidePane === "tasks" ? "Hide" : "Show"} tasks: incidents and features`, on: open && state.sidePane === "tasks", onclick: () => toggleSidePane("tasks") }) : null,
   ];
   const foot = STATIC ? null : railItem({ icon: "settings", label: "Settings (⌘,)", on: state.settings.open, onclick: () => openSettingsModal(hasConfiguredKey() ? undefined : "keys") });
@@ -1252,10 +1187,9 @@ function renderRail() {
 // machine's status and Settings.
 function staticFoot() {
   return h("div", { class: "side-foot side-static" },
-    h("span", {}, "A read-only copy of these runs, made with ",
-      h("code", {}, "bench export"), "."),
+    h("span", {}, "Published runs, read-only."),
     h("span", {},
-      h("a", { href: "https://github.com/kavachlabs/kavach/tree/main/bench/agent" }, "The benchmark on GitHub"),
+      h("a", { href: "https://github.com/kavachlabs/kavach/tree/main/bench/agent" }, "Source on GitHub"),
       " · ",
       h("a", { href: "https://www.thekavachlabs.com" }, "Kavach Labs")));
 }
@@ -2237,7 +2171,7 @@ function renderNew(view) {
   if (!TRIAL && st && !hasConfiguredKey() && needsModel(f.agent)) {
     kids.push(h("div", { class: "banner warn", role: "alert" },
       h("span", {}, "No API key configured in ", h("code", {}, "bench/agent/.env"), ": OpenRouter runs need ", h("code", {}, "OPENROUTER_API_KEY"), "."),
-      h("button", { type: "button", class: "btn peach", onclick: openSettingsModal }, "⚙ Configure API Keys")));
+      h("button", { type: "button", class: "btn peach", onclick: openSettingsModal }, "Add API key")));
   }
 
   const tasks = state.tasks || [];
@@ -2931,33 +2865,39 @@ function pill(t) {
       h("span", { class: "verb", dataset: { verb: t.id || trialKey(t) } }, verbFor(t.id || trialKey(t))),
       t.started ? elapsed(t.started, clock) : null);
   }
-  const word = { pass: "PASS", fail: "FAIL", error: "ERROR", queued: "queued" }[t.status] || t.status;
+  const word = { pass: "Passed", fail: "Failed", error: "Error", queued: "Queued" }[t.status] || t.status;
   return h("span", { class: `pill ${t.status}` }, word);
 }
 
-function renderArmGuide(arms, track) {
-  const known = arms.filter(Boolean);
-  if (!known.length) return null;
-  return h("div", { class: "arm-guide", "aria-label": "Experiment arm definitions" },
-    known.map((a) => {
-      const info = armInfo(a, track);
-      return h("div", {
-        class: `arm-guide-item ${info.tone === "peach" ? "kavach-tone" : ""}`,
-        title: info.detail,
-      },
-        h("div", { class: "arm-guide-head" },
-          h("span", { class: `arm-guide-name ${info.tone}` }, a),
-          h("span", { class: "arm-guide-tag" }, info.tag)),
-        h("div", { class: "arm-guide-desc" }, info.short));
-    }));
+// armName is an arm's name with its mark: orange for the arms with Kavach.
+function armName(arm, track) {
+  const info = armInfo(arm, track);
+  return h("span", { class: "arm-name", title: info.detail },
+    h("i", { class: `arm-sq ${info.tone === "peach" ? "peach" : ""}`, "aria-hidden": "true" }), arm || "task");
 }
 
-function renderArmHintBar(t) {
-  const info = armInfo(t.arm, jobTrack());
-  return h("div", { class: "kcard-arm-hint", title: info.detail },
-    h("span", { class: `arm-pill ${info.tone === "blue" ? "blue" : ""}` }, t.arm || "task"),
-    h("span", { class: "arm-hint-text" }, info.tileHint),
-    h("span", { class: "hint-icon", title: info.detail, "aria-label": info.detail }, "?"));
+// renderArmBoard is the run's answer: each arm, what its agent may use, and
+// how many of its graded attempts passed. An error is no grade, so it is
+// counted beside the rate and not in it.
+function renderArmBoard(arms, track, trials) {
+  const known = arms.filter(Boolean);
+  if (!known.length) return null;
+  const order = ["pass", "fail", "error", "running", "queued"];
+  return h("div", { class: "arm-board-box" },
+    h("div", { class: "arm-board", style: `--n:${known.length}`, "aria-label": "Pass rate by arm" }, known.map((a) => {
+      const ts = trials.filter((t) => (t.arm || "control") === a);
+      const n = (s) => ts.filter((t) => t.status === s).length;
+      const graded = n("pass") + n("fail");
+      const rest = [n("error") ? `${n("error")} error${n("error") === 1 ? "" : "s"}` : "", n("running") ? `${n("running")} running` : "", n("queued") ? `${n("queued")} queued` : ""].filter(Boolean).join(", ");
+      return h("div", { class: "arm-cell" },
+        armName(a, track),
+        h("span", { class: "arm-desc" }, armInfo(a, track).short),
+        h("span", { class: "arm-rate" }, graded
+          ? [h("b", {}, `${n("pass")} of ${graded}`), `passed${rest ? `, ${rest}` : ""}`]
+          : [h("b", {}, "–"), ts.length ? `none graded yet${rest ? `, ${rest}` : ""}` : "no attempts"]),
+        ts.length ? h("span", { class: "arm-bar", "aria-hidden": "true" },
+          [...ts].sort((x, y) => order.indexOf(x.status) - order.indexOf(y.status)).map((t) => h("i", { class: t.status }))) : null);
+    })));
 }
 
 function renderRuns(view) {
@@ -2980,44 +2920,27 @@ function renderRuns(view) {
       arms.map((a) => {
         const info = armInfo(a);
         return h("th", {}, h("span", { class: "th-hint", title: info.detail }, a || "attempts"));
-      }),
-      h("th", {}, "pass rate"))),
+      }))),
     h("tbody", {}, rows.map((r) => {
-      const rates = arms.map((a) => {
-        const ts = r.trials.filter((t) => t.arm === a);
-        const graded = ts.filter((t) => t.status === "pass" || t.status === "fail").length;
-        return graded ? `${ts.filter((t) => t.status === "pass").length}/${graded}` : "–";
-      });
-      const allQueued = r.trials.every((t) => t.status === "queued");
       return h("tr", { class: r.trials.includes(sel) ? "sel" : null },
         h("td", {}, modelCell(r.model, r.label)),
         arms.map((a) => h("td", {}, h("span", { class: "dots" }, r.trials.filter((t) => t.arm === a).map((t) => h("button", {
           type: "button", class: `st ${t.status} ${t === sel ? "on" : ""}`, dataset: { key: trialKey(t) },
           "aria-label": `${trialLabel(t, true)}: ${t.status}`, title: `${trialLabel(t, true)}: ${t.status} (${armInfo(t.arm).tag})`, "aria-pressed": String(t === sel),
           onclick: () => select(t),
-        }))))),
-        h("td", { class: allQueued ? "dim" : null }, allQueued ? "queued" : rates.join(" · ")));
+        }))))));
     })));
-
-  const armPasses = arms.map((a) => {
-    const ts = job.trials.filter((t) => t.arm === a);
-    const graded = ts.filter((t) => t.status === "pass" || t.status === "fail").length;
-    return graded ? `${a || "all"} ${ts.filter((t) => t.status === "pass").length} of ${graded} passed` : `${a || "all"} none graded yet`;
-  });
 
   if (state.replay && !(sel && sel.id === state.replay.trial && sel.job === state.replay.job)) state.replay = null;
   const left = state.replay ? renderReplay(sel) : h("div", { class: "pane" },
     kids,
-    renderArmGuide(arms, jobTrack()),
+    renderArmBoard(arms, jobTrack(), job.trials),
     h("div", { class: "tablewrap" }, table),
     h("div", { class: "legend" },
-      h("span", {}, h("i", { class: "st pass" }), "pass"),
-      h("span", {}, h("i", { class: "st fail" }), "fail"),
-      h("span", {}, h("i", { class: "st running" }), "running"),
-      h("span", {}, h("i", { class: "st queued" }), "queued"),
-      h("span", {}, h("i", { class: "st error" }), "error"),
-      h("span", { class: "faint" }, "grade = task's hidden verifier test suite")),
-    h("div", { class: "stats" }, armPasses.join(" · ")));
+      [["pass", "passed"], ["fail", "failed"], ["running", "running"], ["queued", "queued"], ["error", "error, not graded"]]
+        .filter(([s]) => job.trials.some((t) => t.status === s))
+        .map(([s, word]) => h("span", {}, h("i", { class: `st ${s}` }), word)),
+      h("span", {}, "Graded by the task's hidden tests.")));
 
   const steps = document.querySelector(".steps");
   const keep = steps && {
@@ -3060,7 +2983,7 @@ function tokenLine(t) {
   }
   if (t.cost != null) parts.push(fmtCost(t.cost));
   if (t.seconds != null) parts.push(fmtDur(t.seconds));
-  return parts.join(" · ");
+  return parts.map((p) => p.replace(/ /g, "\u00a0")).join(" · ");
 }
 
 function gradeLine(t) {
@@ -3138,9 +3061,9 @@ function renderAttempt(t) {
   const meta = t.kavach ? [t.kavach.features, t.kavach.variants].filter(Boolean).join(" · ") : "";
   const headline = invTab ? null : renderHeadline(t);
   if (headline) kids.push(headline);
-  if (!invTab) kids.push(h("div", { class: `kcard arm-${t.arm || "kavach"}` },
-    renderArmHintBar(t),
-    t.kavach ? h("span", {}, h("span", { class: "peach m" }, cmd), h("b", { class: "m" }, t.kavach.verdict)) : h("span", { class: "dim" }, info.short),
+  if (!invTab) kids.push(h("div", { class: "kcard" },
+    h("div", { class: "arm-line" }, armName(t.arm, jobTrack()), h("span", { class: "dim" }, info.short)),
+    t.kavach ? h("span", {}, h("span", { class: "dim m" }, cmd), h("b", { class: "m" }, t.kavach.verdict)) : null,
     meta ? h("span", { class: "dim" }, meta) : null,
     t.kavach && t.kavach.old ? h("span", { class: "faint m" }, `old build: ${t.kavach.old}`) : null));
   const probe = invTab ? null : renderProbe(t);
@@ -3157,7 +3080,7 @@ function renderAttempt(t) {
     const trips = last ? (last.variant_failures || []).length : 0;
     const tabs = [
       { id: "steps", label: "Steps", badge: shown.length },
-      { id: "trail", label: "Kavach trail", badge: rounds ? `${rounds} round${rounds === 1 ? "" : "s"}` : null },
+      { id: "trail", label: "Kavach trail", badge: rounds || null },
       { id: "events", label: "Events", badge: evs.key === key && evs.lines.length ? evs.lines.length : null },
       hasInv ? { id: "invariants", label: "Invariants", badge: !last ? null : last.passed ? "pass" : trips ? `${trips} trip` : last.verdict.replace(/[(@].*$/, ""), tone: last && (last.passed ? "ok" : "bad") } : null,
     ].filter(Boolean);
@@ -3762,105 +3685,73 @@ function renderCompare(view) {
   const multi = new Set(groups.map((g) => g.task)).size > 1;
   const kids = [];
   if (job.error) kids.push(banner("Harbor exited before it wrote the run's folder.", job.error));
-  kids.push(h("h2", { class: "h" }, "Pass rate by arm"));
-  kids.push(renderArmGuide(arms, jobTrack()));
-  // Pending attempts by cell, split into running and queued: the comparison
-  // only counts them together.
-  const waiting = new Map();
-  for (const t of job.trials) {
-    if (finished(t)) continue;
-    const key = `${base(t.task)}|${t.model}|${t.arm || "control"}`;
-    const w = waiting.get(key) || { running: 0, queued: 0 };
-    if (isQueued(t)) w.queued++;
-    else w.running++;
-    waiting.set(key, w);
-  }
-
+  kids.push(h("h2", { class: "h big" }, "Pass rate by arm"));
+  kids.push(h("p", { class: "lede" }, `Every arm gets the same task${multi ? "s" : ""}. Only what the agent may use changes.`));
+  kids.push(renderArmBoard(arms, jobTrack(), job.trials));
   if (!groups.length) {
     kids.push(h("div", { class: "dim" }, job.status === "running" ? "No attempt has finished yet." : "This run has no attempts."));
   } else {
-    const rate = (r) => r && r.attempts ? r.passes / r.attempts : null;
-    const cell = (r, better) => {
-      if (!r) return h("td", { class: "dim" }, "–");
-      const w = waiting.get(`${r.task}|${r.model}|${r.arm || "control"}`);
-      const pending = w ? [w.running ? `${w.running} running` : "", w.queued ? `${w.queued} queued` : ""] : [r.pending ? `${r.pending} pending` : ""];
-      const extra = [r.errors ? `${r.errors} error${r.errors > 1 ? "s" : ""}` : "", ...pending].filter(Boolean).join(" · ");
-      const live = w && w.running ? h("span", { class: "dot run", "aria-hidden": "true" }) : null;
-      if (!r.attempts) return h("td", { class: "dim" }, live, extra || "–");
-      return h("td", { class: better ? "b peach" : null }, `${r.passes} / ${r.attempts}`, extra ? h("span", { class: "sub" }, live, extra) : null);
+    // A cell is one model under one arm: its attempts' marks, each a link to
+    // that attempt's steps, then the rate and what an attempt took.
+    const cell = (g, a) => {
+      const r = g.arms[a];
+      const ts = job.trials.filter((t) => base(t.task) === g.task && t.model === g.model && (t.arm || "control") === a);
+      if (!r && !ts.length) return h("td", { class: "dim" }, "–");
+      const errors = r && r.errors ? `${r.errors} error${r.errors > 1 ? "s" : ""}` : "";
+      const nums = r ? [r.median_seconds != null ? fmtDur(r.median_seconds) : "", freshMedian(r) != null ? `${fmtTok(freshMedian(r))} tokens` : "", r.mean_cost != null ? fmtCost(r.mean_cost) : ""].filter(Boolean) : [];
+      return h("td", {},
+        h("div", { class: "arm-res" },
+          h("span", { class: "dots" }, ts.map((t) => h("a", {
+            class: `st ${isQueued(t) ? "queued" : t.status}`, href: `#/jobs/${encodeURIComponent(job.id)}`, onclick: () => { state.sel = trialKey(t); },
+            "aria-label": `${trialLabel(t, true)}: ${t.status}. Open its steps`, title: `${trialLabel(t, true)}: ${t.status}. Open its steps`,
+          }))),
+          r && r.attempts ? h("span", {}, `${r.passes} of ${r.attempts}`, errors ? h("span", { class: "sub" }, errors) : null) : errors ? h("span", { class: "dim" }, errors) : null),
+        nums.length ? h("div", { class: "arm-nums" }, nums.map((x) => h("span", {}, x))) : null);
     };
-    const chain = (g, f, fmt) => {
-      const vals = arms.map((a) => f(g.arms[a]));
-      if (vals.every((v) => v == null)) return "–";
-      return vals.map(fmt).join(" → ");
-    };
-    kids.push(h("div", { class: "tablewrap" }, h("table", { class: "mx" },
+    kids.push(h("h2", { class: "h", style: "margin-top:14px" }, "By model"));
+    kids.push(h("div", { class: "tablewrap" }, h("table", { class: "mx by-arm" },
       h("thead", {}, h("tr", {},
         h("th", {}, multi ? "task / model" : "model"),
-        ...arms.map((a) => h("th", {}, h("span", { class: "th-hint", title: armInfo(a).detail }, a))),
-        h("th", {}, "median time"),
-        h("th", {}, "median tokens"),
-        h("th", {}, "cost / attempt"))),
+        ...arms.map((a) => h("th", {}, h("span", { class: "th-hint", title: armInfo(a).detail }, a))))),
       h("tbody", {}, groups.map((g) => {
-        const rates = arms.map((a) => rate(g.arms[a])).filter((v) => v != null);
-        const best = rates.length ? Math.max(...rates) : null;
-        const varied = new Set(arms.map((a) => rate(g.arms[a]) ?? -1)).size > 1;
         const who = g.model ? orId(g.model) : job.agent;
         return h("tr", {},
           h("td", {}, modelCell(g.model, multi ? `${g.task} · ${who}` : who)),
-          ...arms.map((a) => {
-            const r = g.arms[a];
-            return cell(r, varied && best != null && rate(r) === best && a !== "control");
-          }),
-          h("td", {}, chain(g, (r) => r && r.median_seconds, fmtDur)),
-          h("td", { title: "fresh tokens: input not served from cache, plus output" }, chain(g, freshMedian, fmtTok)),
-          h("td", {}, chain(g, (r) => r && r.mean_cost, fmtCost)));
+          ...arms.map((a) => cell(g, a)));
       })))));
-    kids.push(h("div", { class: "faint", style: "font-size:12.5px" }, "Rates count graded attempts; errors and pending attempts are excluded from medians. Tokens are fresh tokens (uncached input + output)."));
+    kids.push(h("div", { class: "note-line" }, "Under each result: median time, median fresh tokens (uncached input plus output) and mean cost of an attempt. Errors and pending attempts are not graded, so they are left out of the rates and medians."));
   }
-  kids.push(h("div", { class: "row", style: "margin-top:8px" }, h("h2", { class: "h" }, "Attempts"),
-    h("span", { class: "dim" }, `${Math.max(job.trials_total, job.trials.length)} in this run`)));
-  kids.push(renderKanban(job, multi));
+  kids.push(renderAttempts(job, multi));
   view.replaceChildren(h("div", { class: "pane" }, kids));
 }
 
 // An attempt Harbor has not started: it has no trial folder yet.
 const isQueued = (t) => !t.id || t.status === "queued";
 
-const KANBAN = [
-  { id: "queued", label: "Queued", empty: "Nothing waiting.", has: isQueued },
-  { id: "running", label: "Running", empty: "Nothing running.", has: (t) => !isQueued(t) && !finished(t) },
-  { id: "passed", label: "Passed", empty: "None passed yet.", has: (t) => finished(t) && t.status === "pass" },
-  { id: "failed", label: "Failed", empty: "None failed.", has: (t) => finished(t) && t.status !== "pass" },
+const ENDS = [
+  { id: "running", label: "Running", has: (t) => !isQueued(t) && !finished(t) },
+  { id: "queued", label: "Queued", has: isQueued },
+  { id: "passed", label: "Passed", has: (t) => finished(t) && t.status === "pass" },
+  { id: "failed", label: "Failed", has: (t) => finished(t) && t.status !== "pass" },
 ];
 
-function renderKanban(job, multi) {
+// renderAttempts lists every attempt of the run under how it ended, or where
+// it is now. An end no attempt has is left out.
+function renderAttempts(job, multi) {
   // A stopped run lists only the attempts that started; the rest are queued
   // until it resumes.
   const unlisted = Math.max(0, job.trials_total - job.trials.length);
-  return h("div", { class: "kanban" }, KANBAN.map((col) => {
-    const ts = job.trials.filter(col.has);
-    const more = col.id === "queued" ? unlisted : 0;
-    const note = more ? h("div", { class: "kcol-empty" },
-      `${ts.length ? `${more} more` : more} not started${job.resumable ? ": resume the run to start them" : ""}.`) : null;
-    return h("section", { class: `kcol ${col.id}`, "aria-label": `${col.label}: ${ts.length + more}` },
-      h("header", { class: "kcol-head" },
-        h("span", { class: "kcol-dot", "aria-hidden": "true" }),
-        h("span", { class: "kcol-name" }, col.label),
-        h("span", { class: "kcol-count" }, String(ts.length + more))),
-      ts.map((t) => col.id === "queued" ? queuedCard(t, multi) : attemptCard(t, job, multi)),
-      note,
-      ts.length || note ? null : h("div", { class: "kcol-empty" }, col.empty));
+  return h("div", { class: "atts" }, ENDS.map((end) => {
+    const ts = job.trials.filter(end.has);
+    const more = end.id === "queued" ? unlisted : 0;
+    if (!ts.length && !more) return null;
+    const errors = end.id === "failed" ? ts.filter((t) => t.status === "error").length : 0;
+    return h("section", { "aria-label": `${end.label}: ${ts.length + more}` },
+      h("header", { class: "att-head" },
+        end.label, h("span", { class: "dim" }, errors ? `${ts.length}, ${errors} of them stopped with an error` : String(ts.length + more))),
+      ts.map((t) => attemptRow(t, job, multi)),
+      more ? h("div", { class: "att-empty" }, `${ts.length ? `${more} more` : more} not started${job.resumable ? ": resume the run to start them" : ""}.`) : null);
   }));
-}
-
-function queuedCard(t, multi) {
-  return h("div", { class: `kcard queued arm-${t.arm || "kavach"}`, dataset: { key: trialKey(t) } },
-    h("div", { class: "kcard-arm-hint" },
-      h("span", { class: `arm-pill ${armInfo(t.arm).tone === "blue" ? "blue" : ""}` }, t.arm || "task"),
-      h("span", { class: "arm-hint-text" }, armInfo(t.arm, jobTrack()).tag)),
-    h("div", { class: "title" }, labMark(t.model || ""), h("b", { title: t.model || t.task }, trialLabel(t, multi))),
-    h("div", { class: "faint card-meta" }, "Waiting for a free slot"));
 }
 
 function jobTrack() {
@@ -3873,28 +3764,32 @@ function jobTrack() {
   return tracks.size === 1 ? [...tracks][0] : null;
 }
 
-function attemptCard(t, job, multi = false) {
-  const lines = [];
-  const kl = kavachLine(t);
-  if (kl) lines.push(h("div", { class: "dim m" }, kl + (t.kavach && t.kavach.variants ? ` · ${t.kavach.variants}` : "")));
+function attemptRow(t, job, multi = false) {
+  const queued = isQueued(t);
+  const said = [];
+  if (queued) said.push(h("span", { class: "dim" }, "Waiting for a free slot"));
+  else if (!finished(t)) said.push(h("span", { class: "pill running", dataset: { verb: t.id } }, verbFor(t.id)));
   const gl = gradeLine(t);
-  if (gl) lines.push(h("div", { class: t.status === "fail" ? "bad" : "dim" }, gl));
+  if (gl) said.push(h("span", {}, gl));
+  const kl = kavachLine(t);
+  if (kl) said.push(h("span", { class: "dim" }, kl + (t.kavach && t.kavach.variants ? ` · ${t.kavach.variants}` : "")));
   const dis = disagreement(t);
-  if (dis) lines.push(dis);
-  if (t.error) lines.push(errorView(t));
-  lines.push(cardMeta(t));
-  const oc = openInOpenCode(t, job);
+  if (dis) said.push(dis);
+  if (t.error) said.push(errorView(t));
+  const oc = queued ? null : openInOpenCode(t, job);
   const links = h("div", { class: "links" },
     !oc || oc.tagName === "SPAN" ? null : oc,
     finished(t) ? patchView(t) : null,
-    h("a", { href: `#/jobs/${encodeURIComponent(job.id)}`, onclick: () => { state.sel = trialKey(t); } }, "Steps →"));
-  for (const b of links.querySelectorAll(":scope > .btn, :scope > details > summary.btn")) {
-    b.classList.remove("btn", "blue");
-  }
-  return h("div", { class: `kcard arm-${t.arm || "kavach"} ${t.status}`, dataset: { key: trialKey(t) } },
-    renderArmHintBar(t),
-    h("div", { class: "title" }, pill(t), h("b", { title: t.id }, trialLabel(t, multi))),
-    lines,
+    queued ? null : h("a", { href: `#/jobs/${encodeURIComponent(job.id)}`, onclick: () => { state.sel = trialKey(t); } }, "Steps"));
+  for (const b of links.querySelectorAll(":scope > .btn, :scope > details > summary.btn")) b.classList.remove("btn", "blue");
+  const who = t.model ? shortModel(t.model) : base(t.task);
+  return h("div", { class: "att", dataset: { key: trialKey(t) } },
+    h("span", { class: `st ${queued ? "queued" : t.status}`, title: t.status }),
+    h("div", { class: "att-who", title: t.id || null },
+      h("b", {}, labMark(t.model || ""), h("span", {}, multi && t.model ? `${base(t.task)}, ${who}` : who)),
+      h("span", { class: "arm-name" }, armName(t.arm, jobTrack()).childNodes[0], `${t.arm || "task"}, attempt ${t.attempt}`)),
+    h("div", { class: "att-said" }, said),
+    cardMeta(t),
     links);
 }
 
@@ -3905,7 +3800,7 @@ function cardMeta(t) {
     fresh(t.tokens) ? `${fmtTok(fresh(t.tokens))} tokens` : null,
     t.cost != null ? fmtCost(t.cost) : null,
   ].filter(Boolean);
-  return h("div", { class: "dim card-meta" }, meta.flatMap((m, i) => i ? [" · ", m] : [m]));
+  return h("div", { class: "card-meta" }, meta.map((m) => h("span", {}, m)));
 }
 
 function exportCSV() {

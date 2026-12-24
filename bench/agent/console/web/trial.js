@@ -54,7 +54,7 @@ function termsNote(invited) {
           h("li", {}, "Runs are billed to your own model and sandbox provider accounts. Set a spend limit on your key."),
         ],
       h("li", {}, "Every run and its results are public and listed for anyone.")),
-    h("a", { href: "#/trial/terms" }, "Terms and how your keys are handled →"));
+    h("a", { href: "#/trial/terms" }, "Terms and how your keys are handled"));
 }
 
 // cmp holds each finished run's /compare rows, fetched once for the landing.
@@ -90,17 +90,17 @@ function verdictCard(ids) {
     : null;
   const row = (what, res, ok) => h("div", { class: "vc-row" }, h("span", {}, what), h("span", { class: ok ? "ok" : "bad" }, res));
   return h("figure", { class: "vc", "aria-label": "Example of a Kavach verdict" },
-    h("div", { class: "vc-bar" }, h("span", { class: "vc-dots", "aria-hidden": "true" }), h("span", {}, "kavach diff incident.kavach --json"), h("span", { class: "vc-tag" }, "example")),
+    h("div", { class: "vc-bar" }, h("span", {}, "kavach diff incident.kavach --json"), h("span", { class: "vc-tag" }, "example")),
     h("div", { class: "vc-cols" },
       h("div", { class: "vc-col" },
         h("h4", {}, "Control arm"),
-        h("p", { class: "vc-line" }, "agent: ", h("span", { class: "ok" }, "tests pass ✓")),
+        h("p", { class: "vc-line" }, "agent: ", h("span", { class: "ok" }, "tests pass")),
         h("p", { class: "vc-line faint" }, "ships the patch")),
       h("div", { class: "vc-col vc-k" },
         h("h4", {}, "Kavach arm"),
-        row("Recorded incident", "fixed ✓", true),
-        row("Variant 2/10 · moved earlier", "fixed ✓", true),
-        row("Variant 3/10 · field removed", "still_failing ✗", false),
+        row("Recorded incident", "fixed", true),
+        row("Variant 2/10 · moved earlier", "fixed", true),
+        row("Variant 3/10 · field removed", "still_failing", false),
         h("div", { class: "vc-verdict" }, h("span", {}, "verdict"), h("code", {}, "variant_failed(3)@12")))),
     h("figcaption", {}, "The agent's tests passed; Kavach replayed variants of the incident and found the fix too narrow."),
     real);
@@ -153,7 +153,7 @@ function landing() {
           : h("a", { class: "tl-btn primary", href: "#/trial/keys" }, "Try it with your keys"),
         ready ? null : h("a", { class: "tl-btn", href: "#/trial/invite" }, "Have an invite code?"),
         ready && trial.session.has_keys ? h("button", { type: "button", class: "tl-btn", onclick: forgetKeys }, "Forget my keys") : null),
-      h("p", { class: "tl-trust" }, h("span", { class: "tl-lock", "aria-hidden": "true" }, "🔒"), trust())),
+      h("p", { class: "tl-trust" }, trust())),
     verdictCard(showcase.map((j) => j.id))),
 
     h("section", { class: "tl-sec" },
@@ -229,7 +229,7 @@ function runsSection(title, sub, jobs, empty) {
       armLine(j),
       h("span", { class: "tl-card-foot" },
         h("span", { class: "m faint" }, `${j.trials_done}/${j.trials_total} attempts`),
-        h("span", { class: "tl-card-go" }, "Results →")));
+        h("span", { class: "tl-card-go" }, "Results")));
   });
   return h("section", { class: "tl-sec" },
     h("h2", {}, title), h("p", { class: "tl-sub" }, sub),
@@ -245,7 +245,7 @@ function field({ id, label, type = "text", hint, value, onInput, autocomplete })
 
 function shell(title, lede, ...kids) {
   return h("div", { class: "tl tl-narrow" },
-    h("a", { class: "tl-back", href: "#/" }, "← Back"),
+    h("a", { class: "tl-back", href: "#/" }, "Back"),
     h("h1", { class: "tl-h1" }, title),
     h("p", { class: "tl-lede" }, lede),
     ...kids);

@@ -67,18 +67,18 @@ func TestCardNarrowFixRejected(t *testing.T) {
 			t.Errorf("card leaks %q", leak)
 		}
 	}
-	if got := strings.Count(svg, `rx="3" fill="#1baf7a"`); got != 39 {
+	if got := strings.Count(svg, `rx="3" fill="#15803d"`); got != 39 {
 		t.Errorf("passing cells = %d, want 39", got)
 	}
-	if got := strings.Count(svg, `rx="3" fill="#e5484d"`); got != 8 {
+	if got := strings.Count(svg, `rx="3" fill="#c81e3a"`); got != 8 {
 		t.Errorf("failing cells = %d, want 8", got)
 	}
-	// The contour rings take the verdict's colour.
-	if got := strings.Count(svg, `fill="none" stroke="#e5484d"`); got != 18 {
-		t.Errorf("red contour rings = %d, want 18", got)
+	// The headline takes the verdict's colour.
+	if !strings.Contains(svg, `fill="#c81e3a">Narrow fix rejected<`) {
+		t.Error("rejected headline should be red")
 	}
-	if fixed := renderCard(t, diffReport("fixed", "fixed", 5, 5)); strings.Count(fixed, `fill="none" stroke="#1baf7a"`) != 18 {
-		t.Error("fixed card should draw green contour rings")
+	if fixed := renderCard(t, diffReport("fixed", "fixed", 5, 5)); !strings.Contains(fixed, `fill="#15803d">Fix verified<`) {
+		t.Error("fixed headline should be green")
 	}
 }
 
@@ -175,8 +175,8 @@ func variantCheck(old, new string, passed bool) map[string]any {
 
 func TestCardNamesInvariant(t *testing.T) {
 	const (
-		newBuild = `new build: <tspan fill="#e5484d">`
-		oldBuild = `old build: <tspan fill="#e5484d">`
+		newBuild = `new build: <tspan fill="#c81e3a">`
+		oldBuild = `old build: <tspan fill="#c81e3a">`
 	)
 	long := strings.Repeat("x", 60)
 	narrow := func(names ...string) map[string]any {
@@ -220,8 +220,8 @@ func TestCardNamesInvariant(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			svg := renderCard(t, c.report)
 			if c.want == "" {
-				if strings.Contains(svg, "invariant_violated") || !strings.Contains(svg, `y="360"`) {
-					t.Fatalf("a panic card should have no invariant line and the usual layout:\n%s", svg)
+				if strings.Contains(svg, "invariant_violated") || strings.Contains(svg, `y="280"`) {
+					t.Fatalf("a panic card should have no invariant line:\n%s", svg)
 				}
 			} else if !strings.Contains(svg, c.want) {
 				t.Errorf("missing %q:\n%s", c.want, svg)
@@ -232,9 +232,9 @@ func TestCardNamesInvariant(t *testing.T) {
 		})
 	}
 
-	// The pill and the build rows leave the name to its own line.
+	// The header and the build rows leave the name to its own line.
 	if svg := renderCard(t, broken); strings.Count(svg, ">invariant_violated@12<") != 2 {
-		t.Errorf("want the short verdict in the pill and the new build row:\n%s", svg)
+		t.Errorf("want the short verdict in the header and the new build row:\n%s", svg)
 	}
 
 	// The PNG draws the line too: red text pixels where it sits.
@@ -250,22 +250,22 @@ func TestCardNamesInvariant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lit := 0
-	for y := 272; y < 296; y++ {
-		for x := 72; x < 400; x++ {
-			if r, _, _, _ := img.At(x, y).RGBA(); r>>8 > 180 {
-				lit++
+	red := 0
+	for y := 262; y < 286; y++ {
+		for x := 96; x < 600; x++ {
+			if r, g, _, _ := img.At(x, y).RGBA(); r>>8 > 180 && g>>8 < 110 {
+				red++
 			}
 		}
 	}
-	if lit < 300 {
-		t.Errorf("PNG has %d lit pixels on the invariant line, want text", lit)
+	if red < 300 {
+		t.Errorf("PNG has %d red pixels on the invariant line, want text", red)
 	}
 }
 
 func TestCardManyVariantsUsesBar(t *testing.T) {
 	svg := renderCard(t, diffReport("variant_failed", "variant_failed(1)@3", 200, 150))
-	if strings.Count(svg, `rx="3"`) != 0 || !strings.Contains(svg, `height="18" rx="9" fill="#e5484d"`) {
+	if strings.Count(svg, `rx="3"`) != 0 || !strings.Contains(svg, `height="22" fill="#c81e3a"`) {
 		t.Fatalf("want a split bar for 200 variants:\n%s", svg)
 	}
 }
@@ -299,7 +299,7 @@ func TestCardPNG(t *testing.T) {
 	if b := img.Bounds(); b.Dx() != 1200 || b.Dy() != 630 {
 		t.Fatalf("size = %v, want 1200x630", b)
 	}
-	// Same layout as the SVG: 18px cells from x=72, y=428, 5px apart, 30 a row.
+	// Same layout as the SVG: 22px cells from x=96, y=460, 7px apart, 35 a row.
 	near := func(x, y int, want color.RGBA) {
 		t.Helper()
 		r, g, b, _ := img.At(x, y).RGBA()
@@ -309,12 +309,13 @@ func TestCardPNG(t *testing.T) {
 			t.Errorf("pixel (%d,%d) = %v, want about %v", x, y, got, want)
 		}
 	}
-	green, red, brand := color.RGBA{0x1b, 0xaf, 0x7a, 255}, color.RGBA{0xe5, 0x48, 0x4d, 255}, color.RGBA{0xff, 0x4f, 0x00, 255}
-	near(81, 437, green)          // first cell passes
-	near(288, 437, green)         // tenth cell, first row
-	near(288, 460, red)           // 40th cell fails (39 pass)
-	near(1200-72-250, 576, brand) // site pill
-	near(10, 10, color.RGBA{0, 0, 0, 255})
+	green, red := color.RGBA{0x15, 0x80, 0x3d, 255}, color.RGBA{0xc8, 0x1e, 0x3a, 255}
+	near(107, 471, green)                            // first cell passes
+	near(1093, 471, green)                           // 35th cell, end of the first row
+	near(194, 500, green)                            // 39th cell, second row
+	near(223, 500, red)                              // 40th cell fails (39 pass)
+	near(56, 300, color.RGBA{0xe4, 0xe4, 0xe7, 255}) // the frame's left rule
+	near(10, 10, color.RGBA{255, 255, 255, 255})
 
 	again, _ := kreport.Render(raw, kreport.RenderOptions{Format: "png"})
 	if again != out {

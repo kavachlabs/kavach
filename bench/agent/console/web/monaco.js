@@ -75,22 +75,21 @@ function token(name, fallback) {
 export const THEME = "kavach";
 
 function defineTheme() {
-  const app = token("--app", "#191917");
-  const panel = token("--panel", "#21211e");
-  const text = token("--text", "#eeefe9");
-  const dim = token("--dim", "#a7a89e");
-  const faint = token("--faint", "#787970");
-  const edge = token("--edge-strong", "#45453f");
-  const pop = token("--pop", "#252522");
-  const violet = token("--violet", "#b79cff");
-  const peach = token("--peach", "#f7773a");
-  const blue = token("--blue", "#8199ff");
-  const ok = token("--ok", "#6abf6f");
-  const bad = token("--bad", "#f26b4a");
+  const app = token("--app", "#ffffff");
+  const panel = token("--panel", "#ffffff");
+  const text = token("--text", "#18181b");
+  const dim = token("--dim", "#5b5b66");
+  const faint = token("--faint", "#6a6a74");
+  const edge = token("--edge-strong", "#d0d0d6");
+  const pop = token("--pop", "#ffffff");
+  const violet = token("--violet", "#ff4f00");
+  const peach = token("--peach", "#ff4f00");
+  const blue = token("--blue", "#1f3bff");
+  const ok = token("--ok", "#177245");
+  const bad = token("--bad", "#d3173f");
   const bare = (c) => c.slice(1);
-  const dark = getComputedStyle(document.documentElement).colorScheme === "dark";
   monaco.editor.defineTheme(THEME, {
-    base: dark ? "vs-dark" : "vs",
+    base: "vs",
     inherit: true,
     rules: [
       { token: "comment", foreground: bare(faint), fontStyle: "italic" },
@@ -116,20 +115,14 @@ function defineTheme() {
       "editorHoverWidget.border": edge,
       "focusBorder": peach,
       "scrollbar.shadow": app + "00",
-      "scrollbarSlider.background": edge + "99",
-      "scrollbarSlider.hoverBackground": edge + "cc",
+      "scrollbarSlider.background": edge,
+      "scrollbarSlider.hoverBackground": token("--edge-hover", "#a1a1aa"),
       "scrollbarSlider.activeBackground": dim + "66",
       "editorOverviewRuler.border": app + "00",
       "minimap.background": panel,
       "editor.findMatchHighlightBackground": violet + "40",
     },
   });
-}
-
-export function retheme() {
-  if (!monaco) return;
-  defineTheme();
-  monaco.editor.setTheme(THEME);
 }
 
 function setup() {
@@ -158,7 +151,7 @@ function setup() {
       },
     });
   }
-  // Geist Mono loads after the page; measure again once it has.
+  // JetBrains Mono loads after the page; measure again once it has.
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => monaco.editor.remeasureFonts());
 }
 
@@ -261,7 +254,7 @@ const baseOptions = () => ({
   matchBrackets: "never",
   guides: { indentation: false },
   unicodeHighlight: { ambiguousCharacters: false, invisibleCharacters: false },
-  scrollbar: { alwaysConsumeMouseWheel: false, useShadows: false, verticalScrollbarSize: 8, horizontalScrollbarSize: HSCROLL },
+  scrollbar: { alwaysConsumeMouseWheel: false, useShadows: false, verticalScrollbarSize: 8, verticalSliderSize: 4, horizontalScrollbarSize: HSCROLL, horizontalSliderSize: 4 },
   tabSize: 8,
   contextmenu: false,
 });

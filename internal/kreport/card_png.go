@@ -24,11 +24,13 @@ import (
 // The site's fonts (SIL OFL 1.1, licences next to them in assets/), so the
 // PNG looks the same on every machine with nothing installed.
 var (
-	//go:embed assets/InstrumentSans-Regular.ttf
-	cardFontRegular []byte
-	//go:embed assets/InstrumentSans-SemiBold.ttf
-	cardFontSemiBold []byte
-	//go:embed assets/GeistMono-Medium.ttf
+	//go:embed assets/Inter-Regular.ttf
+	cardFontBody []byte
+	//go:embed assets/Inter-Medium.ttf
+	cardFontMedium []byte
+	//go:embed assets/InterDisplay-Medium.ttf
+	cardFontDisplay []byte
+	//go:embed assets/JetBrainsMono-Regular.ttf
 	cardFontMono []byte
 )
 
@@ -43,19 +45,7 @@ func renderDiffCardPNG(d *DiffJSON) ([]byte, error) {
 	for _, sh := range shapes {
 		switch sh.kind {
 		case shapeRect:
-			if sh.fill != "" {
-				fillPolys(img, [][][2]float64{roundRect(sh.x, sh.y, sh.w, sh.h, sh.r)}, hexColor(sh.fill), opacity(sh.fillOp), false)
-			}
-			if sh.stroke != "" {
-				hw := sh.strokeW / 2
-				outer := roundRect(sh.x-hw, sh.y-hw, sh.w+2*hw, sh.h+2*hw, sh.r+hw)
-				inner := roundRect(sh.x+hw, sh.y+hw, sh.w-2*hw, sh.h-2*hw, math.Max(0, sh.r-hw))
-				fillPolys(img, [][][2]float64{outer, inner}, hexColor(sh.stroke), 1, true)
-			}
-		case shapeRing:
-			fillPolys(img, strokeRing(sh.pts, sh.strokeW), hexColor(sh.stroke), opacity(sh.strokeOp), true)
-		case shapeFade:
-			drawFade(img, int(sh.w))
+			fillPolys(img, [][][2]float64{roundRect(sh.x, sh.y, sh.w, sh.h, sh.r)}, hexColor(sh.fill), false)
 		case shapeLogo:
 			drawLogo(img, sh)
 		case shapeText:
@@ -67,13 +57,6 @@ func renderDiffCardPNG(d *DiffJSON) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-func opacity(op float64) float64 {
-	if op == 0 {
-		return 1
-	}
-	return op
 }
 
 func hexColor(s string) color.RGBA {
@@ -89,7 +72,7 @@ func hexColor(s string) color.RGBA {
 // pixel row and exact horizontal coverage, using the even-odd or nonzero
 // winding rule. The card's background is opaque, so blending is plain
 // source-over on opaque pixels.
-func fillPolys(img *image.RGBA, polys [][][2]float64, c color.RGBA, op float64, evenOdd bool) {
+func fillPolys(img *image.RGBA, polys [][][2]float64, c color.RGBA, evenOdd bool) {
 	type edge struct {
 		x0, y0, x1, y1 float64
 		dir            int
@@ -157,7 +140,7 @@ func fillPolys(img *image.RGBA, polys [][][2]float64, c color.RGBA, op float64, 
 			}
 		}
 		for px := x0; px < x1; px++ {
-			a := math.Min(cov[px-x0], 1) * op
+			a := math.Min(cov[px-x0], 1)
 			if a <= 0 {
 				continue
 			}
@@ -212,46 +195,6 @@ func roundRect(x, y, w, h, r float64) [][2]float64 {
 		}
 	}
 	return pts
-}
-
-// strokeRing turns a closed polyline into the outline of a stroke of width
-// w: the polyline pushed out and in by w/2 along each vertex normal.
-func strokeRing(pts [][2]float64, w float64) [][][2]float64 {
-	if n := len(pts); n > 1 && pts[0] == pts[n-1] {
-		pts = pts[:n-1]
-	}
-	n := len(pts)
-	outer, inner := make([][2]float64, n), make([][2]float64, n)
-	for i, p := range pts {
-		prev, next := pts[(i+n-1)%n], pts[(i+1)%n]
-		tx, ty := next[0]-prev[0], next[1]-prev[1]
-		l := math.Hypot(tx, ty)
-		if l == 0 {
-			l = 1
-		}
-		nx, ny := -ty/l*w/2, tx/l*w/2
-		outer[i] = [2]float64{p[0] + nx, p[1] + ny}
-		inner[i] = [2]float64{p[0] - nx, p[1] - ny}
-	}
-	return [][][2]float64{outer, inner}
-}
-
-// drawFade darkens the left of the card: opaque black to 55% of width,
-// then fading to clear at width, as the SVG's linearGradient does.
-func drawFade(img *image.RGBA, width int) {
-	for x := 0; x < min(width, cardW); x++ {
-		t := (float64(x) + 0.5) / float64(width)
-		keep := 0.0
-		if t > 0.55 {
-			keep = (t - 0.55) / 0.45
-		}
-		for y := 0; y < cardH; y++ {
-			o := img.PixOffset(x, y)
-			for c := 0; c < 3; c++ {
-				img.Pix[o+c] = uint8(float64(img.Pix[o+c])*keep + 0.5)
-			}
-		}
-	}
 }
 
 // logoPath is one <path> of the embedded wordmark, flattened to polygons in
@@ -364,14 +307,14 @@ func drawLogo(img *image.RGBA, sh cardShape) {
 				polys[i][j] = [2]float64{ox + v[0]*k, oy + v[1]*k}
 			}
 		}
-		fillPolys(img, polys, hexColor(sh.fill), 1, lp.evenOdd)
+		fillPolys(img, polys, hexColor(sh.fill), lp.evenOdd)
 	}
 }
 
 type cardFonts struct {
-	regular, semibold, mono *sfnt.Font
-	mu                      sync.Mutex
-	faces                   map[string]font.Face
+	fonts map[cardFace]*sfnt.Font
+	mu    sync.Mutex
+	faces map[string]font.Face
 }
 
 var (
@@ -382,15 +325,16 @@ var (
 
 func loadCardFonts() (*cardFonts, error) {
 	cardFontsOnce.Do(func() {
-		f := &cardFonts{faces: map[string]font.Face{}}
-		for _, x := range []struct {
-			dst *(*sfnt.Font)
-			src []byte
-		}{{&f.regular, cardFontRegular}, {&f.semibold, cardFontSemiBold}, {&f.mono, cardFontMono}} {
-			if *x.dst, cardFontsErr = opentype.Parse(x.src); cardFontsErr != nil {
-				cardFontsErr = fmt.Errorf("kreport: card font: %w", cardFontsErr)
+		f := &cardFonts{fonts: map[cardFace]*sfnt.Font{}, faces: map[string]font.Face{}}
+		for face, src := range map[cardFace][]byte{
+			faceBody: cardFontBody, faceMedium: cardFontMedium, faceDisplay: cardFontDisplay, faceMono: cardFontMono,
+		} {
+			parsed, err := opentype.Parse(src)
+			if err != nil {
+				cardFontsErr = fmt.Errorf("kreport: card font: %w", err)
 				return
 			}
+			f.fonts[face] = parsed
 		}
 		cardFontsVal = f
 	})
@@ -398,20 +342,13 @@ func loadCardFonts() (*cardFonts, error) {
 }
 
 func (f *cardFonts) face(sh cardShape) font.Face {
-	src, name := f.regular, "r"
-	switch {
-	case sh.mono:
-		src, name = f.mono, "m"
-	case sh.bold:
-		src, name = f.semibold, "b"
-	}
-	key := fmt.Sprintf("%s%g", name, sh.size)
+	key := fmt.Sprintf("%d/%g", sh.face, sh.size)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if fc, ok := f.faces[key]; ok {
 		return fc
 	}
-	fc, err := opentype.NewFace(src, &opentype.FaceOptions{Size: sh.size, DPI: 72, Hinting: font.HintingNone})
+	fc, err := opentype.NewFace(f.fonts[sh.face], &opentype.FaceOptions{Size: sh.size, DPI: 72, Hinting: font.HintingNone})
 	if err != nil {
 		return nil
 	}
@@ -420,7 +357,7 @@ func (f *cardFonts) face(sh cardShape) font.Face {
 }
 
 // drawCardText draws text runs left to right from the shape's baseline
-// point, with SVG letter-spacing and text-anchor="middle".
+// point, with SVG letter-spacing and text-anchor="end".
 func drawCardText(img *image.RGBA, fonts *cardFonts, sh cardShape) {
 	face := fonts.face(sh)
 	if face == nil {
@@ -446,8 +383,8 @@ func drawCardText(img *image.RGBA, fonts *cardFonts, sh cardShape) {
 		}
 	}
 	x := fixed.Int26_6(sh.x * 64)
-	if sh.center {
-		x -= width / 2
+	if sh.right {
+		x -= width
 	}
 	d := &font.Drawer{Dst: img, Face: face, Dot: fixed.Point26_6{X: x, Y: fixed.Int26_6(sh.y * 64)}}
 	prev = -1

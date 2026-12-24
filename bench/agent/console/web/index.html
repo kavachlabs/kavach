@@ -6,10 +6,8 @@
 <title>kavach bench</title>
 <link rel="icon" type="image/png" href="kavach-icon.png">
 <script>
-  // The theme a person picked, applied before the first paint.
-  try { const t = localStorage.getItem("kavach-bench-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
   // The panes' widths, and a closed left sidebar, applied before the first
-  // paint too: app.js runs after it, and the sidebar would show and then slide
+  // paint: app.js runs after it, and the sidebar would show and then slide
   // shut. A narrow screen starts closed, as in app.js.
   try {
     const d = document.documentElement, p = JSON.parse(localStorage.getItem("kavach-bench.ui-prefs") || "{}");

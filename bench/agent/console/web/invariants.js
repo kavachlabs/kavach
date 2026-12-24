@@ -297,7 +297,7 @@ function renderResults(box, checks, defs, t) {
   }
   put(box, h("div", { class: "inv-check" },
     h("div", { class: "inv-check-row" },
-      h("span", { class: "m" }, h("span", { class: "peach" }, "kavach contract check "), h("b", {}, c.verdict)),
+      h("span", { class: "m" }, h("span", { class: "dim" }, "kavach contract check "), h("b", {}, c.verdict)),
       checks.length > 1 ? h("span", { class: "inv-stepper" },
         h("button", { type: "button", class: "chip-btn", disabled: idx === 0, "aria-label": "Previous round", onclick: () => { iv.round = idx - 1; iv.variant = null; rerender(); } }, "‹"),
         h("span", { class: "faint" }, `round ${c.round || idx + 1}`),
