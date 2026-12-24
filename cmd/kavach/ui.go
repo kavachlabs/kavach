@@ -87,7 +87,7 @@ func (u ui) printBanner(w io.Writer) {
 	for i := range bannerMark {
 		fmt.Fprintf(w, "  %s   %s\n", u.paint(bannerMark[i], ansiBold, ansiCyan), u.paint(bannerText[i], ansiBold, ansiOrange))
 	}
-	fmt.Fprintf(w, "  %s\n\n", u.paint("deterministic replay and fix verification for journal-driven services · "+version, ansiDim))
+	fmt.Fprintf(w, "  %s\n\n", u.paint("Find bugs. Replay failures. Verify fixes. · "+version, ansiDim))
 }
 
 func (u ui) header(w io.Writer, title string) {
