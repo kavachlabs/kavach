@@ -16,7 +16,7 @@ description: >
   kavach-verify).
 compatibility: Requires the `kavach` CLI on PATH (or `kavach mcp` registered).
 metadata:
-  version: "0.7.0"
+  version: "0.8.0"
 ---
 
 # Hunt for Latent State Bugs with Kavach (`kavach-hunt`)
