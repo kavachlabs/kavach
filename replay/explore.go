@@ -37,6 +37,16 @@ const (
 	KindWorkAmplification = "work_amplification"
 )
 
+// Kinds of findings that no single mutation kind causes.
+const (
+	kindBaseline    = "baseline"
+	kindCompound    = "compound"
+	kindMetamorphic = "metamorphic"
+)
+
+// findingKey identifies a finding: its failure signature and mutation kind.
+type findingKey struct{ sig, kind string }
+
 // ExploreFinding statuses relative to .kavach/known-findings.yaml.
 const (
 	FindingStatusNew         = "new"
@@ -266,13 +276,16 @@ type exploreRunner struct {
 	health        *exploreHealthTracker
 	aggStats      *invariantStatAggregator
 	infoAgg       *informationalAggregator
-	seenSigs      map[string]int
-	matchedKnown  map[int]bool
+	seenSigs      map[findingKey]int
+	// unreadableBatches holds the topics whose kafka-batch inputs the host
+	// cannot read (see checkBatchFormat).
+	unreadableBatches map[string]bool
+	matchedKnown      map[int]bool
 }
 
 // ExploreWith probes a single build across seeded fault, clock, ordering,
 // batch-commit, and boundary field schedules derived from journals,
-// deduplicating failures by normalized FailureSignature, applying domain-scoped
+// deduplicating failures by normalized FailureSignature and mutation kind, applying domain-scoped
 // sink idempotency semantics, classifying findings against known-findings.yaml,
 // and ddmin-shrinking unique findings unless opts.NoShrink is true.
 func ExploreWith(journals []*journal.Journal, replayFn ReplayFunc, opts ExploreOptions) (*ExploreReport, error) {
@@ -397,7 +410,7 @@ func newExploreRunner(journals []*journal.Journal, replayFn ReplayFunc, opts Exp
 		health:        &exploreHealthTracker{},
 		aggStats:      newInvariantStatAggregator(declRules),
 		infoAgg:       newInformationalAggregator(),
-		seenSigs:      map[string]int{},
+		seenSigs:      map[findingKey]int{},
 		matchedKnown:  map[int]bool{},
 	}, nil
 }
@@ -444,7 +457,7 @@ func (er *exploreRunner) run() (*ExploreReport, error) {
 			er.recordFailureWithSig(exploreCandidate{
 				fixture:        fxName,
 				journal:        j,
-				kind:           "baseline",
+				kind:           kindBaseline,
 				mutation:       "clean baseline replay",
 				stepsCount:     len(origSteps),
 				evalBaseline:   baseBaseline,
@@ -466,6 +479,11 @@ func (er *exploreRunner) run() (*ExploreReport, error) {
 		}
 		streams = append(streams, jStreams...)
 	}
+
+	if err := er.checkBatchFormat(streams); err != nil {
+		return nil, err
+	}
+	streams = er.dropUnreadableBatches(streams)
 
 	// Step 2: Phase 1 interleaved exploration up to budget.
 	var phase1Seeds []scoredClimbSeed
@@ -603,7 +621,7 @@ func (er *exploreRunner) recordFailureWithSig(cand exploreCandidate, res *Result
 	if sig == "" {
 		sig = FailureSignature(res)
 	}
-	if idx, dup := er.seenSigs[sig]; dup {
+	if idx, dup := er.findingFor(sig, cand.kind); dup {
 		er.report.Findings[idx].HitCount++
 		return
 	}
@@ -707,8 +725,43 @@ func (er *exploreRunner) recordFailureWithSig(cand exploreCandidate, res *Result
 		f.Failure = sig
 		f.Verdict = KindWorkAmplification
 	}
-	er.seenSigs[sig] = len(er.report.Findings)
+	er.indexFinding(sig, cand.kind)
 	er.report.Findings = append(er.report.Findings, f)
+}
+
+// findingFor returns the finding that a failure with signature sig, found by a
+// mutation of the given kind, belongs to. Failures that different kinds cause
+// are separate findings, since the kind says what triggers the bug. Baseline
+// failures need no mutation, so every kind joins them; mixed mutations (climb,
+// compound) name no single cause, so they join any finding with the signature.
+func (er *exploreRunner) findingFor(sig, kind string) (int, bool) {
+	if idx, ok := er.seenSigs[findingKey{sig, kindBaseline}]; ok {
+		return idx, true
+	}
+	if kind == KindClimb || kind == kindCompound {
+		idx, ok := er.seenSigs[findingKey{sig, ""}]
+		return idx, ok
+	}
+	idx, ok := er.seenSigs[findingKey{sig, causeKind(kind)}]
+	return idx, ok
+}
+
+// causeKind returns the kind that failures found by kind are grouped under: a
+// pair mutation is two field mutations.
+func causeKind(kind string) string {
+	if kind == KindPair {
+		return KindField
+	}
+	return kind
+}
+
+// indexFinding records that the next finding appended has this signature and kind.
+func (er *exploreRunner) indexFinding(sig, kind string) {
+	idx := len(er.report.Findings)
+	er.seenSigs[findingKey{sig, causeKind(kind)}] = idx
+	if _, ok := er.seenSigs[findingKey{sig, ""}]; !ok {
+		er.seenSigs[findingKey{sig, ""}] = idx
+	}
 }
 
 func (er *exploreRunner) processOutcome(c exploreCandidate, res *Result, suppressed []InformationalFinding, isPhase2 bool) (Feedback, bool) {
@@ -803,6 +856,9 @@ func (er *exploreRunner) recordAmplificationFinding(c exploreCandidate, res *Res
 func (er *exploreRunner) runMetamorphicPhase() ([]InformationalFinding, error) {
 	var metaRules []kconfig.InvariantRule
 	for _, r := range er.declRules {
+		if topic, ok := kconfig.KafkaTopicFromSource(r.Source); ok && r.Kind == kconfig.KindBatchFramingEquivalence && er.unreadableBatches[topic] {
+			continue
+		}
 		if kconfig.IsMetamorphicKind(r.Kind) {
 			metaRules = append(metaRules, r)
 		}
@@ -837,7 +893,7 @@ func (er *exploreRunner) runMetamorphicPhase() ([]InformationalFinding, error) {
 		}
 		er.report.TotalFailures++
 		sig := fmt.Sprintf("metamorphic(%s): %s", v.Rule, NormalizeSignatureText(v.Detail))
-		if idx, dup := er.seenSigs[sig]; dup {
+		if idx, dup := er.findingFor(sig, kindMetamorphic); dup {
 			er.report.Findings[idx].HitCount++
 			continue
 		}
@@ -848,7 +904,7 @@ func (er *exploreRunner) runMetamorphicPhase() ([]InformationalFinding, error) {
 			}
 		}
 		status, reason := er.classifyFindingStatus(sig, v.Fixture)
-		er.seenSigs[sig] = len(er.report.Findings)
+		er.indexFinding(sig, kindMetamorphic)
 		er.report.Findings = append(er.report.Findings, ExploreFinding{
 			ID:            fmt.Sprintf("finding-%02d", len(er.report.Findings)+1),
 			Signature:     sig,
@@ -856,7 +912,7 @@ func (er *exploreRunner) runMetamorphicPhase() ([]InformationalFinding, error) {
 			Reason:        reason,
 			Fixture:       v.Fixture,
 			Mutation:      v.Transform,
-			Kind:          "metamorphic",
+			Kind:          kindMetamorphic,
 			Failure:       sig,
 			Verdict:       fmt.Sprintf("metamorphic(%s)", v.Rule),
 			Detail:        v.Detail,

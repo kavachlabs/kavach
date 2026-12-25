@@ -130,6 +130,39 @@ Get `ready.environment` by running `kavach-recorder facts` and adding
 to catch and reply `done` with outcome `"aborted"`
 ([§9.4](SPEC.md#94-aborts)).
 
+### Kafka inputs
+
+`kavach explore`, and `kavach diff` on a recording with no failure, change how
+Kafka records are grouped into polls. They
+recognise Kafka inputs by their source:
+
+| Source | One step is | `position` | `data` |
+| --- | --- | --- | --- |
+| `kafka:<topic>` | one record | `<partition>:<offset>` | the record's value |
+| `kafka-batch:<topic>` | one poll | `<partition>:<first offset>-<last offset>` | a JSON array of records |
+| `kafka:control` | a transport event | `<topic>:<partition>` | `{"op":"rebalance","topic":"usage","partition":0}` |
+
+**A host that records only `kafka:<topic>` inputs is still sent
+`kafka-batch:<topic>` and `kafka:control` inputs**, because merged polls and
+rebalances have no other form. The array's records, in delivery order, are:
+
+```json
+[{"offset": 10, "partition": 0, "key_b64": "azE=", "value_b64": "e30=",
+  "headers": {"trace": "t1"}, "timestamp_ms": 1735689600000}]
+```
+
+`offset` is always present. `partition` defaults to the one in `position`, and
+the other fields are left out when empty; `value_b64` is the value in base64.
+Handle the records as one poll of your consumer: a batch of one record must do
+what the same record does as `kafka:<topic>`. On `kafka:control`, drop whatever
+your consumer drops when it loses its partitions, and emit nothing.
+
+Before it merges polls of a topic recorded only as `kafka:<topic>`, `explore`
+sends one recorded record as a batch of one. If the host fails on it, or does
+nothing where the recorded form did something, `explore` warns
+`batch_format_unsupported`, skips every schedule that needs the format, and
+reports no finding for them.
+
 ## Done means both suites pass
 
 To run either suite you implement the **conformance handler**

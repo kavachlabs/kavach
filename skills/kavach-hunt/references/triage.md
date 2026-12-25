@@ -76,6 +76,7 @@ and re-run `kavach explore`.
 **Criteria:**
 - Replay warns `clock_rot_warning` because a capsule recorded days/weeks ago now fails wall-clock TTL checks (`time.Since(event.CreatedAt) > window`).
 - A host command or external tool (`go`, `node`, coverage collector) failed to start or is missing from `PATH`.
+- Explore warns `batch_format_unsupported`: the host cannot read `kafka-batch:<topic>` inputs, so merged and reordered polls were not tested. Decode them in the host (`INTEGRATING.md` § Kafka inputs), then re-run.
 - The harness wrapped an internal function without caller-enforced setup, creating impossible states (e.g., nil maps or uninitialized structs that external callers always populate).
 
 **Actions:**

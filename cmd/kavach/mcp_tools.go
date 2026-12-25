@@ -165,6 +165,9 @@ func replayReport(fixture string, res *replay.Result, wall time.Duration, includ
 	if len(res.Warnings) > 0 {
 		out["warnings"] = res.Warnings
 	}
+	if res.Repeat != nil {
+		out["repeat"] = res.Repeat
+	}
 	if res.EffectOrderVolatile {
 		out["effect_order_volatile"] = true
 	}

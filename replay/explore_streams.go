@@ -101,6 +101,11 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 		}
 	}
 
+	// Batch framing streams run before batch_commit_advance, which also merges
+	// single-record polls: a bug caused by framing or order alone is then
+	// reported as such rather than as a commit fault.
+	streams = append(streams, batchFramingStreams(j.Header.Meta, snap, env, fxName, origSteps, excluded, bundleLimit)...)
+
 	// Transport-aware consumer-loop batch_commit_advance stream (Variants A, B, C).
 	if !excluded[KindBatchCommitAdvance] {
 		if bcaBundles, err := batchCommitAdvanceBundlesWithOptions(j, bundleLimit, FaultVariantOptions{ExcludeKinds: exclSlice}); err == nil && len(bcaBundles) > 0 {
@@ -332,7 +337,7 @@ func buildSeededCompoundCandidates(
 		if len(parts) < 2 {
 			continue
 		}
-		kind := "compound"
+		kind := kindCompound
 		if appliedGatewayFault {
 			kind = KindGatewayFault
 		}

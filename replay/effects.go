@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -524,21 +525,74 @@ func formatReorderedEffectDetail(re ReorderedEffect) string {
 		re.Step, strings.Join(re.OldOrder, " -> "), strings.Join(re.NewOrder, " -> "))
 }
 
-// --- Repeat execution & effect-order volatility detection (Section 4.2) ---
+// --- Repeat execution, intermittent failures & effect-order volatility (Section 4.2) ---
 
+// RepeatSummary counts the outcomes of the runs of a repeated replay
+// (Options.Repeat > 1).
+type RepeatSummary struct {
+	Runs   int `json:"runs"`
+	Failed int `json:"failed"`
+	// Verdicts counts the runs by verdict, e.g. {"ok": 5, "still_failing@1": 7}.
+	Verdicts map[string]int `json:"verdicts"`
+}
+
+// Intermittent reports whether some runs failed and others passed.
+func (s *RepeatSummary) Intermittent() bool {
+	return s != nil && s.Failed > 0 && s.Failed < s.Runs
+}
+
+// String formats the summary, e.g. "failed 7 of 12 runs (5 ok, 7 still_failing@1)".
+func (s *RepeatSummary) String() string {
+	verdicts := make([]string, 0, len(s.Verdicts))
+	for v := range s.Verdicts {
+		verdicts = append(verdicts, v)
+	}
+	sort.Strings(verdicts)
+	for i, v := range verdicts {
+		verdicts[i] = fmt.Sprintf("%d %s", s.Verdicts[v], v)
+	}
+	return fmt.Sprintf("failed %d of %d runs (%s)", s.Failed, s.Runs, strings.Join(verdicts, ", "))
+}
+
+// runWithRepeat runs runOnce repeat times and returns the first failing run, or
+// the first run when all pass, with the outcomes of all runs in Result.Repeat.
 func runWithRepeat(repeat int, runOnce func(iter int) (*Result, error)) (*Result, error) {
 	first, err := runOnce(0)
 	if err != nil || repeat <= 1 {
 		return first, err
 	}
-	for i := 1; i < repeat; i++ {
-		next, err := runOnce(i)
-		if err != nil {
-			return nil, err
+	sum := &RepeatSummary{Runs: repeat, Verdicts: map[string]int{}}
+	byVerdict := map[string]*Result{}
+	chosen, volatile := first, false
+	for i := 0; i < repeat; i++ {
+		res := first
+		if i > 0 {
+			if res, err = runOnce(i); err != nil {
+				return nil, err
+			}
 		}
-		markVolatileEffectOrder(first, next)
+		verdict := res.String()
+		sum.Verdicts[verdict]++
+		if !res.Passed() {
+			sum.Failed++
+			if chosen.Passed() {
+				chosen = res
+			}
+		}
+		// A failing run stops early, so only runs with the same verdict have
+		// comparable effect orders.
+		base, seen := byVerdict[verdict]
+		if !seen {
+			byVerdict[verdict] = res
+			continue
+		}
+		markVolatileEffectOrder(base, res)
+		volatile = volatile || base.EffectOrderVolatile
 	}
-	return first, nil
+	chosen.Repeat = sum
+	chosen.EffectOrderVolatile = volatile
+	chosen.Probes = first.Probes // only the first run executes probes
+	return chosen, nil
 }
 
 func markVolatileEffectOrder(base, other *Result) {

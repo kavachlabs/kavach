@@ -174,6 +174,9 @@ type Result struct {
 	// EffectOrderVolatile is true when Options.Repeat > 1 observed differing
 	// per-step EffectEvent ordering across repeated runs of the journal.
 	EffectOrderVolatile bool `json:"effect_order_volatile,omitempty"`
+	// Repeat counts the outcomes of every run when Options.Repeat > 1. The rest
+	// of the Result is then the first failing run, or the first run if all passed.
+	Repeat *RepeatSummary `json:"repeat,omitempty"`
 	// Warnings carries non-fatal diagnostic advisories detected during replay
 	// (e.g. clock_rot_warning).
 	Warnings []Warning `json:"warnings,omitempty"`
@@ -221,7 +224,8 @@ type Options struct {
 	// counts are computed automatically from the journal's recorded outputs.
 	BaselineOutputs map[string]int
 	// Repeat, when > 1, replays the journal Repeat times against fresh
-	// handlers/hosts and flags Result.EffectOrderVolatile (and per-step
+	// handlers/hosts. The replay fails if any run fails (see Result.Repeat). It
+	// also flags Result.EffectOrderVolatile (and per-step
 	// StepResult.EffectOrderVolatile) when any step's EffectEvent order varies
 	// across runs.
 	Repeat int

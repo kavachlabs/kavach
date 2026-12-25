@@ -75,6 +75,10 @@ type VerifyOptions struct {
 	// IncludeStaleReads enables stale/reordered read injection variants when
 	// multiple reads share (gateway, normalized_op).
 	IncludeStaleReads bool
+	// Repeat, when > 1, replays the recorded journal (not its variants) Repeat
+	// times per build, applying every rule to each run. A build fails the
+	// recorded journal if any run fails (see Result.Repeat).
+	Repeat int
 	// StrictEffectOrder upgrades any detected ReorderedEffects between --old
 	// and --new from a warning to a hard failure (reordered_effects@N).
 	StrictEffectOrder bool
@@ -231,11 +235,18 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 		return res, nil
 	}
 
-	oldRes, err := runWithDecl(replayOld, j, recBaseline)
+	// Rules are applied to every run, so an intermittent violation is not missed.
+	runRecorded := func(fn ReplayFunc) (*Result, error) {
+		return runWithRepeat(opts.Repeat, func(int) (*Result, error) {
+			return runWithDecl(fn, j, recBaseline)
+		})
+	}
+
+	oldRes, err := runRecorded(replayOld)
 	if err != nil {
 		return nil, fmt.Errorf("old build: %w", err)
 	}
-	newRes, err := runWithDecl(replayNew, j, recBaseline)
+	newRes, err := runRecorded(replayNew)
 	if err != nil {
 		return nil, fmt.Errorf("new build: %w", err)
 	}

@@ -343,7 +343,7 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	fs.Var(&probes, "probe", "send a synthetic probe input to the held host after replay (may be repeated)")
 	hold := fs.Bool("hold", false, "hold the host open after replay and read probe inputs line-by-line from stdin until EOF")
 	rebaseTimestamps := fs.Bool("rebase-timestamps", false, "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying the fixture")
-	repeat := fs.Int("repeat", 1, "replay N times against fresh hosts to detect non-deterministic intra-step effect ordering")
+	repeat := fs.Int("repeat", 1, "replay N times against fresh hosts; fails if any run fails, and reports varying intra-step effect order")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -401,6 +401,9 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		if len(res.Warnings) > 0 {
 			out["warnings"] = res.Warnings
 		}
+		if res.Repeat != nil {
+			out["repeat"] = res.Repeat
+		}
 		if res.EffectOrderVolatile {
 			out["effect_order_volatile"] = true
 		}
@@ -430,6 +433,7 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		if res.Detail != "" {
 			fmt.Fprintf(stdout, "          %s\n", u.paint(res.Detail, verdictColor(res.Status)))
 		}
+		printRepeat(u, stdout, "repeat", res.Repeat)
 		if res.EffectOrderVolatile {
 			fmt.Fprintf(stdout, "%s%s\n", u.label("effects", 10), u.paint("non-deterministic intra-step effect ordering observed across repeated runs (--repeat)", ansiBold, ansiYellow))
 		}
@@ -450,6 +454,20 @@ func cmdReplay(u ui, args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		}
 	}
 	return exitPassOrFail(res.Passed())
+}
+
+func printRepeat(u ui, stdout io.Writer, label string, sum *replay.RepeatSummary) {
+	if sum == nil {
+		return
+	}
+	text := sum.String()
+	switch {
+	case sum.Intermittent():
+		text = u.paint("intermittent: "+text, ansiBold, ansiRed)
+	case sum.Failed > 0:
+		text = u.paint(text, ansiRed)
+	}
+	fmt.Fprintf(stdout, "%s%s\n", u.label(label, 10), text)
 }
 
 func printProbes(u ui, stdout io.Writer, res *replay.Result) {

@@ -116,7 +116,7 @@ Displays every journal record in `<fixture>`. Pass `--full` for untruncated payl
 kavach replay <fixture> --bin <host-command> [--invariants FILE] [--until SEQ] [--probe INPUT]... [--hold] [--rebase-timestamps] [--repeat N] [--json]
 ```
 
-Replays `<fixture>` deterministically offline. Use `--until SEQ` with `--probe` or `--hold` to inspect live state before or at a failing step. `--rebase-timestamps` shifts recorded ISO-8601/Unix timestamp fields by `now - recorded_at` in memory; `--repeat N` checks intra-step effect-order determinism across `N` runs.
+Replays `<fixture>` deterministically offline. Use `--until SEQ` with `--probe` or `--hold` to inspect live state before or at a failing step. `--rebase-timestamps` shifts recorded ISO-8601/Unix timestamp fields by `now - recorded_at` in memory; `--repeat N` replays `N` times and fails if any run fails: the verdict is the first failing run's, and `repeat` counts the outcomes (`failed 7 of 12 runs`). It also reports intra-step effect order that varies between runs.
 
 ### `kavach diff`
 
@@ -125,7 +125,7 @@ kavach diff <fixture>... --old <host-command> --new <host-command> [--invariants
             [--without kind,...] [--strict-effect-order] [--rebase-timestamps] [--repeat N] [--keep DIR] [--json]
 ```
 
-Verifies a fix against the recorded incident, mutated incident variants (default `10`), and earlier neighbour regression variants (default `48`, `0` skips). `--without` omits mutation kinds (`gateway_fault`, `batch_commit_advance`, `clock`, `field`, `pair`, `move`, `drop`, `duplicate`). `--strict-effect-order` fails with `reordered_effects@N` when `--new` swaps mutating effect order relative to `--old`.
+Verifies a fix against the recorded incident, mutated incident variants (default `10`), and earlier neighbour regression variants (default `48`, `0` skips). `--without` omits mutation kinds (`gateway_fault`, `batch_commit_advance`, `clock`, `field`, `pair`, `move`, `drop`, `duplicate`). `--strict-effect-order` fails with `reordered_effects@N` when `--new` swaps mutating effect order relative to `--old`. `--repeat N` replays the recorded fixture `N` times per build, and a build fails if any run fails (`repeat` and `old_repeat` in the JSON); variants still run once.
 
 ---
 
@@ -151,8 +151,9 @@ kavach explore <capsule>... --bin <host-command> [--invariants FILE] [--budget N
                [--causality] [--md FILE] [--json]
 ```
 
-Perturbs one or more capsules against a single build across gateway faults, `schrodinger` pre/post-commit outbound faults, `batch_commit_advance`, clock shifts, drops, duplicates, reorderings, and field mutations. Deduplicates by normalized failure signature, classifies `new` vs `pre-existing` against `.kavach/known-findings.yaml`, and auto-shrinks unique findings:
+Perturbs one or more capsules against a single build across gateway faults, `schrodinger` pre/post-commit outbound faults, `batch_commit_advance`, batch framing, clock shifts, drops, duplicates, reorderings, and field mutations. Deduplicates by normalized failure signature and mutation kind (one signature that two kinds trigger is two findings, and accepting the signature covers both), classifies `new` vs `pre-existing` against `.kavach/known-findings.yaml`, and auto-shrinks unique findings:
 
+- Batch framing on Kafka inputs injects no fault: `batch_merge` delivers adjacent polls of one topic and partition as one, `batch_split` delivers one poll as several, and `batch_reorder` reorders records inside a poll (offsets still ascend). Merging `kafka:<topic>` polls delivers a `kafka-batch:<topic>` input, as `batch_commit_advance` does; if the host cannot read that [format](INTEGRATING.md#kafka-inputs), `explore` warns `batch_format_unsupported` and skips those schedules instead of reporting findings.
 - `--climb`, `--climb-budget N` (default `--budget`), `--target novelty|margin|amplification`, `--pool heap|fifo`: runs Phase 2 SeedPool hill climbing over passing Phase 1 schedules to find multi-hop compound bugs (`hops` recorded on findings).
 - `--max-amplification X`: fails with `work_amplification` when `(gateway calls + emits) / baseline` exceeds `X` (`0` disables).
 - `--cover go|node|auto`: runs each schedule in a fresh non-pooled host under `GOCOVERDIR` (`go build -cover`) or `NODE_V8_COVERAGE`, feeding newly-hit blocks into novelty and reporting `coverage` plus top `uncovered_handlers`.
