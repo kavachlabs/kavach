@@ -23,7 +23,8 @@ Complete command and flag reference for `kavach`.
 | `kavach shrink <fixture> --bin <cmd>` | Minimizes any failing `.kavach` capsule with delta debugging (`ddmin`), optionally shrinking JSON payload fields (`--shrink-fields`), running prefix causality analysis (`--causality`), and emitting a map stage overlay (`--overlay-out`) |
 | `kavach findings [list\|accept]` | Lists or acknowledges known findings in `.kavach/known-findings.yaml` so `kavach explore` separates `new` from `pre-existing` bugs |
 | `kavach report <json>` | Renders `kavach explore`, `diff --json`, `rules check --json`, or `compose explore --json` output into Markdown/PR/issue reports (`--format md\|pr\|issue\|json`) |
-| `kavach compose [init\|run\|explore]` | Black-box Docker Compose fault exploration (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export) |
+| `kavach live [init\|record\|host]` | Replays and explores against a stack that is really running, driven by three small scripts (reset, deliver, observe) |
+| `kavach compose [init\|run\|explore]` | Black-box Docker Compose fault exploration (`kill`, `term`, `pause`, `partition`, `corrupt`, `batch` size, event `order`, HTTP/TCP fault proxy with `.kavach` capture, and standalone `repro.sh` export) |
 | `kavach map [--auto] [--open]` | Generates & opens a standalone interactive HTML flow canvas (`--watch DIR` serves live updates over SSE) |
 | `kavach atlas [dir]` | Extracts a read-only Visual Invariant Atlas (`AtlasBundleV2`, supports `--tarball -`, `--json`, `--html`) |
 | `kavach list [dir]` | Recursively lists `*.kavach` fixtures under `dir` with recorded service, step count, and first failure marker |
@@ -153,6 +154,7 @@ kavach explore <capsule>... --bin <host-command> [--invariants FILE] [--budget N
 
 Perturbs one or more capsules against a single build across gateway faults, `schrodinger` pre/post-commit outbound faults, `batch_commit_advance`, batch framing, clock shifts, drops, duplicates, reorderings, and field mutations. Deduplicates by normalized failure signature and mutation kind (one signature that two kinds trigger is two findings, and accepting the signature covers both), classifies `new` vs `pre-existing` against `.kavach/known-findings.yaml`, and auto-shrinks unique findings:
 
+- A schedule that equals another one, the capsule, or a beginning of the capsule is skipped without using budget; `schedules_skipped` counts them.
 - Batch framing on Kafka inputs injects no fault: `batch_merge` delivers adjacent polls of one topic and partition as one, `batch_split` delivers one poll as several, and `batch_reorder` reorders records inside a poll (offsets still ascend). Merging `kafka:<topic>` polls delivers a `kafka-batch:<topic>` input, as `batch_commit_advance` does; if the host cannot read that [format](INTEGRATING.md#kafka-inputs), `explore` warns `batch_format_unsupported` and skips those schedules instead of reporting findings.
 - `--climb`, `--climb-budget N` (default `--budget`), `--target novelty|margin|amplification`, `--pool heap|fifo`: runs Phase 2 SeedPool hill climbing over passing Phase 1 schedules to find multi-hop compound bugs (`hops` recorded on findings).
 - `--max-amplification X`: fails with `work_amplification` when `(gateway calls + emits) / baseline` exceeds `X` (`0` disables).
@@ -196,7 +198,37 @@ Formats JSON reports from `explore`, `diff`, `rules check`, or `compose explore`
 
 ---
 
-## Compose & Contracts
+## Live Stacks, Compose & Contracts
+
+### `kavach live`
+
+```text
+kavach live init   [--dir .] [--json]
+kavach live record --events FILE --source SOURCE [--config .kavach/live.yaml] [-o seed.kavach]
+kavach live host   [.kavach/live.yaml]
+```
+
+Replays against a stack that is really running, for bugs that recorded database answers would hide. `init` writes `.kavach/live.yaml` and three scripts to fill in, with examples for Postgres, ClickHouse, Kafka, HTTP and Rails:
+
+| Command in `live.yaml` | Does |
+| --- | --- |
+| `reset` | Puts the stack back to its starting state. **It runs before every replay, so use a disposable stack.** |
+| `sources: {"kafka:usage": ...}` | Delivers one step. The records are on stdin, one per line; a poll (`kafka-batch:usage`) goes to the same command with several lines. |
+| `observe: {billed: ...}` | Prints every row of a sink. Rows that are new since the last step are the step's outputs. |
+
+`record` sends a file of events, one per line, through these commands and writes a seed capsule. `host` is a host command:
+
+```bash
+kavach live record --events events.jsonl --source kafka:usage -o seed.kavach
+kavach replay seed.kavach --repeat 5 --bin "kavach live host .kavach/live.yaml"   # is the seed stable?
+kavach explore seed.kavach --invariants rules.yaml --bin "kavach live host .kavach/live.yaml"
+```
+
+- A step ends when no row has changed for `settle` (default `500ms`). `timeout` (default `8s`) limits a step; for `10s` or more also set `KAVACH_STEP_TIMEOUT`, e.g. to `60s`.
+- A command that exits nonzero stops the run with exit code `3`: a broken setup is not a finding. If the service itself refused the input, print `KAVACH_ERROR=<message>`.
+- List variables the commands need, such as `DATABASE_URL`, under `env`. Nothing else but `PATH` and `HOME` reaches them, and the capsule keeps only a hash of each value.
+- Replays against a live stack run one at a time. If `--bin` is a script that starts `kavach live host`, set `KAVACH_PARALLEL=1`.
+- Clock and database faults cannot be injected into a live stack. Order, batching, duplicates, drops and field changes can.
 
 ### `kavach compose`
 
@@ -208,6 +240,25 @@ kavach compose explore [--dir .] [--config .kavach/compose.yaml] [--trials N] [-
 ```
 
 Runs black-box Docker Compose fault exploration (`kill`, `term`, `pause`, `partition`, `corrupt`, HTTP/TCP fault proxy capture) and exports standalone `repro.sh` bundles.
+
+**Batch size and event order.** Set `workload.events` in `.kavach/compose.yaml` to a file of events, one per line, and send each file in `$KAVACH_BATCH_DIR` from the workload script:
+
+```yaml
+workload:
+  events: .kavach/events.jsonl
+  batch_sizes: [1, 2, 10, 100]      # default; the baseline uses the first
+  orders: [late, reverse, shuffle]  # default; late = one event arrives after all others
+```
+
+```bash
+for batch in "$KAVACH_BATCH_DIR"/*.jsonl; do curl -sS --data-binary @"$batch" "$KAVACH_TARGET_URL/usage"; done
+```
+
+Schedules then also contain `batch=N` and `order=late|reverse|shuffle`, alone or with faults. They shrink like faults, work in `--schedule`, and `--without batch,order` turns them off. Without an events file, set `batch_sizes` or `orders` and read `$KAVACH_BATCH_SIZE`, `$KAVACH_ORDER` and `$KAVACH_SEED`; `orders` also reorders `http_requests`.
+
+**A failing baseline** is reported as finding `finding-001-baseline`, with how many of the `--confirm` repeats failed. No fault trials run after it.
+
+**Inconclusive runs.** If a workload script exits nonzero and no check failed, the run is listed under `inconclusive`, not as a finding, and is neither confirmed nor shrunk. The command still exits `1`. A script that checks something itself must print `KAVACH_VIOLATION=<what broke>` to report a finding.
 
 ### `kavach contract`
 

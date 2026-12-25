@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -349,7 +348,7 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 		KnownFindingsPath: p.KnownFindingsPath,
 		NoShrink:          p.NoShrink,
 		ShrinkFields:      p.ShrinkFields,
-		Parallel:          runtime.NumCPU(),
+		Parallel:          hostParallelism(p.Bin),
 		FixtureNames:      p.Capsules,
 		Climb:             p.Climb,
 		ClimbBudget:       p.ClimbBudget,

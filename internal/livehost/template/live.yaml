@@ -1,0 +1,33 @@
+# A replay host for a stack that is really running: no recorded database
+# answers, so bugs that live in the database or between services can show up.
+#
+# Point it only at a stack you can throw away: reset wipes it on every replay.
+#
+#   kavach live record --events events.jsonl --source kafka:usage -o seed.kavach
+#   kavach explore seed.kavach --bin "kavach live host .kavach/live.yaml"
+#
+# Commands run with sh in this directory. If one exits nonzero, the replay stops
+# with its error: a broken setup is never reported as a bug in the service.
+service: my-service
+
+# Variables the commands need, such as DATABASE_URL. A replay passes nothing else
+# from your shell but PATH and HOME; capsules keep only a hash of the values.
+env: []
+
+# Runs before every replay. Must leave no row, message or offset behind.
+reset: ./live/reset.sh
+
+# One command per input source. It gets the records on stdin, one per line:
+# one line for an event, several for a Kafka poll that must arrive as one batch.
+sources:
+  "kafka:usage": ./live/deliver.sh
+
+# One command per sink. It prints every row the sink holds now, one per line;
+# the rows that are new since the last step are that step's outputs.
+observe:
+  billed: ./live/observe_billed.sh
+
+# A step is over when no row has changed for this long.
+settle: 500ms
+# Limit on one step. Above 9s, also set KAVACH_STEP_TIMEOUT, e.g. to 60s.
+timeout: 8s

@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -275,7 +274,7 @@ func verifyFixWithFullOptions(fixture, oldBin, newBin, invariantsPath string, mi
 	opts := replay.VerifyOptions{
 		MinVariants:       minVariants,
 		Regressions:       regressions,
-		Parallel:          runtime.NumCPU(),
+		Parallel:          hostParallelism(oldBin, newBin),
 		InvariantsPath:    invariantsPath,
 		ExcludeKinds:      excludeKinds,
 		StrictEffectOrder: extra.StrictEffectOrder,

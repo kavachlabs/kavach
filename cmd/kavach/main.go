@@ -47,6 +47,7 @@ Usage:
   kavach findings    accept|list ...
   kavach report      <file> [--format md|pr|issue|json] [-o FILE]
   kavach compose     init|run|explore ...
+  kavach live        init|record|host ...
   kavach contract    init|show|approve|check ...
   kavach map         [map.json] [fixture.kavach]... [--auto] [--open] [--dir DIR] [--bin H] [--new H] [--diff D.json]... [--overlay O.json]... [--source [GROUP=]DIR]... [--patch P.diff]... [--watch DIR]... [--listen ADDR] [--interval D] [-o out.html] [--json] [--max-data N]
   kavach atlas       [dir] [--tarball -|FILE] [--subpath REL] [--repo owner/repo] [--sha COMMIT] [--json] [--html FILE]
@@ -57,7 +58,8 @@ list finds fixtures (*.kavach) under dir (default: the current directory).
 replay re-runs a fixture; --until N stops after the last step with input seq <= N,
 --probe sends synthetic inputs to the held host at that point to inspect live
 state, and --hold reads further probe inputs line-by-line from stdin until EOF.
-contract checks a build against a behaviour contract when adding a feature;
+live replays against a running stack with its real databases; kavach live help
+says more. contract checks a build against a behaviour contract when adding a feature;
 kavach contract help says more. map renders one self-contained interactive HTML
 file (or --json model) showing the call, data and invariant flow across a
 map.json spec, recorded fixtures, optional --bin/--new replay runs, --diff
@@ -72,7 +74,8 @@ Context Protocol server on stdin/stdout.
 A host command starts a service that runs its own handler under the host
 protocol (SPEC.md section 9), in any language: ./ledger, "python -m ledger",
 "node dist/main.js". It is split into words like a shell would, and
-kavach-host is appended. --bin defaults to $KAVACH_BIN.
+kavach-host is appended. --bin defaults to $KAVACH_BIN. A step may take 10s, or
+$KAVACH_STEP_TIMEOUT. $KAVACH_PARALLEL limits how many hosts run at once.
 
 diff accepts a fix only if the new binary replays the fixture as fixed and also
 passes at least N (default 10) variants of the incident: the failing input with
@@ -123,6 +126,7 @@ var (
 		"report":   cmdReport,
 		"contract": cmdContract,
 		"atlas":    cmdAtlas,
+		"live":     cmdLive,
 	}
 )
 
@@ -140,6 +144,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	u := newUI(stdout, noBanner)
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	if err := applyStepTimeout(); err != nil {
+		fmt.Fprintf(stderr, "kavach: %v\n", err)
 		return exitUsage
 	}
 	cmd, args := args[0], args[1:]

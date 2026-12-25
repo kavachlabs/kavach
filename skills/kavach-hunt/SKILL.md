@@ -103,6 +103,8 @@ Seed quality rules:
 - **Cover every rule target:** if an invariant watches `kafka:dead_letter` or a refund endpoint, record at least one capsule exercising that flow so `kavach rules check --strict-vacuous` sees non-zero evaluated cases.
 - **Keep baseline clean:** replay each seed with `kavach replay <capsule> --bin /tmp/svc` and `kavach rules check` so you know baseline traffic passes with `ok`.
 
+If a bug may live in the real database or between services, recorded answers will hide it. Use `kavach live init` to drive the running (disposable) stack, `kavach live record` for the seed, and `--bin "kavach live host .kavach/live.yaml"` in the steps below.
+
 ### Step 4: Run `kavach explore` (baseline sweep -> hill-climbing, coverage, causality)
 
 1. **Standard exploration sweep:**

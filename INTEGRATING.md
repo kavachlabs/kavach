@@ -163,6 +163,13 @@ nothing where the recorded form did something, `explore` warns
 `batch_format_unsupported`, skips every schedule that needs the format, and
 reports no finding for them.
 
+## A service you cannot turn into a host
+
+If the bug needs the real database, or the service has no handler to call, use
+`kavach live` instead of writing a host. It is a finished host that drives your
+running stack through three scripts: reset it, deliver a step, print a sink's
+rows. See [CLI.md](CLI.md#kavach-live).
+
 ## Done means both suites pass
 
 To run either suite you implement the **conformance handler**
