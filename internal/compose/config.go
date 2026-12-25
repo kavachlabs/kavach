@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,6 +69,13 @@ type WorkloadConfig struct {
 	Concurrency  int                `json:"concurrency,omitempty"`
 	HTTPTarget   string             `json:"http_target,omitempty"`
 	HTTPRequests []HTTPWorkloadStep `json:"http_requests,omitempty"`
+	// Events is a file of events, one per line. Each run gets them in
+	// $KAVACH_BATCH_DIR, ordered and split into batches as its schedule says.
+	Events string `json:"events,omitempty"`
+	// BatchSizes are the batch sizes to explore; the baseline uses the first.
+	BatchSizes []int `json:"batch_sizes,omitempty"`
+	// Orders are the event orders to explore: late, reverse, shuffle.
+	Orders []string `json:"orders,omitempty"`
 }
 
 // HTTPWorkloadStep defines a built-in HTTP step for workloads without shell scripts.
@@ -128,6 +136,14 @@ func DefaultComposeConfigValues(cfg *ComposeConfig) {
 	}
 	if cfg.Workload.Concurrency <= 0 {
 		cfg.Workload.Concurrency = 1
+	}
+	if cfg.Workload.Events != "" {
+		if len(cfg.Workload.BatchSizes) == 0 {
+			cfg.Workload.BatchSizes = slices.Clone(defaultBatchSizes)
+		}
+		if len(cfg.Workload.Orders) == 0 {
+			cfg.Workload.Orders = slices.Clone(allOrders)
+		}
 	}
 	if cfg.Checks.Dir == "" {
 		cfg.Checks.Dir = DefaultChecksDir
@@ -326,6 +342,15 @@ func parseWorkloadConfig(node *kconfig.YAMLNode, wl *WorkloadConfig) error {
 	if err := readOpt(node, "concurrency", "workload", strconv.Atoi, &wl.Concurrency); err != nil {
 		return err
 	}
+	wl.Events = node.Field("events").StringValue()
+	wl.Orders = readStringSeq(node.Field("orders"))
+	for _, s := range readStringSeq(node.Field("batch_sizes")) {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("compose: invalid workload batch_sizes entry %q", s)
+		}
+		wl.BatchSizes = append(wl.BatchSizes, n)
+	}
 	if reqs := node.Field("http_requests"); reqs != nil && reqs.Kind == kconfig.YAMLSeq {
 		for _, it := range reqs.Items {
 			if it.Kind != kconfig.YAMLMap {
@@ -445,6 +470,9 @@ func (c *ComposeConfig) Validate() error {
 			return fmt.Errorf("compose: proxy %q missing target_addr", p.Name)
 		}
 	}
+	if err := validateVariations(c.Workload); err != nil {
+		return err
+	}
 	if c.Explore.Trials < 0 || c.Explore.MaxFaults < 0 || c.Explore.ConfirmRuns < 0 {
 		return errors.New("compose: explore trials/max_faults/confirm_runs cannot be negative")
 	}
@@ -518,6 +546,15 @@ func (c *ComposeConfig) MarshalYAML() ([]byte, error) {
 	w.Int(2, "steps", c.Workload.Steps)
 	w.Int(2, "concurrency", c.Workload.Concurrency)
 	w.KV(2, "http_target", c.Workload.HTTPTarget)
+	w.KV(2, "events", c.Workload.Events)
+	if len(c.Workload.BatchSizes) > 0 {
+		sizes := make([]string, len(c.Workload.BatchSizes))
+		for i, n := range c.Workload.BatchSizes {
+			sizes[i] = strconv.Itoa(n)
+		}
+		w.Raw(2, "batch_sizes", "["+strings.Join(sizes, ", ")+"]")
+	}
+	w.List(2, "orders", c.Workload.Orders)
 
 	w.Line("checks:")
 	w.KVAlways(2, "dir", c.Checks.Dir)
@@ -743,6 +780,10 @@ func buildStarterWorkload(cfg *ComposeConfig) string {
 	b.WriteString("#!/usr/bin/env bash\nset -euo pipefail\n")
 	b.WriteString("# Record acknowledged, failed, and unknown operation IDs to:\n")
 	b.WriteString("#   $KAVACH_ACKED  $KAVACH_FAILED  $KAVACH_UNKNOWN\n")
+	b.WriteString("# Exit nonzero only if the workload could not finish: that run is inconclusive.\n")
+	b.WriteString("# Report a broken rule from a check, or print KAVACH_VIOLATION=<what broke>.\n")
+	b.WriteString("# With workload.events set, send each file of \"$KAVACH_BATCH_DIR\"/*.jsonl in turn:\n")
+	b.WriteString("# kavach then explores batch sizes and event orders.\n")
 	if len(cfg.Proxies) > 0 {
 		b.WriteString("TARGET=\"${KAVACH_PROXY_URL:-http://" + cfg.Proxies[0].TargetAddr + "}\"\n")
 		b.WriteString("echo \"smoke workload targeting $TARGET\"\n")

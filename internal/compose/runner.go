@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -30,15 +31,21 @@ type CheckFailure struct {
 type RunResult struct {
 	Schedule     Schedule       `json:"schedule"`
 	Passed       bool           `json:"passed"`
+	Inconclusive bool           `json:"inconclusive,omitempty"` // only the workload failed, so the checks say nothing
 	Failures     []CheckFailure `json:"failures,omitempty"`
 	Outcomes     OutcomeSummary `json:"outcomes"`
 	CapsulePaths []string       `json:"capsule_paths,omitempty"`
 	Duration     time.Duration  `json:"duration"`
 }
 
+// Failed reports whether a check failed. A run whose workload died with every
+// check passing did not: the checks saw an unfinished workload.
+func (r RunResult) Failed() bool { return !r.Passed && !r.Inconclusive }
+
 // Finding represents a confirmed (and optionally shrunk) fault-exploration failure.
 type Finding struct {
 	ID                string    `json:"id"`
+	Baseline          bool      `json:"baseline,omitempty"` // fails without any fault
 	OriginalSchedule  Schedule  `json:"original_schedule"`
 	MinimalSchedule   Schedule  `json:"minimal_schedule"`
 	Confirmed         bool      `json:"confirmed"`
@@ -55,7 +62,14 @@ type ExploreReport struct {
 	BaselineResult *RunResult    `json:"baseline_result,omitempty"`
 	TrialsRun      int           `json:"trials_run"`
 	Findings       []Finding     `json:"findings,omitempty"`
+	Inconclusive   []RunResult   `json:"inconclusive,omitempty"` // runs whose workload died, baseline included
 	Duration       time.Duration `json:"duration"`
+}
+
+// Passed reports whether the baseline and every trial ran to the end with all
+// checks passing.
+func (r *ExploreReport) Passed() bool {
+	return r.BaselinePassed && len(r.Findings) == 0 && len(r.Inconclusive) == 0
 }
 
 // RunEnv provides runtime handles and paths to programmatic workload/check callbacks.
@@ -66,6 +80,8 @@ type RunEnv struct {
 	Config      *ComposeConfig
 	Driver      ContainerDriver
 	Proxies     map[string]*FaultProxy // keyed by service name
+	Schedule    Schedule
+	BatchDir    string // the workload's events, one file per batch, when workload.events is set
 	OutcomeDir  string
 	AckedFile   string
 	FailedFile  string
@@ -127,8 +143,10 @@ func firstPositive[T ~int | ~int64](v, fallback T) T {
 	return fallback
 }
 
-// Explore runs baseline verification (optional), randomized or explicit fault
+// Explore runs baseline verification (optional), randomized or explicit
 // schedules, N-run reproducibility confirmation, and ddmin schedule shrinking.
+// A baseline that fails a check is a finding of its own and ends the
+// exploration: under faults, nothing could be told apart from it.
 func Explore(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver, opts ExploreOptions) (*ExploreReport, error) {
 	if cfg == nil {
 		return nil, errors.New("compose: nil ComposeConfig")
@@ -164,6 +182,25 @@ func Explore(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver, op
 	runOpts.RecoveryWait = firstPositive(opts.RecoveryWait, cfg.Explore.RecoveryWait)
 	runOpts.StepInterval = firstPositive(opts.StepInterval, 50*time.Millisecond)
 
+	// newFinding repeats a failed run to see how often it fails.
+	newFinding := func(id string, res RunResult) Finding {
+		f := Finding{
+			ID:               id,
+			OriginalSchedule: res.Schedule.Clone(),
+			MinimalSchedule:  res.Schedule.Clone(),
+			ConfirmAttempts:  confirmRuns,
+			InitialResult:    res,
+			MinimalResult:    res,
+		}
+		for c := 0; c < confirmRuns; c++ {
+			if cRes, cErr := RunSchedule(ctx, &runCfg, driver, res.Schedule, runOpts); cErr == nil && cRes.Failed() {
+				f.ConfirmSuccesses++
+			}
+		}
+		f.Confirmed = confirmRuns == 0 || f.ConfirmSuccesses > 0
+		return f
+	}
+
 	if opts.VerifyBaseline || cfg.Explore.VerifyBaseline {
 		baseRes, err := RunSchedule(ctx, &runCfg, driver, Schedule{Seed: 0}, runOpts)
 		if err != nil {
@@ -172,11 +209,25 @@ func Explore(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver, op
 		report.BaselineResult = &baseRes
 		report.BaselinePassed = baseRes.Passed
 		if !baseRes.Passed {
+			if baseRes.Failed() {
+				f := newFinding("finding-001-baseline", baseRes)
+				f.Baseline = true
+				report.Findings = append(report.Findings, f)
+			} else {
+				report.Inconclusive = append(report.Inconclusive, baseRes)
+			}
 			report.Duration = time.Since(startAll)
 			return report, nil
 		}
 	}
 
+	if runCfg.Workload.Events != "" {
+		events, err := readEvents(&runCfg)
+		if err != nil {
+			return nil, err
+		}
+		runCfg.Workload.BatchSizes = distinctBatchSizes(runCfg.Workload.BatchSizes, len(events))
+	}
 	schedules := opts.Schedules
 	if len(schedules) == 0 {
 		schedules = make([]Schedule, trials)
@@ -198,29 +249,18 @@ func Explore(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver, op
 			continue
 		}
 
-		confirmSuccesses := 0
-		for c := 0; c < confirmRuns; c++ {
-			if cRes, cErr := RunSchedule(ctx, &runCfg, driver, sched, runOpts); cErr == nil && !cRes.Passed {
-				confirmSuccesses++
-			}
+		if res.Inconclusive {
+			report.Inconclusive = append(report.Inconclusive, res)
+			continue
 		}
 
-		finding := Finding{
-			ID:               fmt.Sprintf("finding-%03d-seed-%d", len(report.Findings)+1, sched.Seed),
-			OriginalSchedule: sched.Clone(),
-			MinimalSchedule:  sched.Clone(),
-			Confirmed:        confirmRuns == 0 || confirmSuccesses > 0,
-			ConfirmSuccesses: confirmSuccesses,
-			ConfirmAttempts:  confirmRuns,
-			InitialResult:    res,
-			MinimalResult:    res,
-		}
+		finding := newFinding(fmt.Sprintf("finding-%03d-seed-%d", len(report.Findings)+1, sched.Seed), res)
 
 		if (opts.Shrink || cfg.Explore.Shrink) && len(sched.Actions) > 1 {
 			minSched, minRes, evals, sErr := ShrinkSchedule(ctx, sched, func(candidate Schedule) (RunResult, error) {
 				return RunSchedule(ctx, &runCfg, driver, candidate, runOpts)
 			})
-			if sErr == nil && !minRes.Passed {
+			if sErr == nil && minRes.Failed() {
 				finding.MinimalSchedule = minSched
 				finding.MinimalResult = minRes
 				finding.ShrinkEvaluations = evals
@@ -238,7 +278,7 @@ func Explore(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver, op
 }
 
 // ShrinkSchedule applies ddmin (delta debugging) to minimize sched.Actions to
-// a 1-minimal failing schedule.
+// a 1-minimal failing schedule. An inconclusive run does not count as failing.
 func ShrinkSchedule(ctx context.Context, sched Schedule, eval func(Schedule) (RunResult, error)) (Schedule, RunResult, int, error) {
 	if len(sched.Actions) <= 1 {
 		res, err := eval(sched)
@@ -251,7 +291,7 @@ func ShrinkSchedule(ctx context.Context, sched Schedule, eval func(Schedule) (Ru
 		cand := Schedule{Seed: sched.Seed, Actions: actions}
 		key := cand.String()
 		if cached, ok := cache[key]; ok {
-			return cached, !cached.Passed, nil
+			return cached, cached.Failed(), nil
 		}
 		if ctx.Err() != nil {
 			return RunResult{}, false, ctx.Err()
@@ -262,7 +302,7 @@ func ShrinkSchedule(ctx context.Context, sched Schedule, eval func(Schedule) (Ru
 			return RunResult{}, false, err
 		}
 		cache[key] = res
-		return res, !res.Passed, nil
+		return res, res.Failed(), nil
 	}
 
 	current := append([]FaultAction(nil), sched.Actions...)
@@ -358,6 +398,14 @@ func RunSchedule(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver
 		}
 	}
 
+	var batchDir string
+	if cfg.Workload.Events != "" {
+		batchDir = filepath.Join(outcomeDir, "batches")
+		if err := writeBatches(batchDir, cfg, sched); err != nil {
+			return res, err
+		}
+	}
+
 	proxies := make(map[string]*FaultProxy, len(cfg.Proxies))
 	var capsulePaths []string
 	closeProxies := func() {
@@ -415,6 +463,8 @@ func RunSchedule(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver
 		Config:      cfg,
 		Driver:      driver,
 		Proxies:     proxies,
+		Schedule:    res.Schedule,
+		BatchDir:    batchDir,
 		OutcomeDir:  outcomeDir,
 		AckedFile:   ackedPath,
 		FailedFile:  failedPath,
@@ -522,7 +572,7 @@ func RunSchedule(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver
 			checkAlways(step)
 		}
 	case len(cfg.Workload.HTTPRequests) > 0:
-		if err := runBuiltinHTTPWorkload(ctx, env, cfg.Workload.HTTPRequests, totalSteps, triggerFaultsForStep, checkAlways); err != nil {
+		if err := runBuiltinHTTPWorkload(ctx, env, orderedRequests(cfg, sched), totalSteps, triggerFaultsForStep, checkAlways); err != nil {
 			res.Passed = false
 			res.Failures = append(res.Failures, CheckFailure{
 				Kind:    "workload",
@@ -609,6 +659,7 @@ func RunSchedule(ctx context.Context, cfg *ComposeConfig, driver ContainerDriver
 		}
 	}
 
+	res.Inconclusive = !res.Passed && !slices.ContainsFunc(res.Failures, func(f CheckFailure) bool { return f.Kind != "workload" })
 	res.Duration = time.Since(start)
 	return res, nil
 }

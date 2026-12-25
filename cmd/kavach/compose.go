@@ -158,6 +158,7 @@ func cmdComposeRun(u ui, args []string, stdout, stderr io.Writer, driverOverride
 			"config_path":   effectiveCfgPath,
 			"schedule":      res.Schedule,
 			"passed":        res.Passed,
+			"inconclusive":  res.Inconclusive,
 			"failures":      res.Failures,
 			"outcomes":      res.Outcomes,
 			"capsule_paths": res.CapsulePaths,
@@ -172,7 +173,9 @@ func cmdComposeRun(u ui, args []string, stdout, stderr io.Writer, driverOverride
 		fmt.Fprintf(stdout, "%s%s\n", u.label("config", 12), effectiveCfgPath)
 		fmt.Fprintf(stdout, "%s%s\n", u.label("schedule", 12), orDash(res.Schedule.String()))
 		st := u.paint("PASS", ansiBold, ansiGreen)
-		if !res.Passed {
+		if res.Inconclusive {
+			st = u.paint("INCONCLUSIVE", ansiBold, ansiYellow) + " (the workload did not finish)"
+		} else if !res.Passed {
 			st = u.paint("FAIL", ansiBold, ansiRed)
 		}
 		fmt.Fprintf(stdout, "%s%s\n", u.label("result", 12), st)
@@ -194,7 +197,7 @@ func cmdComposeExplore(u ui, args []string, stdout, stderr io.Writer, driverOver
 	maxFaults := fs.Int("max-faults", 0, "max fault actions per schedule (defaults to config)")
 	confirmRuns := fs.Int("confirm", 0, "confirmation runs per finding (defaults to config)")
 	var withoutFlags stringList
-	fs.Var(&withoutFlags, "without", "comma-separated fault kinds to exclude")
+	fs.Var(&withoutFlags, "without", "comma-separated kinds to exclude: faults, and the batch and order variations")
 	noShrink := fs.Bool("no-shrink", false, "disable ddmin schedule shrinking")
 	noBaseline := fs.Bool("no-baseline", false, "skip initial baseline check")
 	outDir := fs.String("out", "", "directory to export standalone repro.sh bundles")
@@ -257,7 +260,7 @@ func cmdComposeExplore(u ui, args []string, stdout, stderr io.Writer, driverOver
 		}
 	}
 
-	passed := rep.BaselinePassed && len(rep.Findings) == 0
+	passed := rep.Passed()
 	if *asJSON {
 		if writeJSON(stdout, stderr, map[string]any{
 			"config_path":     effectiveCfgPath,
@@ -265,6 +268,7 @@ func cmdComposeExplore(u ui, args []string, stdout, stderr io.Writer, driverOver
 			"baseline_result": rep.BaselineResult,
 			"trials_run":      rep.TrialsRun,
 			"findings":        rep.Findings,
+			"inconclusive":    rep.Inconclusive,
 			"repro_dirs":      reproDirs,
 			"passed":          passed,
 			"duration":        rep.Duration,
@@ -277,12 +281,21 @@ func cmdComposeExplore(u ui, args []string, stdout, stderr io.Writer, driverOver
 		u.header(stdout, "KAVACH COMPOSE EXPLORE")
 		fmt.Fprintf(stdout, "%s%s\n", u.label("config", 12), effectiveCfgPath)
 		fmt.Fprintf(stdout, "%s%v\n", u.label("baseline", 12), rep.BaselinePassed)
-		fmt.Fprintf(stdout, "%s%d trials · %d finding(s)\n", u.label("summary", 12), rep.TrialsRun, len(rep.Findings))
+		fmt.Fprintf(stdout, "%s%d trials · %d finding(s) · %d inconclusive\n", u.label("summary", 12), rep.TrialsRun, len(rep.Findings), len(rep.Inconclusive))
 		for _, f := range rep.Findings {
+			if f.Baseline {
+				fmt.Fprintf(stdout, "\n  the baseline fails without any fault, so no trials ran\n")
+			}
 			fmt.Fprintf(stdout, "\n  %s confirmed=%v (%d/%d) schedule=%s\n",
 				u.paint(f.ID, ansiBold, ansiRed), f.Confirmed, f.ConfirmSuccesses, f.ConfirmAttempts, f.MinimalSchedule.String())
 			if dir := reproDirs[f.ID]; dir != "" {
 				fmt.Fprintf(stdout, "    repro: %s/repro.sh\n", dir)
+			}
+		}
+		if len(rep.Inconclusive) > 0 {
+			fmt.Fprintf(stdout, "\n  %s the workload died, so the checks prove nothing:\n", u.paint("inconclusive", ansiBold, ansiYellow))
+			for _, r := range rep.Inconclusive {
+				fmt.Fprintf(stdout, "    %s  [%s] %s\n", r.Schedule.String(), r.Failures[0].Name, r.Failures[0].Message)
 			}
 		}
 		fmt.Fprintf(stdout, "%s%.1f ms\n", u.label("wall", 12), ms(wall))
