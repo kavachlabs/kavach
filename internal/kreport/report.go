@@ -107,6 +107,8 @@ type DiffJSON struct {
 	Warnings               []replay.Warning         `json:"warnings,omitempty"`
 	EffectOrderVolatile    bool                     `json:"effect_order_volatile,omitempty"`
 	OldEffectOrderVolatile bool                     `json:"old_effect_order_volatile,omitempty"`
+	Repeat                 *replay.RepeatSummary    `json:"repeat,omitempty"`
+	OldRepeat              *replay.RepeatSummary    `json:"old_repeat,omitempty"`
 	WallMS                 float64                  `json:"wall_ms,omitempty"`
 }
 
@@ -594,6 +596,15 @@ func renderDiffSingle(d *DiffJSON, format, binOverride string) (string, error) {
 
 	appendReorderedEffectsSection(&b, d.ReorderedEffects)
 	appendWarningsSection(&b, d.Warnings, len(d.ReorderedEffects) > 0)
+	if d.OldRepeat != nil {
+		fmt.Fprintf(&b, "- **Old build, repeated**: %s\n", d.OldRepeat)
+	}
+	if d.Repeat != nil {
+		fmt.Fprintf(&b, "- **New build, repeated**: %s\n", d.Repeat)
+	}
+	if d.OldRepeat != nil || d.Repeat != nil {
+		b.WriteByte('\n')
+	}
 	if d.EffectOrderVolatile {
 		b.WriteString("> ⚠️ **Effect Order Volatility**: Non-deterministic intra-step effect ordering was observed on `--new` across repeated runs (`--repeat`).\n\n")
 	}

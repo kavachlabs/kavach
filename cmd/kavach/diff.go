@@ -44,7 +44,7 @@ func cmdDiff(u ui, args []string, stdout, stderr io.Writer) int {
 	fs.Var(&withoutFlags, "without", "comma-separated mutation kinds to omit (gateway_fault,batch_commit_advance,clock,field,pair,move,drop,duplicate)")
 	strictEffectOrder := fs.Bool("strict-effect-order", false, "fail with reordered_effects@N whenever --new swaps two mutating effects relative to --old")
 	rebaseTimestamps := fs.Bool("rebase-timestamps", false, "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying the fixture")
-	repeat := fs.Int("repeat", 1, "replay the recorded fixture N times per build to detect non-deterministic intra-step effect ordering")
+	repeat := fs.Int("repeat", 1, "replay the recorded fixture N times per build; a build fails if any run fails, and varying intra-step effect order is reported")
 	keep := fs.String("keep", "", "directory to save failing variants in (default: a new temporary directory)")
 	asJSON := fs.Bool("json", false, "print the verification as JSON")
 	cardPath := fs.String("card", "", "also save the verdict as a shareable card to FILE (PNG if FILE ends in .png, else SVG)")
@@ -242,6 +242,12 @@ func printDiffOutcome(u ui, stdout io.Writer, path, oldBin, newBin string, regre
 	if len(v.Warnings) > 0 {
 		printWarningsBlock(u, stdout, 10, v.Warnings, len(v.ReorderedEffects) > 0)
 	}
+	if v.Old != nil {
+		printRepeat(u, stdout, "old runs", v.Old.Repeat)
+	}
+	if v.New != nil {
+		printRepeat(u, stdout, "new runs", v.New.Repeat)
+	}
 	if v.New != nil && v.New.EffectOrderVolatile {
 		fmt.Fprintf(stdout, "%s%s\n", u.label("effects", 10), u.paint("non-deterministic intra-step effect ordering observed on --new across repeated runs (--repeat)", ansiBold, ansiYellow))
 	}
@@ -261,18 +267,6 @@ func printDiffOutcome(u ui, stdout io.Writer, path, oldBin, newBin string, regre
 	}
 }
 
-func wrapRepeatRun(pool *replay.HostPool, rep int) replay.ReplayFunc {
-	if rep <= 1 {
-		return pool.Run
-	}
-	return func(jj *journal.Journal) (*replay.Result, error) {
-		if jj.Header.Meta.Variant == nil {
-			return pool.RunWith(jj, replay.Options{Repeat: rep})
-		}
-		return pool.Run(jj)
-	}
-}
-
 func verifyFixWithFullOptions(fixture, oldBin, newBin, invariantsPath string, minVariants, regressions int, excludeKinds []string, extra diffRunOptions, keep string) (*diffOutcome, error) {
 	j, err := journal.ReadFile(fixture)
 	if err != nil {
@@ -286,6 +280,7 @@ func verifyFixWithFullOptions(fixture, oldBin, newBin, invariantsPath string, mi
 		ExcludeKinds:      excludeKinds,
 		StrictEffectOrder: extra.StrictEffectOrder,
 		RebaseTimestamps:  extra.RebaseTimestamps,
+		Repeat:            extra.Repeat,
 	}
 	if minVariants == 0 {
 		opts.MinVariants = -1
@@ -305,7 +300,7 @@ func verifyFixWithFullOptions(fixture, oldBin, newBin, invariantsPath string, mi
 	defer newPool.Close()
 
 	start := time.Now()
-	v, err := replay.VerifyWith(j, wrapRepeatRun(oldPool, extra.Repeat), wrapRepeatRun(newPool, extra.Repeat), opts)
+	v, err := replay.VerifyWith(j, oldPool.Run, newPool.Run, opts)
 	wall := time.Since(start)
 	if err != nil {
 		return nil, err
@@ -385,6 +380,12 @@ func (o *diffOutcome) report() map[string]any {
 	}
 	if len(v.Warnings) > 0 {
 		rep["warnings"] = v.Warnings
+	}
+	if v.New != nil && v.New.Repeat != nil {
+		rep["repeat"] = v.New.Repeat
+	}
+	if v.Old != nil && v.Old.Repeat != nil {
+		rep["old_repeat"] = v.Old.Repeat
 	}
 	if v.New != nil && v.New.EffectOrderVolatile {
 		rep["effect_order_volatile"] = true
