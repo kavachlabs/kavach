@@ -148,6 +148,7 @@ type ExploreReport struct {
 	Seed                 int64                  `json:"seed"`
 	Budget               int                    `json:"budget"`
 	SchedulesRun         int                    `json:"schedules_run"`
+	SchedulesSkipped     int                    `json:"schedules_skipped,omitempty"` // repeats of another schedule, or of a seed or its beginning
 	CapsulesScanned      int                    `json:"capsules_scanned"`
 	UniqueFindings       int                    `json:"unique_findings"`
 	NewFindings          int                    `json:"new_findings"`
@@ -273,6 +274,7 @@ type exploreRunner struct {
 	report        *ExploreReport
 	baselines     []exploreBaseline
 	seenTimelines map[string]bool
+	schedules     *scheduleSet
 	health        *exploreHealthTracker
 	aggStats      *invariantStatAggregator
 	infoAgg       *informationalAggregator
@@ -407,6 +409,7 @@ func newExploreRunner(journals []*journal.Journal, replayFn ReplayFunc, opts Exp
 		},
 		baselines:     make([]exploreBaseline, len(workJournals)),
 		seenTimelines: make(map[string]bool),
+		schedules:     newScheduleSet(),
 		health:        &exploreHealthTracker{},
 		aggStats:      newInvariantStatAggregator(declRules),
 		infoAgg:       newInformationalAggregator(),
@@ -487,7 +490,10 @@ func (er *exploreRunner) run() (*ExploreReport, error) {
 
 	// Step 2: Phase 1 interleaved exploration up to budget.
 	var phase1Seeds []scoredClimbSeed
-	schedule := interleaveExploreCandidates(streams, er.budget)
+	for _, j := range er.workJournals {
+		er.schedules.addSeed(j)
+	}
+	schedule := interleaveExploreCandidates(streams, er.budget, er.schedules)
 	er.report.SchedulesRun = len(schedule)
 
 	if len(schedule) > 0 {
@@ -521,6 +527,8 @@ func (er *exploreRunner) run() (*ExploreReport, error) {
 		return nil, err
 	}
 
+	er.report.SchedulesSkipped = er.schedules.skipped
+
 	// Step 3: Finalize fixed known findings, stats, warnings, coverage, and summary.
 	er.collectFixedKnownFindings()
 	er.report.Informational, er.report.SuppressedDuplicates = er.infoAgg.finalize()
@@ -541,6 +549,9 @@ func (er *exploreRunner) run() (*ExploreReport, error) {
 	}
 	er.report.Summary = fmt.Sprintf("%d schedule(s) across %d capsule(s): %d unique finding(s) (%d new, %d pre-existing, %d fixed)",
 		er.report.SchedulesRun, er.report.CapsulesScanned, er.report.UniqueFindings, er.report.NewFindings, er.report.PreExisting, er.report.FixedFindings)
+	if er.report.SchedulesSkipped > 0 {
+		er.report.Summary += fmt.Sprintf(", %d repeated schedule(s) skipped", er.report.SchedulesSkipped)
+	}
 	if er.report.SuppressedDuplicates > 0 {
 		er.report.Summary += fmt.Sprintf(", %d suppressed idempotent duplicate(s)", er.report.SuppressedDuplicates)
 	}

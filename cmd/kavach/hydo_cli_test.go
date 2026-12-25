@@ -309,7 +309,7 @@ invariants:
 	)
 
 	scExp, txtExp, errExp := toolOutput(t, resps[0])
-	if errExp || scExp["passed"] != false || scExp["new_findings"] != 1.0 {
+	if errExp || scExp["passed"] != false || scExp["new_findings"] != 2.0 { // the baseline failure, and one a moved input causes
 		t.Fatalf("kavach_explore unexpected: err=%v %s", errExp, txtExp)
 	}
 	scShrink, txtShrink, errShrink := toolOutput(t, resps[1])

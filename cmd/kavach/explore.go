@@ -396,6 +396,7 @@ func exploreJSONPayload(rep *replay.ExploreReport, bin string, capsules []string
 		"seed":                  rep.Seed,
 		"budget":                rep.Budget,
 		"schedules_run":         rep.SchedulesRun,
+		"schedules_skipped":     rep.SchedulesSkipped,
 		"capsules_scanned":      rep.CapsulesScanned,
 		"unique_findings":       rep.UniqueFindings,
 		"new_findings":          rep.NewFindings,

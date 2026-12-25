@@ -101,10 +101,15 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 		}
 	}
 
-	// Batch framing streams run before batch_commit_advance, which also merges
-	// single-record polls: a bug caused by framing or order alone is then
-	// reported as such rather than as a commit fault.
+	// Framing and order come first, so that small budgets reach them. They must
+	// also run before batch_commit_advance, which merges single-record polls
+	// too: a bug caused by framing or order alone is then reported as such
+	// rather than as a commit fault.
+	perKind := perKindExploreStreams(j, fxName, snap, env, origSteps, excluded, exclSlice, keepPerKindTail)
 	streams = append(streams, batchFramingStreams(j.Header.Meta, snap, env, fxName, origSteps, excluded, bundleLimit)...)
+	if moves := perKind[KindMove]; len(moves) > 0 {
+		streams = append(streams, moves)
+	}
 
 	// Transport-aware consumer-loop batch_commit_advance stream (Variants A, B, C).
 	if !excluded[KindBatchCommitAdvance] {
@@ -154,13 +159,33 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 		}
 	}
 
-	// Per-kind streams across all steps (from last step backward, interleaved).
+	for _, kind := range []string{KindClock, KindDuplicate, KindDrop, KindField, KindPair} {
+		if cs := perKind[kind]; len(cs) > 0 {
+			streams = append(streams, cs)
+		}
+	}
+
+	if includeCompound {
+		if compound := buildSeededCompoundCandidates(j, fxName, snap, env, origSteps, excluded, budget, rng); len(compound) > 0 {
+			for ci := range compound {
+				compound[ci].basePrefixLen = len(origSteps)
+				compound[ci].mutatedStepIdx = -1
+			}
+			streams = append(streams, compound)
+		}
+	}
+
+	return streams
+}
+
+// perKindExploreStreams mutates every step in turn, last step first, and groups
+// the results by mutation kind.
+func perKindExploreStreams(j *journal.Journal, fxName string, snap, env *journal.Record, origSteps []*step, excluded map[string]bool, exclSlice []string, keepPerKindTail bool) map[string][]exploreCandidate {
 	origBase := make([]vstep, len(origSteps))
 	for i, st := range origSteps {
 		origBase[i] = vstep{input: st.input.Clone(), reads: cloneRecordsSlice(st.reads)}
 	}
 	perKind := map[string][]exploreCandidate{}
-	kindOrder := []string{KindClock, KindDuplicate, KindDrop, KindMove, KindField, KindPair}
 
 	fopts := FaultVariantOptions{
 		ExcludeKinds:           exclSlice,
@@ -212,24 +237,7 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 			}
 		}
 	}
-
-	for _, kind := range kindOrder {
-		if cs := perKind[kind]; len(cs) > 0 {
-			streams = append(streams, cs)
-		}
-	}
-
-	if includeCompound {
-		if compound := buildSeededCompoundCandidates(j, fxName, snap, env, origSteps, excluded, budget, rng); len(compound) > 0 {
-			for ci := range compound {
-				compound[ci].basePrefixLen = len(origSteps)
-				compound[ci].mutatedStepIdx = -1
-			}
-			streams = append(streams, compound)
-		}
-	}
-
-	return streams
+	return perKind
 }
 
 func buildSeededCompoundCandidates(
@@ -355,27 +363,37 @@ func buildSeededCompoundCandidates(
 	return out
 }
 
-func interleaveExploreCandidates(streams [][]exploreCandidate, budget int) []exploreCandidate {
+// interleaveExploreCandidates takes one candidate per stream in turn until
+// budget is spent. Schedules already in seen cost nothing: the stream's next
+// new one runs in their place.
+func interleaveExploreCandidates(streams [][]exploreCandidate, budget int, seen *scheduleSet) []exploreCandidate {
 	if budget <= 0 || len(streams) == 0 {
 		return nil
 	}
 	out := make([]exploreCandidate, 0, budget)
-	for round := 0; len(out) < budget; round++ {
+	next := make([]int, len(streams))
+	for len(out) < budget {
 		added := false
-		for _, st := range streams {
-			if round < len(st) && len(out) < budget {
-				cand := st[round]
-				if cand.journal != nil && cand.journal.Header.Meta.Variant != nil {
-					cj := *cand.journal
-					meta := cj.Header.Meta
-					vcopy := *meta.Variant
-					vcopy.ID = len(out) + 1
-					meta.Variant = &vcopy
-					cj.Header.Meta = meta
-					cand.journal = &cj
-				}
-				out = append(out, cand)
-				added = true
+		for si, st := range streams {
+			for next[si] < len(st) && !seen.add(st[next[si]]) {
+				next[si]++
+			}
+			if next[si] == len(st) {
+				continue
+			}
+			cand := st[next[si]]
+			next[si]++
+			if cand.journal != nil && cand.journal.Header.Meta.Variant != nil {
+				cj := *cand.journal
+				vcopy := *cj.Header.Meta.Variant
+				vcopy.ID = len(out) + 1
+				cj.Header.Meta.Variant = &vcopy
+				cand.journal = &cj
+			}
+			out = append(out, cand)
+			added = true
+			if len(out) == budget {
+				break
 			}
 		}
 		if !added {

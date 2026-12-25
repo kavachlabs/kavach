@@ -74,11 +74,28 @@ func batchFramingStreams(meta journal.Meta, snap, env *journal.Record, fxName st
 			b := variantBundle{journal: vj, baseline: baseline, retryDomain: inferScheduleRetryDomain(class.kind, c.mutation, vj)}
 			stream = append(stream, bundleToExploreCandidate(fxName, class.kind, "", len(steps), b))
 		}
-		if len(stream) > 0 {
-			streams = append(streams, stream)
+		if class.kind == KindBatchReorder {
+			// Two turns a round: a poll in reverse and a poll with one late
+			// record are different bugs, and a small budget should try both.
+			first, second := alternate(stream)
+			streams = append(streams, first, second)
+			continue
+		}
+		streams = append(streams, stream)
+	}
+	return slices.DeleteFunc(streams, func(st []exploreCandidate) bool { return len(st) == 0 })
+}
+
+// alternate deals s out into two halves.
+func alternate(s []exploreCandidate) (first, second []exploreCandidate) {
+	for i, c := range s {
+		if i%2 == 0 {
+			first = append(first, c)
+		} else {
+			second = append(second, c)
 		}
 	}
-	return streams
+	return first, second
 }
 
 // adjacentBatchRuns groups the Kafka steps into maximal runs, last run first so
