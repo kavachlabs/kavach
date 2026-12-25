@@ -103,7 +103,7 @@ func computeDrift(genesis []journal.Fact, replay map[string]envfacts.JSONFact) (
 		if strings.HasPrefix(k, "flag.") || (!collected && k != "host.runtime") {
 			continue
 		}
-		if k == "env.KAVACH_HOST" {
+		if k == "env.KAVACH_HOST" || k == "env."+stepTimeoutEnv {
 			if _, inRec := recorded[k]; !inRec {
 				continue
 			}

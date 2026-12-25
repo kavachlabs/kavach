@@ -957,7 +957,9 @@ exactly as recorded. A variable recorded with form `1` is set to the driver's
 own value of it, if it has one, and its drift is reported (§6.2); a variable
 recorded with form `2` is unset. Variables the journal does not mention are
 not passed, except that the driver MAY pass `PATH` and `HOME` from its own
-environment when the journal has none, and reports that as drift. Code
+environment when the journal has none, and reports that as drift. The driver
+also sets `KAVACH_STEP_TIMEOUT` to its step timeout (§9.5), such as `1m0s`, when
+that is not the default. Code
 that reads an environment variable at startup, before the handler exists,
 therefore sees what it saw in production.
 
@@ -967,7 +969,9 @@ virtual socket. The messages are the same.
 
 A program that sees `kavach-host` as its last argument MUST act as a host and
 nothing else: no consuming, no serving, and no live effects except local ones
-in `sandbox` mode. Nothing but protocol
+in `sandbox` mode. (`kavach live host` is not a service but a driver of a
+disposable stack: its effects on that stack are the point, and it resets the
+stack before each replay.) Nothing but protocol
 messages may be written to standard output. An SDK SHOULD take the protocol
 stream for itself when it starts and point the language's standard output at
 standard error, so that a handler that prints cannot corrupt it.

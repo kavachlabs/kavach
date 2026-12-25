@@ -43,6 +43,8 @@ type FaultAction struct {
 	ProxyFault   string        `json:"proxy_fault,omitempty"`   // timeout, reset, status=503|409, duplicate, reorder, delay=Nms
 	CorruptMode  CorruptMode   `json:"corrupt_mode,omitempty"`  // flip, zero, trunc
 	Target       string        `json:"target,omitempty"`        // optional volume/file path for corrupt
+	BatchSize    int           `json:"batch_size,omitempty"`    // for batch
+	Order        string        `json:"order,omitempty"`         // for order: reverse, shuffle, late
 }
 
 // Schedule is a compact deterministic fault schedule.
@@ -54,6 +56,8 @@ type Schedule struct {
 // String formats the schedule in the canonical 1-line grammar:
 //
 //	seed=42 | kill=redis@3+2 term=api@5+1 pause=worker@4~2000ms partition=db/api@2-5 proxy=api:timeout@4 corrupt=db@6:flip
+//
+// batch=N and order=reverse|shuffle|late vary the workload instead, and have no step.
 func (s Schedule) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "seed=%d |", s.Seed)
@@ -89,6 +93,10 @@ func (a FaultAction) String() string {
 			return fmt.Sprintf("corrupt=%s@%d:%s:%s", a.Service, a.Step, a.CorruptMode, a.Target)
 		}
 		return fmt.Sprintf("corrupt=%s@%d:%s", a.Service, a.Step, a.CorruptMode)
+	case KindBatch:
+		return fmt.Sprintf("batch=%d", a.BatchSize)
+	case KindOrder:
+		return "order=" + a.Order
 	default:
 		return fmt.Sprintf("%s=%s@%d", a.Kind, a.Service, a.Step)
 	}
@@ -145,6 +153,8 @@ func ParseFaultAction(tok string) (FaultAction, error) {
 	}
 	kind := FaultKind(strings.ToLower(kindStr))
 	switch kind {
+	case KindBatch, KindOrder:
+		return parseVariation(kind, spec, tok)
 	case KindKill, KindTerm:
 		svc, rest, ok := strings.Cut(spec, "@")
 		if !ok || svc == "" || rest == "" {
@@ -298,8 +308,8 @@ func validateProxyFaultSpec(spec string) error {
 	}
 }
 
-// GenerateSchedule deterministically generates a randomized fault schedule from
-// cfg and seed, omitting any fault kinds listed in excludeKinds.
+// GenerateSchedule deterministically generates a randomized schedule of faults
+// and workload variations from cfg and seed, omitting any fault kinds listed in excludeKinds.
 func GenerateSchedule(cfg *ComposeConfig, seed int64, excludeKinds []string) Schedule {
 	sched := Schedule{Seed: seed}
 	if cfg == nil {
@@ -345,8 +355,21 @@ func GenerateSchedule(cfg *ComposeConfig, seed int64, excludeKinds []string) Sch
 	if len(corruptTargets) > 0 && !excluded[KindCorrupt] {
 		available = append(available, KindCorrupt)
 	}
+
+	rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15))
+	sched.Actions = generateVariation(cfg.Workload, excluded, rng)
 	if len(available) == 0 {
 		return sched
+	}
+	if len(sched.Actions) > 0 {
+		// A third of the schedules only vary the workload, a third only inject
+		// faults, and the rest do both.
+		switch rng.IntN(3) {
+		case 0:
+			return sched
+		case 1:
+			sched.Actions = nil
+		}
 	}
 
 	steps := cfg.Workload.Steps
@@ -358,7 +381,6 @@ func GenerateSchedule(cfg *ComposeConfig, seed int64, excludeKinds []string) Sch
 		maxFaults = 3
 	}
 
-	rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15))
 	numFaults := 1 + rng.IntN(maxFaults)
 
 	proxyFaultChoices := []string{

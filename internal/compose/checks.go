@@ -69,6 +69,9 @@ func runWorkloadScripts(ctx context.Context, env RunEnv, serial, parallel []stri
 	var failures []CheckFailure
 	record := func(script, out string, err error) {
 		parseOutcomesFromStdout(out, env)
+		for _, v := range reportedViolations(out) {
+			failures = append(failures, CheckFailure{Kind: "outcome", Name: filepath.Base(script), Message: v, Output: out})
+		}
 		if err != nil {
 			failures = append(failures, CheckFailure{
 				Kind:    "workload",
@@ -507,7 +510,15 @@ func execScript(ctx context.Context, scriptPath string, env RunEnv) (string, err
 
 func buildScriptEnv(env RunEnv) []string {
 	base := os.Environ()
+	batchSize, order := env.Schedule.variation()
+	if env.Config != nil {
+		batchSize, order = effectiveVariation(env.Config, env.Schedule)
+	}
 	extra := []string{
+		"KAVACH_SEED=" + strconv.FormatInt(env.Schedule.Seed, 10),
+		"KAVACH_BATCH_SIZE=" + strconv.Itoa(max(batchSize, 1)),
+		"KAVACH_ORDER=" + order,
+		"KAVACH_BATCH_DIR=" + env.BatchDir,
 		"KAVACH_RUN_ID=" + env.RunID,
 		"KAVACH_STEP=" + strconv.Itoa(env.Step),
 		"KAVACH_WORKLOAD_STEP=" + strconv.Itoa(env.Step),
@@ -581,6 +592,18 @@ func parseOutcomesFromStdout(out string, env RunEnv) {
 			_ = env.RecordUnknown(strings.TrimPrefix(line, "KAVACH_UNKNOWN="))
 		}
 	}
+}
+
+// reportedViolations returns the KAVACH_VIOLATION= lines of a workload script:
+// a check of its own that failed, as opposed to the script itself failing.
+func reportedViolations(out string) []string {
+	var msgs []string
+	for _, line := range strings.Split(out, "\n") {
+		if msg, ok := strings.CutPrefix(strings.TrimSpace(line), "KAVACH_VIOLATION="); ok {
+			msgs = append(msgs, msg)
+		}
+	}
+	return msgs
 }
 
 func collectOutcomes(ackedPath, failedPath, unknownPath string) OutcomeSummary {

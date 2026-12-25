@@ -99,6 +99,9 @@ func climbSeedFromCandidate(c exploreCandidate, hops int) climbSeed {
 	}
 }
 
+// climbPickTries bounds the search for a child that has not run yet.
+const climbPickTries = 8
+
 func (er *exploreRunner) runClimbPhase(phase1Seeds []scoredClimbSeed) error {
 	climbStats := &ClimbStats{Target: er.target}
 	var pool SeedPool[climbSeed]
@@ -152,8 +155,11 @@ func (er *exploreRunner) runClimbPhase(phase1Seeds []scoredClimbSeed) error {
 
 		batch := make([]exploreCandidate, 0, batchSize)
 		for b := 0; b < batchSize; b++ {
-			if child, ok := pickClimbChild(parent, parentStreams, er.rng); ok {
-				batch = append(batch, child)
+			for try := 0; try < climbPickTries; try++ {
+				if child, ok := pickClimbChild(parent, parentStreams, er.rng); ok && er.schedules.add(child) {
+					batch = append(batch, child)
+					break
+				}
 			}
 		}
 		if len(batch) == 0 {

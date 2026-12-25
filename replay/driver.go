@@ -23,7 +23,12 @@ import (
 )
 
 // StepTimeout bounds each step of a replay in a host process (SPEC.md §9.5).
-var StepTimeout = 10 * time.Second
+var StepTimeout = defaultStepTimeout
+
+const defaultStepTimeout = 10 * time.Second
+
+// stepTimeoutEnv tells a host the limit when it is not the default.
+const stepTimeoutEnv = "KAVACH_STEP_TIMEOUT"
 
 const maxRandRequest = 16 << 20
 
@@ -367,7 +372,7 @@ func hostEnviron(genesis []journal.Fact) []string {
 	named := map[string]bool{}
 	for _, f := range genesis {
 		name, ok := strings.CutPrefix(f.Key, "env.")
-		if !ok || name == "" || strings.Contains(name, "=") || name == "KAVACH_HOST" {
+		if !ok || name == "" || strings.Contains(name, "=") || name == "KAVACH_HOST" || name == stepTimeoutEnv {
 			continue
 		}
 		named[name] = true
@@ -386,6 +391,9 @@ func hostEnviron(genesis []journal.Fact) []string {
 		}
 	}
 	env = append(env, "KAVACH_HOST=1")
+	if StepTimeout != defaultStepTimeout {
+		env = append(env, stepTimeoutEnv+"="+StepTimeout.String())
+	}
 	return env
 }
 
@@ -642,6 +650,9 @@ func (h *host) Handle(env kavach.Env, in kavach.Input) error {
 		case "done":
 			return h.finish(m)
 		case "emit", "clock", "rand", "gateway", "config":
+		case "fatal":
+			h.broken = true
+			panic(hostFailure{fmt.Errorf("host cannot continue: %s", m.Message)})
 		default:
 			h.broken = true
 			panic(hostFailure{fmt.Errorf("host sent %q during a step", m.T)})

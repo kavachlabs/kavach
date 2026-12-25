@@ -755,7 +755,7 @@ func renderDiffMulti(m *DiffMultiJSON, format, binOverride string) (string, erro
 }
 
 func renderComposeExplore(c *ComposeJSON, format string) (string, error) {
-	passed := c.BaselinePassed && len(c.Findings) == 0
+	passed := c.Passed()
 	var commands []string
 	for _, f := range c.Findings {
 		if dir := c.ReproDirs[f.ID]; dir != "" {
@@ -768,7 +768,9 @@ func renderComposeExplore(c *ComposeJSON, format string) (string, error) {
 	switch format {
 	case FormatIssue:
 		title := fmt.Sprintf("[kavach compose] %d failure(s) discovered under Docker Compose fault exploration", len(c.Findings))
-		if !c.BaselinePassed {
+		if len(c.Findings) == 0 && len(c.Inconclusive) > 0 {
+			title = fmt.Sprintf("[kavach compose] %d inconclusive run(s): the workload did not finish", len(c.Inconclusive))
+		} else if !c.BaselinePassed {
 			title = "[kavach compose] Baseline check failed before fault injection"
 		} else if len(c.Findings) == 0 {
 			title = fmt.Sprintf("[kavach compose] 0 failures across %d fault trial(s)", c.TrialsRun)
@@ -781,6 +783,9 @@ func renderComposeExplore(c *ComposeJSON, format string) (string, error) {
 		if !passed {
 			badge = "❌ FAILURES FOUND"
 		}
+		if len(c.Findings) == 0 && len(c.Inconclusive) > 0 {
+			badge = "⚠️ INCONCLUSIVE"
+		}
 		fmt.Fprintf(&b, "### %s — Kavach Compose Exploration (`kavach compose`)\n\n", badge)
 	default:
 		b.WriteString("## Kavach Compose Exploration (`kavach compose`)\n\n")
@@ -788,7 +793,8 @@ func renderComposeExplore(c *ComposeJSON, format string) (string, error) {
 
 	fmt.Fprintf(&b, "- **Baseline Passed**: `%v`\n", c.BaselinePassed)
 	fmt.Fprintf(&b, "- **Trials Run**: %d\n", c.TrialsRun)
-	fmt.Fprintf(&b, "- **Findings**: %d\n\n", len(c.Findings))
+	fmt.Fprintf(&b, "- **Findings**: %d\n", len(c.Findings))
+	fmt.Fprintf(&b, "- **Inconclusive**: %d\n\n", len(c.Inconclusive))
 
 	if !c.BaselinePassed && c.BaselineResult != nil && len(c.BaselineResult.Failures) > 0 {
 		b.WriteString("### Baseline Failures\n\n")
@@ -825,13 +831,25 @@ func renderComposeExplore(c *ComposeJSON, format string) (string, error) {
 		b.WriteByte('\n')
 	}
 
+	if len(c.Inconclusive) > 0 {
+		b.WriteString("### Inconclusive\n\nThe workload died in these runs, so their checks prove nothing.\n\n")
+		for _, r := range c.Inconclusive {
+			msg := ""
+			if len(r.Failures) > 0 {
+				msg = fmt.Sprintf(": %s: %s", r.Failures[0].Name, r.Failures[0].Message)
+			}
+			fmt.Fprintf(&b, "- `%s`%s\n", r.Schedule.String(), msg)
+		}
+		b.WriteByte('\n')
+	}
+
 	md := b.String()
 	if format == FormatJSON {
 		norm := NormalizedReport{
 			Kind:     KindCompose,
 			Title:    "Kavach Compose Exploration",
 			Passed:   passed,
-			Summary:  fmt.Sprintf("baseline_passed=%v, trials=%d, findings=%d", c.BaselinePassed, c.TrialsRun, len(c.Findings)),
+			Summary:  fmt.Sprintf("baseline_passed=%v, trials=%d, findings=%d, inconclusive=%d", c.BaselinePassed, c.TrialsRun, len(c.Findings), len(c.Inconclusive)),
 			Commands: commands,
 			Markdown: md,
 		}
@@ -845,21 +863,24 @@ func renderComposeRun(r *ComposeRunJSON, format string) (string, error) {
 	schedStr := r.Schedule.String()
 	cmd := fmt.Sprintf("kavach compose run --schedule %q", schedStr)
 
+	status, badge := passFailLabel(r.Passed), "✅ PASS"
+	if r.Inconclusive {
+		status, badge = "INCONCLUSIVE (the workload did not finish)", "⚠️ INCONCLUSIVE"
+	} else if !r.Passed {
+		badge = "❌ FAILED"
+	}
+
 	var b strings.Builder
 	switch format {
 	case FormatIssue:
-		fmt.Fprintf(&b, "# [kavach compose run] Schedule `%s` %s\n\n", schedStr, passFailLabel(r.Passed))
+		fmt.Fprintf(&b, "# [kavach compose run] Schedule `%s` %s\n\n", schedStr, status)
 		b.WriteString("> **Source**: Black-box Docker Compose schedule execution (`kavach compose run`).\n\n")
 	case FormatPR:
-		badge := "✅ PASS"
-		if !r.Passed {
-			badge = "❌ FAILED"
-		}
 		fmt.Fprintf(&b, "### %s — Kavach Compose Run\n\n", badge)
 	default:
 		b.WriteString("## Kavach Compose Schedule Run\n\n")
 	}
-	fmt.Fprintf(&b, "- **Status**: %s\n", passFailLabel(r.Passed))
+	fmt.Fprintf(&b, "- **Status**: %s\n", status)
 	fmt.Fprintf(&b, "- **Schedule**: `%s`\n", orNA(schedStr))
 	fmt.Fprintf(&b, "- **Outcomes**: acked=%d, failed=%d, unknown=%d\n\n",
 		len(r.Outcomes.Acked), len(r.Outcomes.Failed), len(r.Outcomes.Unknown))
@@ -878,7 +899,7 @@ func renderComposeRun(r *ComposeRunJSON, format string) (string, error) {
 			Kind:     KindCompose,
 			Title:    "Kavach Compose Run",
 			Passed:   r.Passed,
-			Summary:  fmt.Sprintf("schedule=%s passed=%v failures=%d", schedStr, r.Passed, len(r.Failures)),
+			Summary:  fmt.Sprintf("schedule=%s passed=%v inconclusive=%v failures=%d", schedStr, r.Passed, r.Inconclusive, len(r.Failures)),
 			Commands: []string{cmd},
 			Markdown: md,
 		}

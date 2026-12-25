@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -288,7 +287,7 @@ func checkContractWithOptions(dir, oldBin, newBin string, noVariants bool, save 
 	o := contract.CheckOptions{
 		New:               wrapSave(newRun, "replay-new.json"),
 		NoVariants:        noVariants,
-		Parallel:          runtime.NumCPU(),
+		Parallel:          hostParallelism(oldBin, newBin),
 		Build:             newBin,
 		StrictEffectOrder: extra.StrictEffectOrder,
 		RebaseTimestamps:  extra.RebaseTimestamps,

@@ -62,6 +62,14 @@ func ExportNativeRepro(outDir string, cfg *ComposeConfig, finding Finding) (stri
 	b.WriteString("export KAVACH_FAILED=\"$TMP_OUTCOMES/failed.txt\"\n")
 	b.WriteString("export KAVACH_UNKNOWN=\"$TMP_OUTCOMES/unknown.txt\"\n")
 	b.WriteString(": > \"$KAVACH_ACKED\"\n: > \"$KAVACH_FAILED\"\n: > \"$KAVACH_UNKNOWN\"\n\n")
+	if cfg.Workload.Events != "" {
+		if err := writeBatches(filepath.Join(outDir, "batches"), cfg, sched); err != nil {
+			return "", err
+		}
+		b.WriteString("export KAVACH_BATCH_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)/batches\"\n")
+	}
+	batchSize, order := effectiveVariation(cfg, sched)
+	fmt.Fprintf(&b, "export KAVACH_SEED=%d KAVACH_BATCH_SIZE=%d KAVACH_ORDER=%s\n\n", sched.Seed, batchSize, order)
 	b.WriteString("cleanup() {\n  $DC down -v --remove-orphans >/dev/null 2>&1 || true\n  rm -rf \"$TMP_OUTCOMES\"\n}\ntrap cleanup EXIT\n\n")
 	b.WriteString("echo \"==> Starting compose stack\"\n")
 	b.WriteString("$DC up -d --wait --remove-orphans\n\n")
@@ -85,6 +93,7 @@ func ExportNativeRepro(outDir string, cfg *ComposeConfig, finding Finding) (stri
 	}
 	var recs []pendingRec
 
+	requests := orderedRequests(cfg, sched)
 	b.WriteString("echo \"==> Replaying fault schedule\"\n")
 	for step := 1; step <= totalSteps; step++ {
 		fmt.Fprintf(&b, "# --- Step %d ---\n", step)
@@ -140,8 +149,8 @@ func ExportNativeRepro(outDir string, cfg *ComposeConfig, finding Finding) (stri
 					step, act.Service, act.ProxyFault)
 			}
 		}
-		if step <= len(cfg.Workload.HTTPRequests) {
-			st := cfg.Workload.HTTPRequests[step-1]
+		if step <= len(requests) {
+			st := requests[step-1]
 			target := cfg.Workload.HTTPTarget
 			if target == "" {
 				target = "http://127.0.0.1:8080"

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -349,7 +348,7 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 		KnownFindingsPath: p.KnownFindingsPath,
 		NoShrink:          p.NoShrink,
 		ShrinkFields:      p.ShrinkFields,
-		Parallel:          runtime.NumCPU(),
+		Parallel:          hostParallelism(p.Bin),
 		FixtureNames:      p.Capsules,
 		Climb:             p.Climb,
 		ClimbBudget:       p.ClimbBudget,
@@ -396,6 +395,7 @@ func exploreJSONPayload(rep *replay.ExploreReport, bin string, capsules []string
 		"seed":                  rep.Seed,
 		"budget":                rep.Budget,
 		"schedules_run":         rep.SchedulesRun,
+		"schedules_skipped":     rep.SchedulesSkipped,
 		"capsules_scanned":      rep.CapsulesScanned,
 		"unique_findings":       rep.UniqueFindings,
 		"new_findings":          rep.NewFindings,

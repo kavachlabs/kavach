@@ -128,7 +128,7 @@ func TestExploreCLINoFlagsLedgerBaselineRegression(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &m); err != nil {
 		t.Fatalf("unmarshal json: %v\n%s", err, out)
 	}
-	if m["passed"] != false || m["schedules_run"] != 64.0 || m["unique_findings"] != 1.0 || m["total_failures"] != 54.0 {
+	if m["passed"] != false || m["schedules_run"] != 64.0 || m["unique_findings"] != 1.0 || m["schedules_skipped"] != 27.0 || m["total_failures"] != 51.0 {
 		t.Fatalf("unexpected null-amount explore baseline summary: %s", out)
 	}
 	for _, newField := range []string{"climb", "coverage", "uncovered_handlers", "warnings"} {
@@ -138,7 +138,7 @@ func TestExploreCLINoFlagsLedgerBaselineRegression(t *testing.T) {
 	}
 	findings := m["findings"].([]any)
 	f0 := findings[0].(map[string]any)
-	if f0["verdict"] != "still_failing@1" || f0["hit_count"] != 54.0 || f0["shrunk"] != true {
+	if f0["verdict"] != "still_failing@1" || f0["hit_count"] != 51.0 || f0["shrunk"] != true {
 		t.Fatalf("unexpected finding[0] on null-amount.kavach: %v", f0)
 	}
 	if _, hasHops := f0["hops"]; hasHops {
