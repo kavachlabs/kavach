@@ -143,7 +143,11 @@ func (er *exploreRunner) runClimbPhase(phase1Seeds []scoredClimbSeed) error {
 		parentStreams, cached := streamCache[parent.journal]
 		if !cached {
 			if _, _, pSteps, pErr := variantSource(parent.journal); pErr == nil && len(pSteps) > 0 {
-				parentStreams = buildExploreStreamsWithOpts(parent.journal, parent.fixture, pSteps, er.excluded, max(er.budget, er.climbBudget), er.rng, false, true)
+				parentStreams = buildExploreStreamsWithOpts(parent.journal, parent.fixture, pSteps, er.excluded, max(er.budget, er.climbBudget), er.rng, false, true, exploreStreamExtras{
+					vocab:          er.opts.Vocab,
+					vocabAddFields: er.opts.VocabAddFields,
+					faultTargets:   er.opts.FaultTargets,
+				})
 				parentStreams = er.dropUnreadableBatches(parentStreams)
 			}
 			streamCache[parent.journal] = parentStreams

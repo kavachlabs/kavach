@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -8,6 +9,12 @@ import (
 
 	"github.com/kavachlabs/kavach/journal"
 )
+
+type exploreStreamExtras struct {
+	vocab          map[string][]json.RawMessage
+	vocabAddFields map[string]json.RawMessage
+	faultTargets   []ExploreFaultTarget
+}
 
 type exploreCandidate struct {
 	fixture        string
@@ -43,7 +50,11 @@ func bundleToExploreCandidate(fxName, kind, domain string, origStepsLen int, b v
 	}
 }
 
-func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []*step, excluded map[string]bool, budget int, rng *rand.Rand, includeCompound, keepPerKindTail bool) [][]exploreCandidate {
+func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []*step, excluded map[string]bool, budget int, rng *rand.Rand, includeCompound, keepPerKindTail bool, extras ...exploreStreamExtras) [][]exploreCandidate {
+	var ext exploreStreamExtras
+	if len(extras) > 0 {
+		ext = extras[0]
+	}
 	if len(origSteps) == 0 {
 		return nil
 	}
@@ -70,6 +81,8 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 			ExcludeKinds:           exclSlice,
 			IncludeAmbiguousCommit: true,
 			IncludeStaleReads:      true,
+			Vocab:                  ext.vocab,
+			VocabAddFields:         ext.vocabAddFields,
 		}); err == nil && len(ivs) > 0 {
 			incStream := make([]exploreCandidate, 0, len(ivs))
 			for _, vj := range ivs {
@@ -105,7 +118,7 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 	// also run before batch_commit_advance, which merges single-record polls
 	// too: a bug caused by framing or order alone is then reported as such
 	// rather than as a commit fault.
-	perKind := perKindExploreStreams(j, fxName, snap, env, origSteps, excluded, exclSlice, keepPerKindTail)
+	perKind := perKindExploreStreams(j, fxName, snap, env, origSteps, excluded, exclSlice, keepPerKindTail, ext)
 	streams = append(streams, batchFramingStreams(j.Header.Meta, snap, env, fxName, origSteps, excluded, bundleLimit)...)
 	if moves := perKind[KindMove]; len(moves) > 0 {
 		streams = append(streams, moves)
@@ -129,6 +142,7 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 			for _, b := range schBundles {
 				schStream = append(schStream, bundleToExploreCandidate(fxName, KindSchrodingerFault, RetryDomainInProcess, len(origSteps), b))
 			}
+			schStream = prioritizeByFaultTargets(schStream, ext.faultTargets)
 			streams = append(streams, schStream)
 		}
 	}
@@ -150,6 +164,7 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 					gwCore = append(gwCore, ec)
 				}
 			}
+			gwCore = prioritizeByFaultTargets(gwCore, ext.faultTargets)
 			if len(gwCore) > 0 {
 				streams = append(streams, gwCore)
 			}
@@ -180,7 +195,7 @@ func buildExploreStreamsWithOpts(j *journal.Journal, fxName string, origSteps []
 
 // perKindExploreStreams mutates every step in turn, last step first, and groups
 // the results by mutation kind.
-func perKindExploreStreams(j *journal.Journal, fxName string, snap, env *journal.Record, origSteps []*step, excluded map[string]bool, exclSlice []string, keepPerKindTail bool) map[string][]exploreCandidate {
+func perKindExploreStreams(j *journal.Journal, fxName string, snap, env *journal.Record, origSteps []*step, excluded map[string]bool, exclSlice []string, keepPerKindTail bool, ext exploreStreamExtras) map[string][]exploreCandidate {
 	origBase := make([]vstep, len(origSteps))
 	for i, st := range origSteps {
 		origBase[i] = vstep{input: st.input.Clone(), reads: cloneRecordsSlice(st.reads)}
@@ -192,8 +207,13 @@ func perKindExploreStreams(j *journal.Journal, fxName string, snap, env *journal
 		IncludeAmbiguousCommit: true,
 		IncludeStaleReads:      true,
 	}
+	mopts := mutationOpts{
+		signPreserving: false,
+		vocab:          ext.vocab,
+		vocabAddFields: ext.vocabAddFields,
+	}
 	for k := len(origSteps) - 1; k >= 0; k-- {
-		classes, activeKinds := candidatesFiltered(origSteps, k, mutationOpts{signPreserving: false}, excluded, fopts)
+		classes, activeKinds := candidatesFiltered(origSteps, k, mopts, excluded, fopts)
 		prefixBase := computeStepBaseline(origSteps, 0, k+1, -1)
 		for ci, kind := range activeKinds {
 			if kind == KindGatewayFault || len(classes[ci]) == 0 {
@@ -238,6 +258,38 @@ func perKindExploreStreams(j *journal.Journal, fxName string, snap, env *journal
 		}
 	}
 	return perKind
+}
+
+func prioritizeByFaultTargets(stream []exploreCandidate, targets []ExploreFaultTarget) []exploreCandidate {
+	if len(stream) <= 1 || len(targets) == 0 {
+		return stream
+	}
+	var prioritized, rest []exploreCandidate
+	for _, c := range stream {
+		low := strings.ToLower(c.mutation)
+		matched := false
+		for _, t := range targets {
+			gw := strings.ToLower(strings.TrimSpace(t.Gateway))
+			if gw == "" {
+				continue
+			}
+			if strings.Contains(low, gw) {
+				if t.GatewayOpIndex <= 0 || strings.Contains(low, fmt.Sprintf("#%d", t.GatewayOpIndex)) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			prioritized = append(prioritized, c)
+		} else {
+			rest = append(rest, c)
+		}
+	}
+	if len(prioritized) == 0 {
+		return stream
+	}
+	return append(prioritized, rest...)
 }
 
 func buildSeededCompoundCandidates(

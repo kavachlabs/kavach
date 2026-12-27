@@ -8,6 +8,18 @@ import (
 	"github.com/kavachlabs/kavach/internal/scanutil"
 )
 
+func addEdgeWithProv(spec *Spec, nodeSet, edgeSet map[string]bool, from, to, kind, label, prov string) {
+	if from == "" || to == "" || !nodeSet[from] || !nodeSet[to] || from == to {
+		return
+	}
+	key := from + "\x00" + to + "\x00" + kind
+	if edgeSet[key] {
+		return
+	}
+	edgeSet[key] = true
+	spec.Edges = append(spec.Edges, Edge{From: from, To: to, Kind: kind, Label: label, Auto: true, Provenance: prov})
+}
+
 func buildAutoSpec(sd *autoScanData, opts AutoOptions) *Spec {
 	title := opts.Title
 	if title == "" {
@@ -39,15 +51,10 @@ func buildAutoSpec(sd *autoScanData, opts AutoOptions) *Spec {
 
 	edgeSet := map[string]bool{}
 	addEdge := func(from, to, kind, label string) {
-		if from == "" || to == "" || !nodeSet[from] || !nodeSet[to] || from == to {
-			return
-		}
-		key := from + "\x00" + to + "\x00" + kind
-		if edgeSet[key] {
-			return
-		}
-		edgeSet[key] = true
-		spec.Edges = append(spec.Edges, Edge{From: from, To: to, Kind: kind, Label: label, Auto: true})
+		addEdgeWithProv(spec, nodeSet, edgeSet, from, to, kind, label, "EXTRACTED")
+	}
+	addEdgeProv := func(from, to, kind, label, prov string) {
+		addEdgeWithProv(spec, nodeSet, edgeSet, from, to, kind, label, prov)
 	}
 
 	// 1. Entrypoint nodes (cap at 12 for crisp canvas readability).
@@ -263,25 +270,29 @@ func buildAutoSpec(sd *autoScanData, opts AutoOptions) *Spec {
 		if h.id == "" {
 			continue
 		}
+		prov := "EXTRACTED"
+		if h.viaInferred {
+			prov = "INFERRED"
+		}
 		if h.readsDB {
-			addEdge(h.id, "gw_postgres", "reads", "SQL")
+			addEdgeProv(h.id, "gw_postgres", "reads", "SQL", prov)
 			gwConnected["gw_postgres"] = true
 		}
 		if h.writesDB {
-			addEdge(h.id, "gw_postgres", "writes", "SQL")
+			addEdgeProv(h.id, "gw_postgres", "writes", "SQL", prov)
 			gwConnected["gw_postgres"] = true
 			connectSink(h.id, "pg:exec")
 		}
 		if h.usesRedis {
-			addEdge(h.id, "gw_redis", "reads", "Redis")
+			addEdgeProv(h.id, "gw_redis", "reads", "Redis", prov)
 			gwConnected["gw_redis"] = true
 		}
 		if h.usesHTTP {
-			addEdge(h.id, "gw_http", "calls", "HTTP")
+			addEdgeProv(h.id, "gw_http", "calls", "HTTP", prov)
 			gwConnected["gw_http"] = true
 		}
 		if h.usesKafkaP {
-			addEdge(h.id, "gw_kafka", "writes", "Kafka")
+			addEdgeProv(h.id, "gw_kafka", "writes", "Kafka", prov)
 			gwConnected["gw_kafka"] = true
 			for _, t := range h.topics {
 				connectSink(h.id, "kafka:"+t)
@@ -290,7 +301,7 @@ func buildAutoSpec(sd *autoScanData, opts AutoOptions) *Spec {
 		if h.usesQueue {
 			for _, gwid := range []string{"gw_queue", "gw_nats", "gw_rabbitmq"} {
 				if nodeSet[gwid] {
-					addEdge(h.id, gwid, "writes", "Queue")
+					addEdgeProv(h.id, gwid, "writes", "Queue", prov)
 					gwConnected[gwid] = true
 				}
 			}

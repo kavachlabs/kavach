@@ -35,7 +35,7 @@ func fieldMutationsWith(base []vstep, k int, opts mutationOpts) []candidate {
 			return false
 		}
 		var ms []fieldMutation
-		for _, v := range fieldReplacementsWith(rawVal, seen[path], skipNear, opts) {
+		for _, v := range fieldReplacementsForPath(path, rawVal, seen[path], skipNear, opts) {
 			ms = append(ms, fieldMutation{
 				desc: fmt.Sprintf("%q %s → %s", path, rawVal, v),
 				data: setAtPath(root, segs, rawNode(v)).encode(),
@@ -123,6 +123,48 @@ func fieldMutationsWith(base []vstep, k int, opts mutationOpts) []candidate {
 					desc: fmt.Sprintf("%q: %s added", fullPath, v),
 					data: addFieldAtPath(root, segs, key, rawNode(v)).encode(),
 				}})
+			}
+			// Also seed absent optional fields discovered statically from AST (depth 0 root object).
+			// Prioritize same-struct optional siblings of fields already present in this object.
+			if depth == 0 && len(opts.vocabAddFields) > 0 && added < 2 {
+				var candKeys []string
+				seenCand := map[string]bool{}
+				if len(opts.vocabFieldSiblings) > 0 {
+					for _, f := range n.fields {
+						for _, sib := range opts.vocabFieldSiblings[normalizeKeySegment(f.key)] {
+							if !present[sib] && !seenCand[sib] {
+								if _, ok := opts.vocabAddFields[sib]; ok {
+									seenCand[sib] = true
+									candKeys = append(candKeys, sib)
+								}
+							}
+						}
+					}
+				}
+				for _, key := range sortedRawMapKeys(opts.vocabAddFields) {
+					if !present[key] && !seenCand[key] {
+						seenCand[key] = true
+						candKeys = append(candKeys, key)
+					}
+				}
+				for _, key := range candKeys {
+					if added >= 2 {
+						break
+					}
+					fullPath := joinFieldPath(path, key)
+					if IsMetadataKey(fullPath) {
+						continue
+					}
+					v := opts.vocabAddFields[key]
+					if len(v) == 0 {
+						continue
+					}
+					added++
+					semanticPerKey = append(semanticPerKey, []fieldMutation{{
+						desc: fmt.Sprintf("%q: %s added (ast)", fullPath, v),
+						data: addFieldAtPath(root, segs, key, rawNode(v)).encode(),
+					}})
+				}
 			}
 			if depth > 0 && parentLen > 1 && containerHasSemanticLeaf(n, path, depth) {
 				semanticPerKey = append(semanticPerKey, []fieldMutation{{
@@ -229,7 +271,7 @@ func pairMutationsWith(base []vstep, k int, opts mutationOpts) []candidate {
 			if isStr && intraShared[s] {
 				return
 			}
-			leafList = append(leafList, leafTarget{segs: segs, path: path, val: rawVal, reps: fieldReplacementsWith(rawVal, seen[path], isStr && crossHandles[s], opts)})
+			leafList = append(leafList, leafTarget{segs: segs, path: path, val: rawVal, reps: fieldReplacementsForPath(path, rawVal, seen[path], isStr && crossHandles[s], opts)})
 		}
 	}
 	collect(root, nil, "", 0)
@@ -381,13 +423,80 @@ func seenReplacementsOnly(val json.RawMessage, others []json.RawMessage) []json.
 }
 
 func fieldReplacementsWith(val json.RawMessage, others []json.RawMessage, skipStringNearby bool, opts mutationOpts) []json.RawMessage {
+	return fieldReplacementsForPath("", val, others, skipStringNearby, opts)
+}
+
+func fieldReplacementsForPath(path string, val json.RawMessage, others []json.RawMessage, skipStringNearby bool, opts mutationOpts) []json.RawMessage {
 	out := seenReplacementsOnly(val, others)
+	if len(opts.vocab) > 0 && path != "" {
+		added := 0
+		for _, v := range lookupVocabForPath(path, opts.vocab) {
+			if !sameJSONType(v, val) {
+				continue
+			}
+			if !bytes.Equal(v, val) && !containsRaw(out, v) {
+				out = append(out, v)
+				added++
+				if added >= 4 {
+					break
+				}
+			}
+		}
+	}
 	for _, v := range nearbyWith(val, skipStringNearby, opts) {
 		if !bytes.Equal(v, val) && !containsRaw(out, v) {
 			out = append(out, v)
 		}
 	}
 	return out
+}
+
+func lookupVocabForPath(path string, vocab map[string][]json.RawMessage) []json.RawMessage {
+	if vs, ok := vocab[path]; ok && len(vs) > 0 {
+		return vs
+	}
+	leaf := path
+	if i := strings.LastIndexByte(leaf, '.'); i >= 0 {
+		leaf = leaf[i+1:]
+	}
+	if i := strings.IndexByte(leaf, '['); i >= 0 {
+		leaf = leaf[:i]
+	}
+	if vs, ok := vocab[leaf]; ok && len(vs) > 0 {
+		return vs
+	}
+	norm := normalizeKeySegment(leaf)
+	if vs, ok := vocab[norm]; ok && len(vs) > 0 {
+		return vs
+	}
+	return nil
+}
+
+func sameJSONType(a, b json.RawMessage) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	if a[0] == '"' || b[0] == '"' {
+		return a[0] == '"' && b[0] == '"'
+	}
+	if (a[0] == 't' || a[0] == 'f') || (b[0] == 't' || b[0] == 'f') {
+		return (a[0] == 't' || a[0] == 'f') && (b[0] == 't' || b[0] == 'f')
+	}
+	return (a[0] >= '0' && a[0] <= '9' || a[0] == '-') && (b[0] >= '0' && b[0] <= '9' || b[0] == '-')
+}
+
+func sortedRawMapKeys(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	// deterministic insertion order without importing sort (simple insertion sort for small maps)
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	return keys
 }
 
 func elemReplacementsWith(elems []json.RawMessage, ei int, others, recent []json.RawMessage, skipStringNearby bool, opts mutationOpts) (same, cross, near []json.RawMessage) {

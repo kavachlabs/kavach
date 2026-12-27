@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -32,7 +33,10 @@ type candidate struct {
 }
 
 type mutationOpts struct {
-	signPreserving bool
+	signPreserving     bool
+	vocab              map[string][]json.RawMessage
+	vocabAddFields     map[string]json.RawMessage
+	vocabFieldSiblings map[string][]string
 }
 
 const (
@@ -127,6 +131,16 @@ type VariantOptions struct {
 	ExcludeKinds           []string
 	IncludeAmbiguousCommit bool
 	IncludeStaleReads      bool
+	// Vocab optionally seeds field mutations with deterministically extracted
+	// AST domain literals (field name/path -> JSON replacement values), closing
+	// the closed-world blind spot on short recordings.
+	Vocab map[string][]json.RawMessage
+	// VocabAddFields optionally seeds absent optional JSON object fields
+	// discovered statically (e.g. struct fields checked in handler branches).
+	VocabAddFields map[string]json.RawMessage
+	// VocabFieldSiblings maps present JSON field names to same-struct optional
+	// fields so absent-field additions prioritize the matching handler schema.
+	VocabFieldSiblings map[string][]string
 }
 
 // Variants derives perturbed versions of the incident recorded in j.
@@ -157,7 +171,12 @@ func VariantsWithOptions(j *journal.Journal, opts VariantOptions) ([]*journal.Jo
 		IncludeAmbiguousCommit: opts.IncludeAmbiguousCommit,
 		IncludeStaleReads:      opts.IncludeStaleReads,
 	}
-	classes, activeKinds := candidatesFiltered(steps, k, mutationOpts{}, excluded, fopts)
+	mopts := mutationOpts{
+		vocab:              opts.Vocab,
+		vocabAddFields:     opts.VocabAddFields,
+		vocabFieldSiblings: opts.VocabFieldSiblings,
+	}
+	classes, activeKinds := candidatesFiltered(steps, k, mopts, excluded, fopts)
 	if len(classes) == 0 {
 		return nil, nil
 	}

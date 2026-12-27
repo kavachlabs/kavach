@@ -30,6 +30,10 @@ const (
 	VerdictReorderedEffects = "reordered_effects"
 	// StatusReorderedEffects is the typed Status equivalent of VerdictReorderedEffects.
 	StatusReorderedEffects Status = VerdictReorderedEffects
+	// StatusUncoveredPatchBranch: the recorded incident and variants passed, but
+	// at least one edited AST branch from the PR diff received 0 runtime hits
+	// under subprocess coverage, so VerifyWith refuses to stamp the fix fixed.
+	StatusUncoveredPatchBranch Status = "uncovered_patch_branch"
 )
 
 // DefaultMinVariants is the number of variants a fix must pass.
@@ -94,6 +98,18 @@ type VerifyOptions struct {
 	// against ReorderedEffects (in addition to any declarative rules wired
 	// from kconfig.InvariantRule once KindCausalOrder lands).
 	CausalOrderRules []CausalOrderRule
+	// Vocab optionally seeds incident variant field mutations with AST-extracted
+	// domain literals (closing the closed-world blind spot on short recordings).
+	Vocab map[string][]json.RawMessage
+	// VocabAddFields optionally seeds absent optional JSON object fields
+	// discovered statically (e.g. struct fields checked in handler branches).
+	VocabAddFields     map[string]json.RawMessage
+	VocabFieldSiblings map[string][]string
+	// Coverage and PatchBranches optionally enforce the uncovered_patch_branch
+	// PR gate: when both are non-empty, VerifyWith refuses StatusFixed if any
+	// edited AST branch recorded 0 runtime hits across all new-build replays.
+	Coverage      *CoverageCollector
+	PatchBranches []PatchBranch
 }
 
 // ReplayFunc replays a journal against one build of a handler.
@@ -167,6 +183,9 @@ type Verification struct {
 	// Warnings collects non-fatal diagnostic advisories (e.g. clock_rot_warning
 	// and reordered_effects).
 	Warnings []Warning `json:"warnings,omitempty"`
+	// UncoveredPatchBranches lists edited AST branches from a PR diff that
+	// received 0 runtime hits during verification.
+	UncoveredPatchBranches []UncoveredPatchBranch `json:"uncovered_patch_branches,omitempty"`
 }
 
 // String returns the verdict, e.g. "fixed", "still_failing@31" or
@@ -229,6 +248,9 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 		res, err := fn(vj)
 		if err != nil {
 			return nil, err
+		}
+		if opts.Coverage != nil && res.Coverage != nil {
+			opts.Coverage.Novelty(res.Coverage)
 		}
 		domain := inferVerifyRetryDomain(vj, "")
 		evalVerifyInvariants(res, vj, base, domain, declRules, declSinks, ignoreBySink)
@@ -318,6 +340,9 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 		ExcludeKinds:           opts.ExcludeKinds,
 		IncludeAmbiguousCommit: opts.IncludeAmbiguousCommit,
 		IncludeStaleReads:      opts.IncludeStaleReads,
+		Vocab:                  opts.Vocab,
+		VocabAddFields:         opts.VocabAddFields,
+		VocabFieldSiblings:     opts.VocabFieldSiblings,
 	})
 	if err != nil {
 		return nil, err
@@ -384,6 +409,16 @@ func VerifyWith(j *journal.Journal, replayOld, replayNew ReplayFunc, opts Verify
 		v.Status, v.Verdict = StatusUnverified, string(StatusUnverified)
 		v.Detail = fmt.Sprintf("the recorded incident is fixed, but only %d distinct mutation kinds reproduced it on the old build; %d are required", len(v.ReproducingByKind), opts.MinKinds)
 	default:
+		if opts.Coverage != nil && len(opts.PatchBranches) > 0 {
+			if uncov := opts.Coverage.CheckPatchBranches(opts.PatchBranches); len(uncov) > 0 {
+				v.UncoveredPatchBranches = uncov
+				v.Status = StatusUncoveredPatchBranch
+				v.Verdict = string(StatusUncoveredPatchBranch)
+				v.Detail = fmt.Sprintf("%d edited AST branch(es) got 0 runtime hits (first: %s:%d-%d in %s)",
+					len(uncov), uncov[0].File, uncov[0].StartLine, uncov[0].EndLine, uncov[0].FuncName)
+				return v, nil
+			}
+		}
 		v.Status, v.Verdict = StatusFixed, string(StatusFixed)
 	}
 	return v, nil

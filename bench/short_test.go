@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kavachlabs/kavach/internal/astfe"
 	"github.com/kavachlabs/kavach/journal"
 	"github.com/kavachlabs/kavach/replay"
 	kavach "github.com/kavachlabs/kavach/sdk/go"
@@ -84,5 +85,63 @@ func TestShortIncidents(t *testing.T) {
 	}
 	if incidents != wantIncidents {
 		t.Errorf("%d short incidents recorded, want %d", incidents, wantIncidents)
+	}
+}
+
+// TestShortIncidentsWithASTVocab proves that seeding VerifyOptions with
+// deterministic AST domain vocabulary extracted from bench/bugs.go rejects ALL
+// 5 previously escaping unseenAxis narrow fixes (empty-order/1-2, nil-map/1-3)
+// with StatusVariantFailed while keeping every general fix verified.
+func TestShortIncidentsWithASTVocab(t *testing.T) {
+	vocab, err := astfe.ExtractVocabFromDir(".", astfe.BuildOptions{})
+	if err != nil {
+		t.Fatalf("ExtractVocabFromDir: %v", err)
+	}
+	for _, b := range Bugs() {
+		if b.Name != "nil-map" && b.Name != "empty-order" {
+			continue
+		}
+		for n := 1; n <= 3; n++ {
+			name := fmt.Sprintf("%s/%d", b.Name, n)
+			if _, ok := unseenAxis[name]; !ok {
+				continue
+			}
+			short := b
+			dropped := len(b.Events) - n
+			short.Events = b.Events[dropped:]
+			if !b.Start.IsZero() {
+				short.Start = b.Start.Add(time.Duration(dropped) * 90 * time.Minute)
+			}
+			path, err := Record(short, t.TempDir())
+			if err != nil {
+				t.Fatalf("%s: record: %v", name, err)
+			}
+			t.Run(name, func(t *testing.T) {
+				j, err := journal.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts := replay.VerifyOptions{
+					Vocab:              vocab.Fields,
+					VocabAddFields:     vocab.OptionalFields,
+					VocabFieldSiblings: vocab.FieldSiblings,
+				}
+				fixed, err := replay.Verify(j, func() kavach.Handler { return b.New(Buggy) }, func() kavach.Handler { return b.New(Fixed) }, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				narrow, err := replay.Verify(j, func() kavach.Handler { return b.New(Buggy) }, func() kavach.Handler { return b.New(Narrow) }, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("with AST vocab: fixed=%s (%d/%d) narrow=%s", fixed, fixed.Reproducing, fixed.Candidates, narrow)
+				if fixed.Status != replay.StatusFixed {
+					t.Errorf("correct fix: %s, want fixed: %s", fixed, fixed.Detail)
+				}
+				if narrow.Status != replay.StatusVariantFailed {
+					t.Errorf("narrow fix: %s, want variant_failed", narrow)
+				}
+			})
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kavachlabs/kavach/internal/astfe"
 	"github.com/kavachlabs/kavach/internal/scanutil"
 )
 
@@ -33,6 +34,7 @@ const (
 	RuleIDAsyncEmitBeforeFallibleCall = "async_emit_before_fallible_call"
 	RuleIDWallClockExpiryCondition    = "wall_clock_expiry_condition"
 	RuleIDBatchFramingEquivalence     = "batch_framing_equivalence"
+	RuleIDNonAtomicTxSeam             = "non_atomic_tx_seam"
 )
 
 // Finding confidence levels.
@@ -241,6 +243,22 @@ func ScanRulesFS(fsys fs.FS, kinds []string) (*RulesScanReport, error) {
 
 	if col.wants(RuleKindTransport) {
 		transport.finalize(col)
+		// Cross-hop multi-language non-atomic transaction seam analysis via pure-Go AST frontend.
+		// (async_emit_before_fallible_call is already emitted by rules_transport*.go without duplicates.)
+		if g, err := astfe.BuildFS(fsys, astfe.BuildOptions{}); err == nil && g != nil {
+			for _, ft := range g.FaultTargets {
+				if ft.SeamKind == "async_emit_before_fallible" {
+					continue
+				}
+				conf := ConfidenceHigh
+				if ft.Provenance == astfe.ProvenanceInferred {
+					conf = ConfidenceMedium
+				}
+				col.addRule(RuleKindTransport, RuleIDNonAtomicTxSeam, ft.File, ft.Line, conf,
+					fmt.Sprintf("[%s] %s", RuleIDNonAtomicTxSeam, ft.Summary),
+					ft.CallerName, ft.FaultHypothesis)
+			}
+		}
 	}
 
 	rep.Findings = col.sorted()

@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -89,6 +90,21 @@ type ExploreOptions struct {
 	Coverage          *CoverageCollector
 	Causality         bool
 	CausalityOptions  CausalityOptions
+	// Vocab and VocabAddFields optionally seed field/pair exploration schedules
+	// with deterministically extracted AST domain literals and optional fields.
+	Vocab          map[string][]json.RawMessage
+	VocabAddFields map[string]json.RawMessage
+	// FaultTargets optionally prioritizes specific (gateway, op_index) seam calls
+	// discovered by cross-hop AST transaction analysis ahead of uniform order.
+	FaultTargets []ExploreFaultTarget
+}
+
+// ExploreFaultTarget describes a statically identified non-atomic gateway seam.
+type ExploreFaultTarget struct {
+	Entrypoint     string `json:"entrypoint,omitempty"`
+	Gateway        string `json:"gateway"`
+	GatewayOpIndex int    `json:"gateway_op_index,omitempty"`
+	SeamKind       string `json:"seam_kind,omitempty"`
 }
 
 // ExploreFinding describes one deduplicated failure discovered (or a known
@@ -471,7 +487,11 @@ func (er *exploreRunner) run() (*ExploreReport, error) {
 			}, baseRes, "")
 		}
 
-		jStreams := buildExploreStreamsWithOpts(j, fxName, origSteps, er.excluded, er.budget, er.rng, true, false)
+		jStreams := buildExploreStreamsWithOpts(j, fxName, origSteps, er.excluded, er.budget, er.rng, true, false, exploreStreamExtras{
+			vocab:          er.opts.Vocab,
+			vocabAddFields: er.opts.VocabAddFields,
+			faultTargets:   er.opts.FaultTargets,
+		})
 		for si := range jStreams {
 			for ci := range jStreams[si] {
 				jStreams[si][ci].baseIdx = ji

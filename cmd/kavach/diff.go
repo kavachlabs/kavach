@@ -19,6 +19,8 @@ type diffRunOptions struct {
 	StrictEffectOrder bool
 	RebaseTimestamps  bool
 	Repeat            int
+	VocabPath         string
+	SourceDir         string
 }
 
 type diffOutcome struct {
@@ -44,6 +46,8 @@ func cmdDiff(u ui, args []string, stdout, stderr io.Writer) int {
 	strictEffectOrder := fs.Bool("strict-effect-order", false, "fail with reordered_effects@N whenever --new swaps two mutating effects relative to --old")
 	rebaseTimestamps := fs.Bool("rebase-timestamps", false, "shift recorded ISO-8601/Unix timestamp fields in-memory by (now - recorded_at) without modifying the fixture")
 	repeat := fs.Int("repeat", 1, "replay the recorded fixture N times per build; a build fails if any run fails, and varying intra-step effect order is reported")
+	vocabPath := fs.String("vocab", "", "path to .kavach/vocab.json domain vocabulary (auto-detected if present; \"none\" disables)")
+	sourceDir := fs.String("source-dir", "", "optional source directory to extract deterministic AST domain vocabulary at $0 tokens")
 	keep := fs.String("keep", "", "directory to save failing variants in (default: a new temporary directory)")
 	asJSON := fs.Bool("json", false, "print the verification as JSON")
 	cardPath := fs.String("card", "", "also save the verdict as a shareable card to FILE (PNG if FILE ends in .png, else SVG)")
@@ -77,6 +81,8 @@ func cmdDiff(u ui, args []string, stdout, stderr io.Writer) int {
 		StrictEffectOrder: *strictEffectOrder,
 		RebaseTimestamps:  *rebaseTimestamps,
 		Repeat:            *repeat,
+		VocabPath:         *vocabPath,
+		SourceDir:         *sourceDir,
 	}
 
 	if len(pos) > 1 {
@@ -271,15 +277,22 @@ func verifyFixWithFullOptions(fixture, oldBin, newBin, invariantsPath string, mi
 	if err != nil {
 		return nil, err
 	}
+	vocabFields, vocabAdd, vocabSiblings, _, err := resolveASTVocab(extra.VocabPath, extra.SourceDir, fixture)
+	if err != nil {
+		return nil, fmt.Errorf("vocab: %w", err)
+	}
 	opts := replay.VerifyOptions{
-		MinVariants:       minVariants,
-		Regressions:       regressions,
-		Parallel:          hostParallelism(oldBin, newBin),
-		InvariantsPath:    invariantsPath,
-		ExcludeKinds:      excludeKinds,
-		StrictEffectOrder: extra.StrictEffectOrder,
-		RebaseTimestamps:  extra.RebaseTimestamps,
-		Repeat:            extra.Repeat,
+		MinVariants:        minVariants,
+		Regressions:        regressions,
+		Parallel:           hostParallelism(oldBin, newBin),
+		InvariantsPath:     invariantsPath,
+		ExcludeKinds:       excludeKinds,
+		StrictEffectOrder:  extra.StrictEffectOrder,
+		RebaseTimestamps:   extra.RebaseTimestamps,
+		Repeat:             extra.Repeat,
+		Vocab:              vocabFields,
+		VocabAddFields:     vocabAdd,
+		VocabFieldSiblings: vocabSiblings,
 	}
 	if minVariants == 0 {
 		opts.MinVariants = -1

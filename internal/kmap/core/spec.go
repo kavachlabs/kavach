@@ -84,12 +84,13 @@ type CodeLink struct {
 
 // Edge is a directed connection between two nodes.
 type Edge struct {
-	From  string `json:"from"`
-	To    string `json:"to"`
-	Kind  string `json:"kind,omitempty"`
-	Label string `json:"label,omitempty"`
-	Auto  bool   `json:"auto,omitempty"`
-	Count int    `json:"count,omitempty"`
+	From       string `json:"from"`
+	To         string `json:"to"`
+	Kind       string `json:"kind,omitempty"`
+	Label      string `json:"label,omitempty"`
+	Auto       bool   `json:"auto,omitempty"`
+	Count      int    `json:"count,omitempty"`
+	Provenance string `json:"provenance,omitempty"` // "EXTRACTED" | "INFERRED"
 }
 
 // Flow is a guided step-by-step walkthrough across a sequence of nodes.

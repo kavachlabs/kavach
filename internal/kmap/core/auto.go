@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kavachlabs/kavach/internal/astfe"
 	"github.com/kavachlabs/kavach/internal/kconfig"
 	"github.com/kavachlabs/kavach/internal/scanutil"
 )
@@ -23,6 +24,7 @@ type AutoOptions struct {
 	Invariants     []AutoInvariant
 	Findings       []ExtractedFinding
 	Drivers        []ExtractedDriver
+	ASTGraph       *astfe.Graph
 	MaxHandlers    int
 	MaxInvariants  int
 }
@@ -58,21 +60,23 @@ type autoRoute struct {
 }
 
 type autoHandler struct {
-	id         string
-	name       string
-	kind       string // http, kafka, grpc, queue, handler
-	file       string
-	code       string
-	readsDB    bool
-	writesDB   bool
-	usesRedis  bool
-	usesKafkaP bool
-	usesQueue  bool
-	usesHTTP   bool
-	exported   bool
-	directIO   bool
-	txOverload bool
-	topics     []string
+	id          string
+	name        string
+	kind        string // http, kafka, grpc, queue, handler
+	file        string
+	code        string
+	readsDB     bool
+	writesDB    bool
+	usesRedis   bool
+	usesKafkaP  bool
+	usesQueue   bool
+	usesHTTP    bool
+	exported    bool
+	directIO    bool
+	txOverload  bool
+	maxHopDepth int
+	viaInferred bool
+	topics      []string
 }
 
 type autoGateway struct {
@@ -144,6 +148,7 @@ func autoSpecFromFS(fsys fs.FS, opts AutoOptions, fallbackService string) (*Spec
 	scanAutoRustFilesFS(fsys, buckets.rustFiles, sd)
 	scanAutoPythonFilesFS(fsys, buckets.pyFiles, sd)
 	scanAutoRubyFilesFS(fsys, buckets.rbFiles, sd)
+	mergeASTFEIntoAutoScan(fsys, sd, opts.ASTGraph)
 
 	sd.invariants = append(sd.invariants, opts.Invariants...)
 	if len(sd.invariants) == 0 {
