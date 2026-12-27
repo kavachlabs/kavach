@@ -51,6 +51,7 @@ Usage:
   kavach contract    init|show|approve|check ...
   kavach map         [map.json] [fixture.kavach]... [--auto] [--open] [--dir DIR] [--bin H] [--new H] [--diff D.json]... [--overlay O.json]... [--source [GROUP=]DIR]... [--patch P.diff]... [--watch DIR]... [--listen ADDR] [--interval D] [-o out.html] [--json] [--max-data N]
   kavach atlas       [dir] [--tarball -|FILE] [--subpath REL] [--repo owner/repo] [--sha COMMIT] [--json] [--html FILE]
+  kavach affected    [--dir .] [--diff BASE..HEAD] [--diff-file FILE] [--hunk file:start-end]... [--vocab-out FILE] [--json]
   kavach mcp
   kavach version
 
@@ -117,6 +118,7 @@ var (
 		"promote":     cmdPromote,
 		"rules":       cmdRules,
 		"findings":    cmdFindings,
+		"affected":    cmdAffected,
 		"compose":     cmdCompose,
 		"list":        cmdList,
 		"map":         cmdMap,

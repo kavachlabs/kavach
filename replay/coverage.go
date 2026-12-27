@@ -1154,6 +1154,128 @@ func intervalCoveredBy(segs []interval, start, end int) bool {
 	return seg.start <= start && end <= seg.end
 }
 
+// PatchBranch describes an AST branch (if/else/case/match arm) modified by a PR
+// diff that must receive >= 1 runtime hit during verification.
+type PatchBranch struct {
+	File      string `json:"file"`
+	FuncName  string `json:"func_name,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+}
+
+// UncoveredPatchBranch reports an edited AST branch that recorded 0 runtime hits.
+type UncoveredPatchBranch struct {
+	File      string `json:"file"`
+	FuncName  string `json:"func_name,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+}
+
+// CheckPatchBranches verifies that every edited AST branch in `branches` was
+// executed at least once across the profiles recorded in `c`. Any edited branch
+// with zero covered basic blocks overlapping [StartLine, EndLine] is returned
+// so VerifyWith can refuse StatusFixed with StatusUncoveredPatchBranch.
+func (c *CoverageCollector) CheckPatchBranches(branches []PatchBranch) []UncoveredPatchBranch {
+	if c == nil || len(branches) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	type lineSpan struct {
+		start int
+		end   int
+	}
+	coveredByFile := map[string][]lineSpan{}
+	for id, hit := range c.covered {
+		if !hit {
+			continue
+		}
+		if file, sLine, eLine, ok := parseGoBlockSpan(id); ok {
+			nf := filepath.ToSlash(file)
+			coveredByFile[nf] = append(coveredByFile[nf], lineSpan{start: sLine, end: eLine})
+			continue
+		}
+		if meta, ok := c.nodeMeta[id]; ok {
+			fp := filepath.ToSlash(fileURLToPath(meta.funcKey.url))
+			if src, err := os.ReadFile(fp); err == nil {
+				sLine := offsetToLine(src, meta.start)
+				eLine := offsetToLine(src, meta.end)
+				if eLine < sLine {
+					eLine = sLine
+				}
+				coveredByFile[fp] = append(coveredByFile[fp], lineSpan{start: sLine, end: eLine})
+			}
+		}
+	}
+
+	var uncovered []UncoveredPatchBranch
+	for _, br := range branches {
+		nf := filepath.ToSlash(strings.TrimPrefix(br.File, "./"))
+		end := br.EndLine
+		if end < br.StartLine {
+			end = br.StartLine
+		}
+		hit := false
+		for covFile, spans := range coveredByFile {
+			if covFile != nf && !strings.HasSuffix(covFile, "/"+nf) && !strings.HasSuffix(nf, "/"+covFile) {
+				continue
+			}
+			for _, sp := range spans {
+				if sp.end >= br.StartLine && sp.start <= end {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				break
+			}
+		}
+		if !hit {
+			uncovered = append(uncovered, UncoveredPatchBranch{
+				File:      br.File,
+				FuncName:  br.FuncName,
+				Kind:      br.Kind,
+				StartLine: br.StartLine,
+				EndLine:   end,
+			})
+		}
+	}
+	return uncovered
+}
+
+func parseGoBlockSpan(id string) (file string, startLine, endLine int, ok bool) {
+	colon := strings.LastIndexByte(id, ':')
+	if colon <= 0 || colon >= len(id)-1 {
+		return "", 0, 0, false
+	}
+	file = id[:colon]
+	span := id[colon+1:]
+	comma := strings.IndexByte(span, ',')
+	if comma <= 0 || comma >= len(span)-1 {
+		f, sl, ok2 := parseGoBlockID(id)
+		return f, sl, sl, ok2
+	}
+	left, right := span[:comma], span[comma+1:]
+	if dot := strings.IndexByte(left, '.'); dot > 0 {
+		left = left[:dot]
+	}
+	if dot := strings.IndexByte(right, '.'); dot > 0 {
+		right = right[:dot]
+	}
+	sl, err1 := strconv.Atoi(left)
+	el, err2 := strconv.Atoi(right)
+	if err1 != nil || err2 != nil || sl <= 0 {
+		return "", 0, 0, false
+	}
+	if el < sl {
+		el = sl
+	}
+	return file, sl, el, true
+}
+
 func clampUint32(v uint64) uint32 {
 	if v > math.MaxUint32 {
 		return math.MaxUint32

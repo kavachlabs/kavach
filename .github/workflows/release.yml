@@ -50,12 +50,15 @@ jobs:
             "darwin arm64"
           )
 
+          # Pure-Go gotreesitter grammar subset (Tier 1 + Tier 2 languages only; zero CGo)
+          GOTREESITTER_TAGS="grammar_subset grammar_subset_typescript grammar_subset_tsx grammar_subset_javascript grammar_subset_rust grammar_subset_python grammar_subset_ruby grammar_subset_sql grammar_subset_java grammar_subset_kotlin grammar_subset_c_sharp grammar_subset_php grammar_subset_elixir grammar_subset_c grammar_subset_cpp grammar_subset_proto"
+
           for target in "${targets[@]}"; do
             read -r goos goarch <<<"$target"
             stage="dist/kavach_${ver}_${goos}_${goarch}"
             mkdir -p "$stage"
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-              go build -trimpath -ldflags="-s -w -X main.version=${ver}" \
+              go build -tags "${GOTREESITTER_TAGS}" -trimpath -ldflags="-s -w -X main.version=${ver}" \
               -o "${stage}/kavach" ./cmd/kavach
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
               go build -trimpath -ldflags="-s -w" \

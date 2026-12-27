@@ -35,6 +35,8 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 	maxAmplification := fs.Float64("max-amplification", 0, "fail with work_amplification when (gateway calls + emits)/baseline exceeds X (0 disables)")
 	coverMode := fs.String("cover", "", "collect subprocess coverage during exploration: go, node, or auto")
 	causality := fs.Bool("causality", false, "run prefix causality analysis on newly discovered findings")
+	vocabPath := fs.String("vocab", "", "path to .kavach/vocab.json domain vocabulary (auto-detected if present; \"none\" disables)")
+	sourceDir := fs.String("source-dir", "", "optional source directory to extract deterministic AST vocabulary and transaction seam targets at $0 tokens")
 	mdOut := fs.String("md", "", "optional path to write a Markdown summary report")
 	asJSON := fs.Bool("json", false, "print exploration report as JSON")
 
@@ -98,6 +100,8 @@ func cmdExplore(u ui, args []string, stdout, stderr io.Writer) int {
 		MaxAmplification:  *maxAmplification,
 		Cover:             normCover,
 		Causality:         *causality,
+		VocabPath:         *vocabPath,
+		SourceDir:         *sourceDir,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "kavach explore: %v\n", err)
@@ -304,6 +308,8 @@ type exploreCommandParams struct {
 	MaxAmplification  float64
 	Cover             string
 	Causality         bool
+	VocabPath         string
+	SourceDir         string
 }
 
 func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
@@ -339,6 +345,10 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 		replayFn = pool.Run
 	}
 
+	vocabFields, vocabAdd, _, faultTargets, err := resolveASTVocab(p.VocabPath, p.SourceDir, p.Capsules[0])
+	if err != nil {
+		return nil, fmt.Errorf("vocab: %w", err)
+	}
 	rep, err := replay.ExploreWith(journals, replayFn, replay.ExploreOptions{
 		Budget:            p.Budget,
 		Seed:              p.Seed,
@@ -357,6 +367,9 @@ func runExploreCommand(p exploreCommandParams) (*replay.ExploreReport, error) {
 		MaxAmplification:  p.MaxAmplification,
 		Coverage:          covCol,
 		Causality:         p.Causality,
+		Vocab:             vocabFields,
+		VocabAddFields:    vocabAdd,
+		FaultTargets:      faultTargets,
 	})
 	if err != nil {
 		return nil, err

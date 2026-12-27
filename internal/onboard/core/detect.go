@@ -21,6 +21,12 @@ const (
 	LangRust       = "rust"
 	LangPython     = "python"
 	LangRuby       = "ruby"
+	LangJava       = "java"
+	LangKotlin     = "kotlin"
+	LangCSharp     = "csharp"
+	LangPHP        = "php"
+	LangElixir     = "elixir"
+	LangCPP        = "cpp"
 	LangUnknown    = "unknown"
 )
 
@@ -181,6 +187,61 @@ var rubyManifestDrivers = makeDriverMap(LangRuby, [][4]string{
 	{"karafka", "karafka", "queue", "kavach-karafka"},
 })
 
+var javaManifestDrivers = makeDriverMap(LangJava, [][4]string{
+	{"postgresql", "postgresql", "database", "kavach-jdbc"},
+	{"hibernate", "hibernate", "database", "kavach-jdbc"},
+	{"spring-boot-starter-data-jpa", "spring-data-jpa", "database", "kavach-jdbc"},
+	{"spring-kafka", "spring-kafka", "queue", "kavach-kafka"},
+	{"kafka-clients", "kafka-clients", "queue", "kavach-kafka"},
+	{"jedis", "jedis", "cache", "kavach-redis"},
+	{"lettuce-core", "lettuce", "cache", "kavach-redis"},
+	{"spring-boot-starter-web", "spring-web", "http", "kavach-http"},
+})
+
+var phpManifestDrivers = makeDriverMap(LangPHP, [][4]string{
+	{"laravel/framework", "laravel", "http", "kavach-php"},
+	{"doctrine/orm", "doctrine", "database", "kavach-php-db"},
+	{"predis/predis", "predis", "cache", "kavach-redis"},
+	{"php-amqplib/php-amqplib", "amqp", "queue", "kavach-amqp"},
+})
+
+var elixirManifestDrivers = makeDriverMap(LangElixir, [][4]string{
+	{"ecto", "ecto", "database", "kavach-ecto"},
+	{"ecto_sql", "ecto_sql", "database", "kavach-ecto"},
+	{"postgrex", "postgrex", "database", "kavach-ecto"},
+	{"phoenix", "phoenix", "http", "kavach-phoenix"},
+	{"oban", "oban", "queue", "kavach-oban"},
+	{"broadway_kafka", "broadway_kafka", "queue", "kavach-kafka"},
+	{"redix", "redix", "cache", "kavach-redis"},
+})
+
+func parseTextManifestDeps(fsys fs.FS, rel string, known map[string]Driver) (scanutil.ManifestResult, error) {
+	raw, err := fs.ReadFile(fsys, rel)
+	if err != nil {
+		return scanutil.ManifestResult{}, err
+	}
+	low := strings.ToLower(string(raw))
+	var res scanutil.ManifestResult
+	for k := range known {
+		if strings.Contains(low, strings.ToLower(k)) {
+			res.Deps = append(res.Deps, scanutil.ManifestDep{Name: k})
+		}
+	}
+	return res, nil
+}
+
+func parseJavaManifestFS(fsys fs.FS, rel string) (scanutil.ManifestResult, error) {
+	return parseTextManifestDeps(fsys, rel, javaManifestDrivers)
+}
+
+func parsePHPManifestFS(fsys fs.FS, rel string) (scanutil.ManifestResult, error) {
+	return parseTextManifestDeps(fsys, rel, phpManifestDrivers)
+}
+
+func parseElixirManifestFS(fsys fs.FS, rel string) (scanutil.ManifestResult, error) {
+	return parseTextManifestDeps(fsys, rel, elixirManifestDrivers)
+}
+
 type manifestDescriptor struct {
 	filename   string
 	language   string
@@ -197,6 +258,11 @@ var manifestTable = []manifestDescriptor{
 	{filename: "pyproject.toml", language: LangPython, parse: scanutil.ParsePyprojectTomlFS, driverMap: pythonManifestDrivers, discoverOK: true},
 	{filename: "requirements.txt", language: LangPython, parse: scanutil.ParseRequirementsTxtFS, driverMap: pythonManifestDrivers},
 	{filename: "Gemfile", language: LangRuby, parse: scanutil.ParseGemfileFS, driverMap: rubyManifestDrivers, discoverOK: true},
+	{filename: "pom.xml", language: LangJava, parse: parseJavaManifestFS, driverMap: javaManifestDrivers, discoverOK: true},
+	{filename: "build.gradle", language: LangJava, parse: parseJavaManifestFS, driverMap: javaManifestDrivers, discoverOK: true},
+	{filename: "build.gradle.kts", language: LangKotlin, parse: parseJavaManifestFS, driverMap: javaManifestDrivers, discoverOK: true},
+	{filename: "composer.json", language: LangPHP, parse: parsePHPManifestFS, driverMap: phpManifestDrivers, discoverOK: true},
+	{filename: "mix.exs", language: LangElixir, parse: parseElixirManifestFS, driverMap: elixirManifestDrivers, discoverOK: true},
 }
 
 var manifestByName = func() map[string]manifestDescriptor {
@@ -297,8 +363,8 @@ func DetectRepoFS(fsys fs.FS, rootLabel string) (*Detection, error) {
 		}
 	}
 
-	// Deterministic primary language priority: Go -> TypeScript -> Rust -> Python -> Ruby.
-	for _, lang := range []string{LangGo, LangTypeScript, LangRust, LangPython, LangRuby} {
+	// Deterministic primary language priority across Tier 1 & Tier 2 backends.
+	for _, lang := range []string{LangGo, LangTypeScript, LangRust, LangPython, LangRuby, LangJava, LangKotlin, LangCSharp, LangPHP, LangElixir, LangCPP} {
 		if langSet[lang] {
 			det.Languages = append(det.Languages, lang)
 			if det.Language == LangUnknown {

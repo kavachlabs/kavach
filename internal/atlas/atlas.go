@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kavachlabs/kavach/internal/astfe"
 	kmapcore "github.com/kavachlabs/kavach/internal/kmap/core"
 	onboardcore "github.com/kavachlabs/kavach/internal/onboard/core"
 )
@@ -124,6 +125,8 @@ func AnalyzeFS(fsys fs.FS, opts AnalyzeOptions) (*BundleV2, error) {
 		rootLabel = "service"
 	}
 
+	astGraph, _ := astfe.BuildFS(serviceFS, astfe.BuildOptions{})
+
 	docRep, err := onboardcore.ScanRepoFS(serviceFS, rootLabel)
 	if err != nil {
 		return nil, fmt.Errorf("scan repo: %w", err)
@@ -204,9 +207,19 @@ func AnalyzeFS(fsys fs.FS, opts AnalyzeOptions) (*BundleV2, error) {
 		hasExplicitInv = true
 	}
 
+	hasStatefulAST := false
+	if astGraph != nil {
+		for _, he := range astGraph.HandlerEffects {
+			if he != nil && (he.ReadsDB || he.WritesDB || he.UsesRedis || he.UsesKafkaP || he.UsesKafkaC || he.UsesQueue) {
+				hasStatefulAST = true
+				break
+			}
+		}
+	}
+
 	hasStatefulDrv := onboardcore.HasStatefulDrivers(docRep.Drivers)
-	isNextOrHTTPOnly := hasHTTPOrNextOnly(docRep.Drivers) && !hasStatefulDrv
-	statefulSupported := hasStatefulDrv || hasExplicitInv || hasSchemaFinding ||
+	isNextOrHTTPOnly := hasHTTPOrNextOnly(docRep.Drivers) && !hasStatefulDrv && !hasStatefulAST
+	statefulSupported := hasStatefulDrv || hasExplicitInv || hasSchemaFinding || hasStatefulAST ||
 		(!isNextOrHTTPOnly && docRep.Language != onboardcore.LangTypeScript && docRep.Language != onboardcore.LangUnknown && hasBackendFinding)
 
 	genVersion := opts.Version
@@ -240,6 +253,7 @@ func AnalyzeFS(fsys fs.FS, opts AnalyzeOptions) (*BundleV2, error) {
 			CodeBase: codeBase,
 			Findings: extFindings,
 			Drivers:  extDrivers,
+			ASTGraph: astGraph,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("auto spec: %w", err)
